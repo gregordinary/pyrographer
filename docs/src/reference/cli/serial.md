@@ -5,6 +5,25 @@ StarFive board's flash, and `uartboot` boots a StarFive board into U-Boot withou
 anything. `console` watches what a board prints on its serial console, and `uboot` drives a
 bootloader prompt.
 
+## The serial port
+
+Each command claims the serial port it opens, and holds it until the command ends. A port that
+another program holds is refused:
+
+```text
+error: device is busy: serial port /dev/ttyUSB0 is in use: another program holds its lock. A
+terminal such as tio or picocom holds the port for as long as it is open. Close it, then try
+again.
+```
+
+Two programs reading one port split its bytes between them. During a transfer, a terminal left
+open in another window takes the board's answers, and the transfer fails. The terminal programs
+claim a port the same way: tio always, and picocom in its usual build. Neither can open a port
+that pyrographer holds. A program that claims nothing, such as `screen`, is not stopped.
+
+On Windows, a COM port's driver refuses a second open by itself. The claim is `[UNVERIFIED]`
+against tio and picocom, and on Windows.
+
 ## Recovering a StarFive board
 
 StarFive's JH7110 boards, such as the VisionFive 2 and the Milk-V Mars CM, recover over a serial
@@ -170,21 +189,22 @@ of the pattern. To write a byte that your shell removes or interprets, use one o
 `console` refuses an unknown escape as it reads the option, so a typo cannot become a pattern
 that never matches.
 
-`--reads <n>` sets how long `console` waits, counted in reads rather than seconds. On a quiet
-line, each read waits about a second. It returns as soon as bytes arrive. `--baud <rate>` sets
-the line's baud rate, which defaults to 115200.
+`--reads <n>` sets how long the line can stay quiet, counted in reads rather than seconds. Each
+quiet read lasts about a second, and the default is 30. A board that is printing keeps the wait
+open, so a long boot log does not use it up. `--baud <rate>` sets the line's baud rate, which
+defaults to 115200.
 
-If no pattern matches within the read budget, `console` reports that the pattern did not appear.
-It does not claim the board failed. The cause can be a failure, a slow boot, a wrong baud rate,
-or a console on another UART:
+If no pattern matches before the line falls quiet, `console` reports that the pattern did not
+appear. It does not claim the board failed. The cause can be a failure, a slow boot, a wrong baud
+rate, or a console on another UART:
 
 ```sh
 pyrographer console --port /dev/ttyUSB0 --expect PASS --reads 5
 ```
 
 ```text
-error: protocol error: nothing matching "PASS" arrived on the console within 5 reads. Recent
-console output:
+error: protocol error: nothing matching "PASS" arrived on the console before the line fell quiet
+for 5 reads in a row. Recent console output:
 U-Boot SPL 2026.04
 ```
 
@@ -194,8 +214,36 @@ login needs credentials and pyrographer handles none.
 ## Driving a U-Boot prompt
 
 `uboot` drives a U-Boot prompt, the last stage before an operating system, over the same serial
-port. Every form first sends a bare newline to interrupt autoboot. That stops a countdown, and on
-a board already at a prompt it only produces another prompt.
+port. Every form first sends Ctrl-C to interrupt autoboot, and sends nothing else until the prompt
+appears:
+
+| Where the board is | What Ctrl-C does |
+|---|---|
+| A countdown | Stops it |
+| A boot menu | Closes the menu without running an entry |
+| The prompt | Prints `<INTERRUPT>` and a new prompt |
+
+Any other key is unsafe at a boot menu. Enter runs the highlighted entry, and from U-Boot 2025.10
+a letter or digit runs the entry it labels. On OpenWrt's BPI-R3 U-Boot, entries 6 and 7 install
+a bootloader to NOR and NAND.
+
+`uboot` stops and reports two cases it cannot interrupt. A boot menu from U-Boot 2021.01 or
+earlier has no key that closes it, and reaching its console means choosing an entry. A U-Boot
+built with `AUTOBOOT_KEYED` stops only for its own key or string. In either case, stop the board
+at a terminal, then run `uboot` again.
+
+`uboot` matches the prompt only where it begins a line. U-Boot's own `crc32` prints `==> ` before
+the checksum, which holds the default prompt `=> `, and the whole line still comes back:
+
+```sh
+pyrographer uboot --port /dev/ttyUSB0 --cmd 'crc32 0x40000000 0x100'
+```
+
+```text
+crc32 for 40000000 ... 400000ff ==> e417ec0a
+```
+
+`--reads <n>` sets how long each wait lets the line stay quiet, as for `console`.
 
 The `uboot` driver is `[UNVERIFIED]` against hardware.
 

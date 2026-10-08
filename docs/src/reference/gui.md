@@ -482,6 +482,10 @@ lists.
 is a field and the buttons that use it. The fields are the prompt string, the *Gadget device* a
 gadget exposes, the *Boot order* to set, and the *Command* to type.
 
+Every button first interrupts the autoboot with Ctrl-C, which closes a boot menu without running
+an entry. [Driving a U-Boot prompt](cli/serial.md#driving-a-u-boot-prompt) describes what it sends
+and why.
+
 #### Gadgets
 
 *Start the rockusb gadget* and *Start the mass-storage gadget* complete the RAM-boot that a
