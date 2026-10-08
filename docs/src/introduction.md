@@ -14,10 +14,12 @@ builds for the browser as the web flasher, which is `[UNVERIFIED]`.
 
 ## Supported devices
 
-pyrographer supports three SoC families, and block devices on Linux:
+pyrographer supports four SoC families, and block devices on Linux:
 
 - **Rockchip**, over USB, through the SoC's boot and recovery modes.
 - **StarFive JH7110**, over serial, through the SoC's UART recovery mode.
+- **MediaTek MT7986**, over serial. pyrographer boots U-Boot in RAM through the BootROM, and
+  writes nothing.
 - **Ingenic XBurst**, over USB. These SoCs are found in IP cameras such as the Wyze Cam v3.
   pyrographer brings the boot ROM up to DFU, then reads the device's flash.
 - **Block devices**, on Linux, such as an SD card in a reader or a board that presents its
@@ -51,13 +53,13 @@ uncached. It refuses every disk the running system depends on, with no override.
 
 ## Bootstrapping and recovery
 
-Four commands serve one vendor each:
+Four commands speak a vendor's own boot protocol:
 
 - `db` uploads a loader to a Rockchip board in maskrom, the BootROM's USB download mode.
 - `usbboot` uploads two stages to an Ingenic boot ROM, which brings the device up in DFU.
 - `recover` writes a bootloader to a StarFive board's flash over serial. The recovery mode cannot
   read flash, so the write is not read back.
-- `uartboot` boots a StarFive board into U-Boot over serial, and writes nothing.
+- `uartboot` boots a StarFive or MediaTek board into U-Boot over serial, and writes nothing.
 
 ## Bootloader prompts
 

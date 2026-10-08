@@ -1,9 +1,9 @@
 # Serial lines
 
 Four commands work over a serial line rather than over USB. `recover` writes a bootloader to a
-StarFive board's flash, and `uartboot` boots a StarFive board into U-Boot without writing
-anything. `console` watches what a board prints on its serial console, and `uboot` drives a
-bootloader prompt.
+StarFive board's flash, and `uartboot` boots a StarFive or MediaTek board into U-Boot without
+writing anything. `console` watches what a board prints on its serial console, and `uboot`
+drives a bootloader prompt.
 
 ## The serial port
 
@@ -50,6 +50,19 @@ are one request, and the line says how many arrived and which block the sender h
   block 1 (128 bytes) asked for again by 3 requests read together
   sent block 1 (128 bytes) again, resend 1
   block 1 (128 bytes) accepted
+```
+
+For a MediaTek board, `--verbose` prints each step of the boot, and each packet of the FIP. A
+packet that BL2 found corrupt is sent again:
+
+```text
+  BL2 moved the line to 921600 baud
+  sent FIP packet 0 (16384 bytes)
+  FIP packet 0 accepted
+  sent FIP packet 1 (16384 bytes)
+  FIP packet 1 arrived corrupt: BL2 computed 0x1c2e, where 0x1c2f was sent
+  sent FIP packet 1 (16384 bytes) again, resend 1
+  FIP packet 1 accepted
 ```
 
 ## Recovering a StarFive board
@@ -134,13 +147,17 @@ flow, as [Recovering a StarFive board](../gui.md#recovering-a-starfive-board) de
 
 ## Booting a StarFive board into U-Boot
 
-`uartboot` brings a StarFive board up into U-Boot in RAM, and writes nothing. It sends an SPL to
-the BootROM, and the SPL loads U-Boot over the same serial line by YMODEM. `uartboot` then stops
-U-Boot at its prompt. It is the serial counterpart of `db`, which loads U-Boot into a Rockchip
-board over USB.
+`uartboot` brings a board up into U-Boot in RAM, and writes nothing. It is the serial counterpart
+of `db`, which loads U-Boot into a Rockchip board over USB. `--rom` names the board's chip, and is
+required. A StarFive and a MediaTek BootROM speak unrelated protocols, and a serial line does not
+say which one is on its far end. Each chip takes its files under the names its vendor's builds
+use, and `uartboot` refuses a file flag that belongs to the other chip.
+
+For a StarFive JH7110, `uartboot --rom jh7110` sends an SPL to the BootROM, and the SPL loads
+U-Boot over the same serial line by YMODEM. `uartboot` then stops U-Boot at its prompt.
 
 ```sh
-pyrographer uartboot --port /dev/ttyUSB0 \
+pyrographer uartboot --rom jh7110 --port /dev/ttyUSB0 \
     --spl u-boot-spl.bin.normal.out --uboot u-boot.itb
 ```
 
@@ -177,6 +194,67 @@ every window they write:
 4. Run `list --blocks` to find the disk, and write it with `flash --device`.
 
 The route is `[UNVERIFIED]` against hardware.
+
+## Booting a MediaTek board into U-Boot
+
+`uartboot --rom mt7986` brings a MediaTek MT7986 board, such as the Banana Pi BPI-R3, up into
+U-Boot in RAM, and writes nothing. The MT7986 BootROM listens on the board's debug UART for a
+moment after power-on, whatever medium the board's switches select. Start `uartboot` with the
+board powered off, and then power the board on. `uartboot` probes for the BootROM until it
+answers.
+
+```sh
+pyrographer uartboot --rom mt7986 --port /dev/ttyUSB0 \
+    --bl2 bl2.bin --fip bananapi_bpi-r3-emmc-bl31-uboot.fip --prompt 'MT7986> '
+```
+
+```text
+
+Booting U-Boot in RAM on an MT7986 board over /dev/ttyUSB0. Nothing is written to the board.
+
+  BL2          185.25 KiB, sent to the BootROM at 460800 baud, run at 0x201000
+  FIP          268.92 KiB, sent to BL2 at 921600 baud
+
+The board must be powered off now. Its BootROM listens for a moment after
+power-on, and pyrographer probes for it until it answers.
+
+Waiting for the BootROM. Power the board on now.
+```
+
+The boot has two stages. The BootROM takes BL2, TF-A's second-stage loader, into its SRAM and
+runs it. BL2 then takes the FIP, which holds BL31 and U-Boot, over the same line, and runs it.
+`uartboot` stops U-Boot at its prompt, and prints what the BootROM said the chip is. Each stage
+is checked before what follows it runs:
+
+- The BootROM's hardware code must be the MT7986's. A BootROM with secure boot or an
+  authorization turned on is refused, because `uartboot` sends an unsigned BL2.
+- The BootROM returns a checksum over the BL2 it received. `uartboot` compares it with the
+  file's, and BL2 runs only when the two agree.
+- BL2 checks every 16 KiB packet of the FIP, and a packet it finds corrupt is sent again.
+- BL2 reports how much of the FIP it received, and the count must equal the file's length.
+
+**The files.** `--bl2` is the raw `bl2.bin` of a TF-A built with `BOOT_DEVICE=ram` and
+`RAM_BOOT_UART_DL=1`. OpenWrt publishes no such BL2. Its `*-preloader.bin` files are BL2s for a
+flash medium, and carry the BootROM's boot header, which `uartboot` refuses. OpenWrt's
+`arm-trusted-firmware-mediatek` package defines the variant `mt7986-ram-ddr4` that builds one for
+a DDR4 board. `--fip` is a FIP, such as OpenWrt's `*-bl31-uboot.fip`. Whether a RAM BL2 runs a FIP
+built for a flash medium is `[UNVERIFIED]`.
+
+**The rates.** BL2 goes at 460800 baud and the FIP at 921600. `--bl2-baud` and `--fip-baud` lower
+either rate, for an adapter or a line that cannot carry it. The console runs at 115200 before the
+boot and after it, so U-Boot answers there.
+
+**A board that is already running.** The probe sends one byte, `0xa0`, until the BootROM answers,
+and nothing else. A console that sends that byte straight back is not the BootROM. A boot log
+from the board's own storage means the BootROM's moment has passed. `uartboot` stops at either,
+and says to power the board off and start again.
+
+The BPI-R3 has no USB device port, so no gadget follows the boot. `uboot` on the same port drives
+the RAM-booted U-Boot from its prompt. `--prompt` names the prompt the U-Boot in the FIP presents.
+OpenWrt's BPI-R3 build presents `MT7986> `.
+
+`uartboot --rom mt7986` is `[UNVERIFIED]` against hardware. The BootROM's protocol comes from
+community tools, and BL2's from MediaTek's own TF-A source.
 
 ## Watching a serial console
 

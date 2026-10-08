@@ -80,6 +80,13 @@ recovery agent reads its menu, and what it prints, are read from the agent's own
 BootROM's handshake timing is unsettled. So is whether U-Boot's mass-storage gadget enumerates
 through a Mars CM carrier's USB port.
 
+## MediaTek MT7986
+
+`uartboot --rom mt7986` is `[UNVERIFIED]`, because no MT7986 board has run it. The BootROM's
+protocol comes from community tools, and the checksum it returns over BL2 agrees with a public
+BPI-R3 log. BL2's UART download is read from MediaTek's own TF-A source. Whether a BL2 built for
+a RAM boot runs OpenWrt's published FIP for a flash medium is unsettled.
+
 ## Block devices
 
 Block devices run on Linux. The bench under `bench/` in the repository runs the Block backend

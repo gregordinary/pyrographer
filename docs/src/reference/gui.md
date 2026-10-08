@@ -18,7 +18,7 @@ The window has two tabs, one for each kind of target:
 | Tab | What it drives |
 |---|---|
 | Boards and disks | Anything whose flash pyrographer reads and writes: a board in a boot mode, or one of this machine's disks. These have sectors, geometry and a partition table, so every verb applies. |
-| Serial | Anything on a serial line: a StarFive board in UART recovery, or a bootloader prompt. These have no sectors and no partition table, so the flash verbs do not apply. |
+| Serial | Anything on a serial line: a BootROM reached over a UART, such as a StarFive board in UART recovery or a MediaTek board at power-on, or a bootloader prompt. These have no sectors and no partition table, so the flash verbs do not apply. |
 
 While a plan waits for your confirmation, the tab bar is hidden. A write plan takes the whole
 window, so the only ways out of it are to cancel or to confirm. Either way, the tab you were on
@@ -402,13 +402,15 @@ On a DFU board, both firmware buttons are disabled, and the reason is shown abov
 
 StarFive's JH7110 boards, such as the VisionFive 2 and the Milk-V Mars CM, recover over a serial
 line. Their BootROM has no USB and acts as an XMODEM receiver, so the board does not appear in the
-device list. Recovery is the **StarFive recovery (serial)** section of the **Serial** tab, which
-starts closed.
+device list. Recovery is the **Serial BootROM** section of the **Serial** tab, which starts
+closed. Its first row, **Chip**, names the board's chip, because a serial line does not say which
+BootROM is on its far end. The form draws the files and jobs of the chip it names.
 
 Strap the board into UART recovery, connect a USB-serial adapter, and fill in the form:
 
-1. Name the port the adapter appears on, such as `/dev/ttyUSB0` or `COM3`.
-2. Choose the files. A recovery sends the recovery agent, `jh7110-recovery-*.bin`, first. Choose
+1. Choose *StarFive JH7110* as the chip.
+2. Name the port the adapter appears on, such as `/dev/ttyUSB0` or `COM3`.
+3. Choose the files. A recovery sends the recovery agent, `jh7110-recovery-*.bin`, first. Choose
    an SPL, as `u-boot-spl.bin` or `u-boot-spl.bin.normal.out`, and a U-Boot payload.
 
 In the web flasher, *Choose port...* takes the place of the path field and opens the browser's
@@ -443,7 +445,7 @@ burning, and the window never chooses it, because a burned fuse cannot be revers
 menu ever appears, the job stops and tells you to power the board off. The whole recovery is
 `[UNVERIFIED]` against hardware.
 
-Under the board's text, the window shows the transfer block by block: each block sent, and the
+Under the board's text, the window shows the transfer step by step: each block sent, and the
 board's answer to it. A block the board asks for again shows here, which a progress bar cannot
 show. Both jobs keep the last two hundred lines, and keep them after the job ends.
 
@@ -459,10 +461,34 @@ eMMC then appears under **Disks**, where a write reads back every window, as
 [Writing a StarFive eMMC as a disk](cli/serial.md#writing-a-starfive-emmc-as-a-disk) describes.
 The RAM boot is `[UNVERIFIED]` against hardware.
 
+## Booting a MediaTek board
+
+A MediaTek MT7986 board, such as the Banana Pi BPI-R3, boots into U-Boot in RAM from the same
+**Serial BootROM** section, and nothing is written. Choose *MediaTek MT7986* as the chip, and the
+form asks for that chip's files:
+
+1. Name the port the adapter appears on.
+2. Choose BL2, the raw `bl2.bin` of a TF-A built for a RAM boot with UART download. A BL2 for a
+   flash medium, such as OpenWrt's `*-preloader.bin`, is refused.
+3. Choose the FIP, such as OpenWrt's `*-bl31-uboot.fip`.
+4. **BL2 rate** and **FIP rate** start at 460800 and 921600 baud. Lower either for an adapter
+   that cannot carry it.
+
+Press *Boot U-Boot in RAM* with the board powered off, and then power it on. The BootROM listens
+for a moment after power-on, and the window probes for it until it answers. There is no plan to
+confirm, because nothing is written. The window checks each stage as the command line does, as
+[Booting a MediaTek board into U-Boot](cli/serial.md#booting-a-mediatek-board-into-u-boot)
+describes. Under the board's text, it shows the boot step by step, down to each packet of the FIP.
+
+The window stops U-Boot at the prompt the serial console's form names. OpenWrt's BPI-R3 build
+presents `MT7986> `. The report shows what the BootROM said the chip is. The board has no USB
+device port, so no gadget follows. The serial console drives U-Boot from its prompt, on the same
+port at 115200 baud. The MediaTek RAM boot is `[UNVERIFIED]` against hardware.
+
 ## The serial console
 
 The serial console drives a bootloader prompt over a serial line. Its section is on the
-**Serial** tab after StarFive recovery, and you reach it the same way, by naming a port. A serial
+**Serial** tab after the serial BootROM, and you reach it the same way, by naming a port. A serial
 line does not announce what is connected, so the **Serial console** section starts closed. The
 serial console is `[UNVERIFIED]` against hardware.
 
@@ -569,7 +595,7 @@ cannot serve as confirmation, because the page draws those rows itself.
 
 ### Serial ports
 
-In the web flasher, the StarFive recovery and serial console sections replace the port field with a
+In the web flasher, the serial BootROM and serial console sections replace the port field with a
 *Choose port...* button. It opens the browser's port chooser. A page cannot be given a port path, as
 it cannot be given a bus address.
 
