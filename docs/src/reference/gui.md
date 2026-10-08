@@ -443,6 +443,10 @@ burning, and the window never chooses it, because a burned fuse cannot be revers
 menu ever appears, the job stops and tells you to power the board off. The whole recovery is
 `[UNVERIFIED]` against hardware.
 
+Under the board's text, the window shows the transfer block by block: each block sent, and the
+board's answer to it. A block the board asks for again shows here, which a progress bar cannot
+show. Both jobs keep the last two hundred lines, and keep them after the job ends.
+
 ### Booting U-Boot in RAM
 
 *Boot U-Boot in RAM* sends the SPL to the BootROM, and the SPL loads U-Boot over the same serial

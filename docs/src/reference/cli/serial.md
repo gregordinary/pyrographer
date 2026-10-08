@@ -24,6 +24,34 @@ that pyrographer holds. A program that claims nothing, such as `screen`, is not 
 On Windows, a COM port's driver refuses a second open by itself. The claim is `[UNVERIFIED]`
 against tio and picocom, and on Windows.
 
+## Seeing the wire
+
+Each of the four commands takes `--wire-log <file>`, and writes every byte sent and received to
+that file. Each event is stamped with the seconds since the port opened, and shown in hex and in
+ASCII. `>` marks bytes sent to the board, `<` bytes read from it, and `=` a change of rate:
+
+```text
+    0.000030 > 03                                                |.|
+    0.923280 < 3c 49 4e 54 45 52 52 55  50 54 3e 0d 0a           |<INTERRUPT>..|
+    0.923407 < 3d 3e 20                                          |=> |
+    0.923458 > 63 72 63 33 32 20 30 78  34 30 30 30 30 30 30 30  |crc32 0x40000000|
+             > 20 30 78 31 30 30 0d                              | 0x100.|
+```
+
+An event longer than 16 bytes continues on lines with no stamp. A log that cannot be written is
+reported at the end, and the command carries on without it.
+
+`recover` and `uartboot` also take `--verbose`, which prints each block as it is sent and the
+board's answer to it. A board that asks for a block again shows here. Several `NAK`s read together
+are one request, and the line says how many arrived and which block the sender holds at:
+
+```text
+  sent block 1 (128 bytes)
+  block 1 (128 bytes) asked for again by 3 requests read together
+  sent block 1 (128 bytes) again, resend 1
+  block 1 (128 bytes) accepted
+```
+
 ## Recovering a StarFive board
 
 StarFive's JH7110 boards, such as the VisionFive 2 and the Milk-V Mars CM, recover over a serial
