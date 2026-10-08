@@ -954,6 +954,10 @@ mod tests {
             self.sent.extend_from_slice(data);
             Ok(())
         }
+
+        async fn set_baud(&mut self, _baud: u32) -> Result<()> {
+            Ok(())
+        }
     }
 
     /// **Until the prompt appears, nothing but Ctrl-C goes out.** No carriage

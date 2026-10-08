@@ -208,11 +208,13 @@ pub struct DfuOpen<T> {
 /// A raw byte stream to a device over a serial line.
 ///
 /// This is the second transport seam, alongside [`Transport`]. It is async for
-/// the same reason [`Transport`] is: the browser's Web Serial is async-only. A
-/// serial line is not framed. It has no packets and no endpoints, only bytes in
-/// order. This seam therefore has two operations: read some bytes, and write all
-/// of some bytes. The framing an XMODEM transfer needs is implemented by the
-/// [`codec::xmodem`](crate::codec::xmodem) block layout and the
+/// the same reason [`Transport`] is: the browser's Web Serial is async-only.
+///
+/// A serial line is not framed. It has no packets and no endpoints, only bytes in
+/// order. This seam therefore moves bytes two ways: read some bytes, and write all
+/// of some bytes. It also changes the line's rate, because some far ends change
+/// theirs partway through a session. The framing an XMODEM transfer needs is
+/// implemented by the [`codec::xmodem`](crate::codec::xmodem) block layout and the
 /// [`recovery`](crate::recovery) sender that drives it over this seam.
 pub trait Serial {
     /// Read up to `buf.len()` bytes, returning how many arrived within the
@@ -227,6 +229,20 @@ pub trait Serial {
 
     /// Write all of `data` to the line.
     async fn write_all(&mut self, data: &[u8]) -> Result<()>;
+
+    /// Change the line's baud rate, keeping the line open.
+    ///
+    /// Everything already written goes out at the old rate first. The far end
+    /// changes its own rate by agreement, so a caller switches at the point its
+    /// protocol names. That point comes after the far end has acknowledged the
+    /// command that switches it, and before anything is sent at the new rate. A
+    /// MediaTek BootROM loads its second stage at one rate, and that stage loads
+    /// the next at another. U-Boot's `loady` switches partway through a session
+    /// the same way.
+    ///
+    /// Bytes the far end sends while the rate changes are not promised to arrive,
+    /// so a caller switches while the line is quiet.
+    async fn set_baud(&mut self, baud: u32) -> Result<()>;
 }
 
 /// A borrowed line is a line.
@@ -242,6 +258,10 @@ impl<S: Serial + ?Sized> Serial for &mut S {
 
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
         (**self).write_all(data).await
+    }
+
+    async fn set_baud(&mut self, baud: u32) -> Result<()> {
+        (**self).set_baud(baud).await
     }
 }
 
@@ -546,6 +566,12 @@ pub mod testing {
         /// The device drops off the line, and the next read fails with
         /// [`Error::Disconnected`](crate::Error::Disconnected).
         Disconnect,
+        /// The host is expected to change the line's rate to exactly this.
+        ///
+        /// The step sits in the script where the switch belongs. That place is after
+        /// the far end's answer at the old rate, and before the first byte at the
+        /// new one. A switch made early, late, or to another rate fails the test.
+        SetBaud(u32),
     }
 
     /// A [`Serial`] that asserts what is written to it and replays scripted bytes
@@ -630,5 +656,82 @@ pub mod testing {
                 None => panic!("the code under test wrote past the end of the serial script"),
             }
         }
+
+        async fn set_baud(&mut self, baud: u32) -> Result<()> {
+            match self.steps.pop_front() {
+                Some(SerialStep::SetBaud(expected)) => {
+                    assert_eq!(
+                        baud, expected,
+                        "the host changed the line to a rate the script did not expect"
+                    );
+                    Ok(())
+                }
+                Some(other) => {
+                    panic!("the host changed the baud rate when the script expected {other:?}")
+                }
+                None => panic!(
+                    "the code under test changed the baud rate past the end of the serial script"
+                ),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Serial;
+    use super::testing::{ScriptedSerial, SerialStep};
+
+    /// A far end that is told to change rate, answers at the old rate, and then
+    /// talks at the new one.
+    fn a_rate_change() -> ScriptedSerial {
+        ScriptedSerial::new(vec![
+            SerialStep::ExpectTx(b"rate 921600".to_vec()),
+            SerialStep::Rx(b"ok".to_vec()),
+            SerialStep::SetBaud(921_600),
+            SerialStep::ExpectTx(b"hello".to_vec()),
+        ])
+    }
+
+    /// The switch lands where the script puts it: after the far end's answer at the
+    /// old rate, and before the first byte at the new one.
+    #[test]
+    fn a_scripted_line_pins_where_the_rate_changes() {
+        let mut line = a_rate_change();
+        pollster::block_on(async {
+            line.write_all(b"rate 921600").await?;
+            let mut buf = [0u8; 8];
+            let n = line.read(&mut buf).await?;
+            assert_eq!(&buf[..n], b"ok");
+            line.set_baud(921_600).await?;
+            line.write_all(b"hello").await
+        })
+        .expect("the conversation follows the script");
+        line.assert_drained();
+    }
+
+    /// A switch made before the far end has answered is a switch in the wrong
+    /// place, and the scripted line fails the test there.
+    #[test]
+    #[should_panic(expected = "changed the baud rate when the script expected")]
+    fn a_switch_made_too_early_fails() {
+        let mut line = a_rate_change();
+        let _ = pollster::block_on(async {
+            line.write_all(b"rate 921600").await?;
+            line.set_baud(921_600).await
+        });
+    }
+
+    /// A switch to a rate the far end was not told about fails too.
+    #[test]
+    #[should_panic(expected = "a rate the script did not expect")]
+    fn a_switch_to_another_rate_fails() {
+        let mut line = a_rate_change();
+        let _ = pollster::block_on(async {
+            line.write_all(b"rate 921600").await?;
+            let mut buf = [0u8; 8];
+            line.read(&mut buf).await?;
+            line.set_baud(460_800).await
+        });
     }
 }

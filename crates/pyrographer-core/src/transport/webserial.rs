@@ -57,6 +57,26 @@
 //! the caller asked for. The surplus is held and served first on the next read.
 //! Natively, the operating system's buffer does this, and the seam never sees it.
 //!
+//! ## Changing the rate
+//!
+//! **A browser cannot change an open port's rate.** `open()` takes the rate, and
+//! nothing changes it afterwards. [`set_baud`](Serial::set_baud) therefore closes
+//! the port and opens it again at the new rate. The streams are given up in the
+//! order the drop teardown below gives them up. The reader is canceled, the
+//! writer is closed so that every queued write reaches the line, and the port is
+//! closed last. The port is then opened at the new rate, and a new reader and
+//! writer are taken.
+//!
+//! **The retained read is given up on purpose.** It is the one place this
+//! transport lets a pending read go. Canceling the reader settles that read, and
+//! a chunk that arrives while the port is closed is lost. The seam already states
+//! that cost. Bytes sent while the rate changes are not promised to arrive, and a
+//! caller switches while the line is quiet. Bytes already read and held are kept,
+//! because they arrived whole at the old rate.
+//!
+//! A change that fails partway leaves the port closed or half open. Every later
+//! read and write then fails, and the line has to be opened again.
+//!
 //! ## Claiming the port
 //!
 //! The native transport locks its port against other programs. Here the browser
@@ -265,6 +285,63 @@ pub async fn list_permitted_ports() -> Result<Vec<SerialPort>> {
     Ok(ports.into_iter().collect())
 }
 
+/// The line's settings at `baud`: 8N1 with no flow control, and the read buffer
+/// [`BUFFER_SIZE`] describes.
+///
+/// Every field is set explicitly rather than left to the specification's defaults,
+/// so both implementations of the seam state the same configuration in code.
+fn line_options(baud: u32) -> SerialOptions {
+    let options = SerialOptions::new(baud);
+    options.set_data_bits(8);
+    options.set_stop_bits(1);
+    options.set_parity(ParityType::None);
+    options.set_flow_control(FlowControlType::None);
+    options.set_buffer_size(BUFFER_SIZE);
+    options
+}
+
+/// Take a port's reader and writer, giving the port back if either is refused.
+///
+/// The port is **open** when this runs. A failure here has no transport for
+/// `Drop` to run against, and a port left open cannot be opened again. A reader the
+/// browser would not hand over would otherwise cost this tab the port for the rest
+/// of the page's life.
+fn take_streams(
+    port: &SerialPort,
+) -> Result<(ReadableStreamDefaultReader, WritableStreamDefaultWriter)> {
+    let reader = match port
+        .readable()
+        .get_reader()
+        .dyn_into::<ReadableStreamDefaultReader>()
+    {
+        Ok(reader) => reader,
+        Err(_) => {
+            give_back(port);
+            return Err(Error::Transport(
+                "the browser gave the serial port a reader that does not read byte chunks"
+                    .to_string(),
+            ));
+        }
+    };
+
+    let writer = match port.writable().get_writer() {
+        Ok(writer) => writer,
+        Err(e) => {
+            // The reader holds a lock and `close()` rejects while either stream
+            // is locked, so it goes first. Releasing it bare is safe here, unlike
+            // in the `Drop` teardown: nothing has read through it yet, so there
+            // is no pending read for the release to reject.
+            reader.release_lock();
+            give_back(port);
+            return Err(Error::Transport(format!(
+                "cannot write to the serial port: {}",
+                describe(&e)
+            )));
+        }
+    };
+    Ok((reader, writer))
+}
+
 impl WebSerialTransport {
     /// Open a port the browser handed over, at [`DEFAULT_BAUD`].
     ///
@@ -276,61 +353,17 @@ impl WebSerialTransport {
     /// Open a port the browser handed over, at `baud`.
     ///
     /// The line is configured at 8N1 (8 data bits, no parity, one stop bit) with no
-    /// flow control, the same line the native transport opens. Every field is set
-    /// explicitly rather than left to the specification's defaults, so both
-    /// implementations of the seam state the same configuration in code.
+    /// flow control, the same line the native transport opens.
     ///
     /// The reader and the writer are taken here and held for the transport's life.
     /// A `SerialPort`'s streams can be locked by one reader at a time. A reader
     /// taken per read would have to release its lock while a chunk was still in
     /// flight.
     pub async fn open_at(port: SerialPort, baud: u32) -> Result<Self> {
-        let options = SerialOptions::new(baud);
-        options.set_data_bits(8);
-        options.set_stop_bits(1);
-        options.set_parity(ParityType::None);
-        options.set_flow_control(FlowControlType::None);
-        options.set_buffer_size(BUFFER_SIZE);
-
-        await_js(port.open(&options), "opening the serial port")
+        await_js(port.open(&line_options(baud)), "opening the serial port")
             .await
             .map_err(open_error)?;
-
-        // From here the port is **open**, and every failure below has to give it
-        // back before it reports. There is no transport yet for `Drop` to run
-        // against, and a port left open cannot be opened again -- so a reader the
-        // browser would not hand over would otherwise cost this tab the port
-        // permanently, for the rest of the page's life.
-        let reader = match port
-            .readable()
-            .get_reader()
-            .dyn_into::<ReadableStreamDefaultReader>()
-        {
-            Ok(reader) => reader,
-            Err(_) => {
-                give_back(&port);
-                return Err(Error::Transport(
-                    "the browser gave the serial port a reader that does not read byte chunks"
-                        .to_string(),
-                ));
-            }
-        };
-
-        let writer = match port.writable().get_writer() {
-            Ok(writer) => writer,
-            Err(e) => {
-                // The reader holds a lock and `close()` rejects while either
-                // stream is locked, so it goes first. Releasing it bare is safe
-                // here, unlike in the `Drop` teardown: nothing has read through it
-                // yet, so there is no pending read for the release to reject.
-                reader.release_lock();
-                give_back(&port);
-                return Err(Error::Transport(format!(
-                    "cannot write to the serial port: {}",
-                    describe(&e)
-                )));
-            }
-        };
+        let (reader, writer) = take_streams(&port)?;
 
         Ok(Self {
             port,
@@ -530,6 +563,36 @@ impl Serial for WebSerialTransport {
             });
         }
 
+        Ok(())
+    }
+
+    async fn set_baud(&mut self, baud: u32) -> Result<()> {
+        // The order is the drop teardown's, with one difference: the writer is
+        // closed rather than aborted, so a write still queued reaches the line at
+        // the rate it was written for. The module docs say why the retained read
+        // is let go here and nowhere else.
+        let _ = JsFuture::from(self.reader.cancel()).await;
+        self.reader.release_lock();
+        self.pending = None;
+
+        let _ = JsFuture::from(self.writer.close()).await;
+        self.writer.release_lock();
+
+        await_js(
+            self.port.close(),
+            "closing the serial port to change its rate",
+        )
+        .await?;
+        await_js(
+            self.port.open(&line_options(baud)),
+            "opening the serial port at the new rate",
+        )
+        .await
+        .map_err(open_error)?;
+
+        let (reader, writer) = take_streams(&self.port)?;
+        self.reader = reader;
+        self.writer = writer;
         Ok(())
     }
 }

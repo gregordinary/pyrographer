@@ -223,6 +223,37 @@ impl Serial for SerialTransport {
             .write_all(data)
             .map_err(|e| io_error(e, "serial write", WRITE_TIMEOUT))
     }
+
+    async fn set_baud(&mut self, baud: u32) -> Result<()> {
+        // What is already written goes out at the rate it was written for. On Unix
+        // this waits for the kernel's buffer to drain onto the wire.
+        self.port
+            .flush()
+            .map_err(|e| io_error(e, "serial flush", WRITE_TIMEOUT))?;
+        let mut settings = self
+            .port
+            .get_configuration()
+            .map_err(|e| Error::Transport(format!("cannot read the line's settings: {e}")))?;
+        settings
+            .set_baud_rate(baud)
+            .map_err(|e| rate_error(e, baud))?;
+        self.port
+            .set_configuration(&settings)
+            .map_err(|e| rate_error(e, baud))
+    }
+}
+
+/// Turn a refused rate into an error that names it.
+///
+/// A rate the platform or the adapter cannot run is the caller's to change, so it
+/// is [`Error::InvalidRequest`]. Anything else keeps the system's words.
+fn rate_error(err: io::Error, baud: u32) -> Error {
+    match err.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported => {
+            Error::InvalidRequest(format!("the serial port cannot run at {baud} baud: {err}"))
+        }
+        _ => Error::Transport(format!("cannot change the line to {baud} baud: {err}")),
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -237,6 +268,19 @@ mod tests {
         let path = std::fs::read_link(format!("/proc/self/fd/{}", far.as_raw_fd()))
             .expect("the far side's path");
         (near, path.to_string_lossy().into_owned())
+    }
+
+    /// The rate changes on the open line, and the port's own settings say so to
+    /// any other handle on it.
+    #[test]
+    fn the_rate_changes_in_place() {
+        let (_near, path) = pty();
+        let mut line = SerialTransport::open(&path).expect("the line opens");
+        pollster::block_on(line.set_baud(921_600)).expect("the rate changes");
+
+        let other = SerialPort::open(&path, serial2::KeepSettings).expect("another handle");
+        let rate = other.get_configuration().unwrap().get_baud_rate().unwrap();
+        assert_eq!(rate, 921_600);
     }
 
     /// A port is claimed while it is open. A second open, here pyrographer's own,
