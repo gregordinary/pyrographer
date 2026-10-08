@@ -314,9 +314,12 @@ impl Error {
                  USB path instead. A powered USB-2 hub inline is the fix that works most often."
                     .to_string(),
             ),
+            // Every transport raises this, a serial port as well as a USB board, so
+            // the remedy names what they share and says where replugging helps.
             Error::Busy(_) => Some(
-                "another process or a kernel driver holds the device. Close any other flashing \
-                 tool, then replug the board."
+                "another program or a kernel driver holds the device. Close any other terminal \
+                 or flashing tool that has it open. A USB board that a kernel driver holds can \
+                 need replugging."
                     .to_string(),
             ),
             Error::AgentWriteFailed { .. } => Some(

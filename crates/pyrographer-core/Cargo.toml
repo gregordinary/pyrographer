@@ -74,3 +74,8 @@ web-sys = { workspace = true, features = [
 
 [dev-dependencies]
 pollster.workspace = true
+
+# The port-claim tests open a pseudo-terminal pair, which serial2 offers behind its
+# own `unix` feature. It adds no crate, and only the tests turn it on.
+[target.'cfg(unix)'.dev-dependencies]
+serial2 = { workspace = true, features = ["unix"] }

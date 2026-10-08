@@ -31,6 +31,9 @@
 //! runs at whatever rate its build sets, and an RK3576's runs at 1500000.
 //! [`SerialTransport::open`] uses the default, and [`SerialTransport::open_at`]
 //! takes the rate as a parameter.
+//!
+//! The transport claims its port as it opens it. [`SerialTransport`] says how, and
+//! why.
 
 use serial2::SerialPort;
 use std::io;
@@ -59,8 +62,32 @@ const READ_TIMEOUT: Duration = Duration::from_secs(1);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The native serial transport, backed by serial2.
+///
+/// # Claiming the port
+///
+/// serial2 opens a port and claims nothing. Another program with the same port open
+/// reads from the same line, and the two programs split the bytes between them.
+/// During a transfer, a terminal left open in another window takes the receiver's
+/// `ACK`s. The transfer then fails, and the failure looks like the board's.
+///
+/// On Unix the transport therefore takes an exclusive lock on the port as it opens
+/// it, and refuses a port another program has locked. The operating system is
+/// asked, not told, as with a block device's exclusive open. The terminal programs
+/// take the same lock: tio on every port it opens, and picocom in its usual build.
+/// Each of them and pyrographer therefore refuse a port the other holds.
+/// **\[UNVERIFIED\]**
+///
+/// The lock is advisory. A program that takes no lock, such as `cat` or `screen`,
+/// can still open the port, and the transport cannot see it.
+///
+/// On Windows the transport takes no lock. A COM port's driver refuses a second
+/// open while the port is open. serial2 asks for no exclusive access of its own, so
+/// the refusal is the driver's. **\[UNVERIFIED\]**
 pub struct SerialTransport {
     port: SerialPort,
+    /// The port's lock, held for as long as the transport is.
+    #[cfg(unix)]
+    _claim: std::fs::File,
 }
 
 impl SerialTransport {
@@ -82,13 +109,43 @@ impl SerialTransport {
     /// runs at 115200, the rate its ROM sets. A board's console runs at whatever
     /// rate its build sets, so the rate is a parameter here, and the console flow
     /// asks for it.
+    ///
+    /// A port another program holds is refused with [`Error::Busy`], as
+    /// [`SerialTransport`] describes.
     pub fn open_at(path: &str, baud: u32) -> Result<Self> {
         let mut port = SerialPort::open(path, baud).map_err(|e| open_error(e, path))?;
+        #[cfg(unix)]
+        let claim = claim(&port, path)?;
         port.set_read_timeout(READ_TIMEOUT)
             .map_err(|e| open_error(e, path))?;
         port.set_write_timeout(WRITE_TIMEOUT)
             .map_err(|e| open_error(e, path))?;
-        Ok(Self { port })
+        Ok(Self {
+            port,
+            #[cfg(unix)]
+            _claim: claim,
+        })
+    }
+}
+
+/// Take the exclusive lock on an open port, or refuse a port another program has
+/// locked.
+///
+/// The lock is taken through a second handle on the same open port. It belongs to
+/// what both handles share, so it holds until the transport closes them.
+#[cfg(unix)]
+fn claim(port: &SerialPort, path: &str) -> Result<std::fs::File> {
+    let handle = port.try_clone().map_err(|e| open_error(e, path))?;
+    let file = std::fs::File::from(std::os::fd::OwnedFd::from(handle));
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Busy(format!(
+            "serial port {path} is in use: another program holds its lock. A terminal such as \
+             tio or picocom holds the port for as long as it is open. Close it, then try again."
+        ))),
+        Err(std::fs::TryLockError::Error(e)) => Err(Error::Transport(format!(
+            "cannot claim serial port {path}: {e}"
+        ))),
     }
 }
 
@@ -101,8 +158,10 @@ impl SerialTransport {
 ///
 /// A refused permission is [`Error::Transport`] naming the path and the remedy. On
 /// Linux it is the common failure, from a user outside the `dialout` or `uucp`
-/// group, so the message names both groups. Everything else is
-/// [`Error::Transport`] with the system's own words and the path.
+/// group, so the message names both groups. On Windows, the same refusal is what a
+/// COM port's driver answers while another program has the port open, so there it
+/// is [`Error::Busy`]. Everything else is [`Error::Transport`] with the system's own
+/// words and the path.
 fn open_error(err: io::Error, path: &str) -> Error {
     match err.kind() {
         io::ErrorKind::NotFound => Error::InvalidRequest(format!(
@@ -110,6 +169,12 @@ fn open_error(err: io::Error, path: &str) -> Error {
              /dev/ttyUSB0 or /dev/ttyACM0, and `ls /dev/ttyUSB* /dev/ttyACM*` lists them. On \
              Windows, it is a COM port."
         )),
+        #[cfg(windows)]
+        io::ErrorKind::PermissionDenied => Error::Busy(format!(
+            "serial port {path} is in use: Windows refused to open it, which is what it does \
+             while another program has the port open. Close that program, then try again."
+        )),
+        #[cfg(not(windows))]
         io::ErrorKind::PermissionDenied => Error::Transport(format!(
             "cannot open serial port {path}: permission denied. On Linux, access usually \
              requires membership of the 'dialout' or 'uucp' group. Add your user to that group, \
@@ -157,5 +222,55 @@ impl Serial for SerialTransport {
         self.port
             .write_all(data)
             .map_err(|e| io_error(e, "serial write", WRITE_TIMEOUT))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// A pseudo-terminal, and the path its far side opens at. The pair's own
+    /// handle on that side takes no lock, so it does not get in the way.
+    fn pty() -> (SerialPort, String) {
+        let (near, far) = SerialPort::pair().expect("a pseudo-terminal pair");
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", far.as_raw_fd()))
+            .expect("the far side's path");
+        (near, path.to_string_lossy().into_owned())
+    }
+
+    /// A port is claimed while it is open. A second open, here pyrographer's own,
+    /// is refused as busy, and the claim ends when the first transport is dropped.
+    #[test]
+    fn a_port_that_is_held_is_refused_and_released_on_drop() {
+        let (_near, path) = pty();
+
+        let first = SerialTransport::open(&path).expect("the first open claims the port");
+        let second = SerialTransport::open(&path);
+        let Err(Error::Busy(message)) = second else {
+            panic!("a held port must be refused as busy");
+        };
+        assert!(message.contains(&path), "{message}");
+        assert!(message.contains("tio"), "{message}");
+
+        drop(first);
+        SerialTransport::open(&path).expect("the claim ended with the transport");
+    }
+
+    /// The claim is the same lock tio and picocom take, so a lock another program
+    /// took, modeled here by a second open file, is refused too.
+    #[test]
+    fn a_port_another_program_locked_is_refused() {
+        let (_near, path) = pty();
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("another program's open");
+        other.try_lock().expect("another program's lock");
+
+        assert!(matches!(SerialTransport::open(&path), Err(Error::Busy(_))));
+        drop(other);
+        SerialTransport::open(&path).expect("free once the other program closes it");
     }
 }

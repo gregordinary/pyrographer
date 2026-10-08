@@ -57,6 +57,13 @@
 //! the caller asked for. The surplus is held and served first on the next read.
 //! Natively, the operating system's buffer does this, and the seam never sees it.
 //!
+//! ## Claiming the port
+//!
+//! The native transport locks its port against other programs. Here the browser
+//! opens the port, and a page holds no file to lock. A second open of a port the
+//! page already has open is refused by the browser itself. Whether the browser
+//! locks the port against other programs is its own affair. **\[UNVERIFIED\]**
+//!
 //! ## Closing the port
 //!
 //! **The port is given back on drop.** A WebUSB device that stays open can be
