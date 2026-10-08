@@ -19,8 +19,9 @@ mod job;
 
 pub use job::{
     Aim, BootstrapJob, BootstrapWork, ConsoleJob, ConsoleReport, ConsoleTask, ConsoleWork, Ended,
-    IngenicBootstrapWork, Job, LayoutSource, Measured, Outcome, OwnedRecoveryRequest,
-    OwnedUartBoot, RecoveryJob, RecoveryWork, Report, StarfiveTask, Stoppable, Task, Work,
+    IngenicBootstrapWork, Job, LayoutSource, Measured, Outcome, OwnedMediatekBoot,
+    OwnedRecoveryRequest, OwnedUartBoot, RecoveryJob, RecoveryWork, Report, RomTask, Stoppable,
+    Task, Work,
 };
 
 pub(crate) use crate::platform::lock;
@@ -29,7 +30,7 @@ use pyrographer_core::Error;
 use pyrographer_core::agent::{Caps, FlashAgent, FlashInfo};
 use pyrographer_core::block::BlockDevice;
 use pyrographer_core::bootstrap::ingenic::IngenicLoader;
-use pyrographer_core::bootstrap::starfive;
+use pyrographer_core::bootstrap::{mediatek, starfive};
 use pyrographer_core::codec::ingenic_boot::CpuInfo;
 use pyrographer_core::codec::rkboot::LoaderImage;
 use pyrographer_core::discovery::DeviceInfo;
@@ -636,6 +637,11 @@ pub struct Recovery {
     pub spl: Option<PickedBlob>,
     /// A U-Boot FIT payload, on the same terms as `spl`.
     pub uboot: Option<PickedBlob>,
+    /// A MediaTek BL2, the raw `bl2.bin` of a RAM-boot TF-A build. A MediaTek RAM
+    /// boot needs it and [`fip`](Self::fip).
+    pub bl2: Option<PickedBlob>,
+    /// The FIP a MediaTek BL2 loads, which holds BL31 and U-Boot.
+    pub fip: Option<PickedBlob>,
     /// A recovery plan waiting to be agreed to.
     pub pending: Option<RecoveryPending>,
     /// The job in flight, if there is one.
@@ -659,6 +665,8 @@ impl Recovery {
         self.agent.is_some()
             || self.spl.is_some()
             || self.uboot.is_some()
+            || self.bl2.is_some()
+            || self.fip.is_some()
             || self.pending.is_some()
             || self.job.is_some()
     }
@@ -1067,6 +1075,20 @@ impl<T: Transport> Session<T> {
         self.recovery.pending = None;
     }
 
+    /// Take a MediaTek BL2, or take it away.
+    ///
+    /// A MediaTek RAM boot has no plan to discard, because it writes nothing. Its
+    /// files are checked when the boot is asked for.
+    pub fn set_recovery_bl2(&mut self, bl2: Option<PickedBlob>) {
+        self.recovery.bl2 = bl2;
+    }
+
+    /// Take a MediaTek FIP, or take it away. See
+    /// [`set_recovery_bl2`](Self::set_recovery_bl2).
+    pub fn set_recovery_fip(&mut self, fip: Option<PickedBlob>) {
+        self.recovery.fip = fip;
+    }
+
     /// Plan a StarFive recovery: the dry run.
     ///
     /// It is pure and **synchronous**. Unlike a USB
@@ -1184,11 +1206,50 @@ impl<T: Transport> Session<T> {
         })
     }
 
-    /// Make a StarFive job over an opened serial port.
+    /// The files a MediaTek RAM boot sends, checked and owned for the job.
+    ///
+    /// The MediaTek counterpart of [`prepare_ram_boot`](Self::prepare_ram_boot). It
+    /// makes the same check of its files the boot's plan makes, before the port is
+    /// opened: a BL2 for a flash medium, and a BL2 and a FIP given in each other's
+    /// place, are refused. `prompt` is the prompt of the U-Boot in the FIP, where the
+    /// job stops it.
+    pub fn prepare_mediatek_boot(
+        &self,
+        port: &str,
+        chip: mediatek::Chip,
+        rates: mediatek::Rates,
+        prompt: &str,
+    ) -> Result<OwnedMediatekBoot, Error> {
+        if port.trim().is_empty() {
+            return Err(Error::InvalidRequest(
+                "name the serial port the board is on, for example /dev/ttyUSB0".to_string(),
+            ));
+        }
+        let (Some(bl2), Some(fip)) = (&self.recovery.bl2, &self.recovery.fip) else {
+            return Err(Error::InvalidRequest(
+                "a MediaTek RAM boot sends BL2 and a FIP. Choose both".to_string(),
+            ));
+        };
+        mediatek::plan_uart_boot(&mediatek::UartBootRequest {
+            chip,
+            bl2: &bl2.bytes,
+            fip: &fip.bytes,
+            rates,
+        })?;
+        Ok(OwnedMediatekBoot {
+            chip,
+            bl2: bl2.bytes.clone(),
+            fip: fip.bytes.clone(),
+            rates,
+            prompt: prompt.to_string(),
+        })
+    }
+
+    /// Make a BootROM job over an opened serial port.
     ///
     /// The serial counterpart of [`start_bootstrap`](Self::start_bootstrap). It
     /// takes an opened [`Serial`] transport rather than lending an agent, because
-    /// the job holds no [`FlashAgent`] and hands none back. `None` when a StarFive
+    /// the job holds no [`FlashAgent`] and hands none back. `None` when a BootROM
     /// job is already running, and the transport it was handed is then dropped,
     /// closing the port. A USB job can run alongside one, because they use
     /// different transports on different flows and do not contend.
@@ -1198,7 +1259,7 @@ impl<T: Transport> Session<T> {
     pub fn start_recovery<S: Serial + 'static>(
         &mut self,
         serial: S,
-        task: StarfiveTask,
+        task: RomTask,
         now: f64,
         wake: Wake,
     ) -> Option<RecoveryWork<S>> {
@@ -1645,6 +1706,7 @@ impl<T: Transport> Session<T> {
             | Report::IngenicBootstrapped(_)
             | Report::Recovered
             | Report::UartBooted
+            | Report::MediatekBooted { .. }
             | Report::TableWritten { .. }
             | Report::FirmwareWritten { .. } => {}
         }

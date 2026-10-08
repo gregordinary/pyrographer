@@ -1684,7 +1684,7 @@ fn type_recovery_port(session: &mut Session<ScriptedTransport>, what: &str) {
 
 /// A confirmed recovery, minted through the whole gate (plan, type the port,
 /// confirm), for a test that needs one to hand to `start_recovery`.
-fn a_confirmed_recovery() -> StarfiveTask {
+fn a_confirmed_recovery() -> RomTask {
     let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
     session.set_recovery_agent(Some(a_blob(a_recovery_agent())));
     session.set_recovery_uboot(Some(a_blob(a_fit())));
@@ -1693,7 +1693,7 @@ fn a_confirmed_recovery() -> StarfiveTask {
         .expect("a plan");
     type_recovery_port(&mut session, "/dev/ttyUSB0");
     let (_, request, confirmed) = session.confirm_recovery().expect("the port was typed");
-    StarfiveTask::Recover { request, confirmed }
+    RomTask::Recover { request, confirmed }
 }
 
 /// The StarFive recovery flow, end to end, with neither a board nor a window.
@@ -1747,7 +1747,7 @@ fn a_recovery_plans_confirms_and_runs_against_a_scripted_serial() {
     let work = session
         .start_recovery(
             serial,
-            StarfiveTask::Recover { request, confirmed },
+            RomTask::Recover { request, confirmed },
             0.0,
             no_wake(),
         )
@@ -1928,7 +1928,7 @@ fn a_ram_boot_runs_against_a_scripted_serial_and_stops_at_the_prompt() {
     let serial = ScriptedSerial::new(steps);
 
     let work = session
-        .start_recovery(serial, StarfiveTask::RamBoot(boot), 0.0, no_wake())
+        .start_recovery(serial, RomTask::StarfiveRamBoot(boot), 0.0, no_wake())
         .expect("nothing else is running");
     pollster::block_on(work.run());
     assert!(session.harvest_recovery());
@@ -1980,6 +1980,107 @@ fn preparing_a_ram_boot_refuses_what_it_should() {
     assert!(
         matches!(
             session.prepare_ram_boot("/dev/ttyUSB0", "=> "),
+            Err(Error::InvalidRequest(_))
+        ),
+        "the two files swapped"
+    );
+}
+
+/// A MediaTek RAM boot, end to end, with neither a board nor a window.
+///
+/// Like the StarFive one, it needs no plan screen. Its files are checked when it is
+/// prepared, and it runs against core's scripted MediaTek board, which asserts
+/// every byte: the handshake, BL2 checked by the BootROM's checksum, the FIP in
+/// packets, and the Ctrl-C that stops the countdown. It is reported booted with
+/// what the BootROM said the chip is, and the transfer log reads step by step.
+#[test]
+fn a_mediatek_ram_boot_runs_against_a_scripted_serial_and_stops_at_the_prompt() {
+    use pyrographer_core::bootstrap::mediatek::{self, testing};
+
+    let chip = mediatek::Chip::parse("mt7986").unwrap();
+    let (bl2, fip) = (testing::bl2(), testing::fip());
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    session.set_recovery_bl2(Some(a_blob(bl2.clone())));
+    session.set_recovery_fip(Some(a_blob(fip.clone())));
+    let boot = session
+        .prepare_mediatek_boot(
+            "/dev/ttyUSB0",
+            chip,
+            mediatek::Rates::default(),
+            testing::PROMPT,
+        )
+        .expect("both files, and a port");
+
+    let serial = ScriptedSerial::new(testing::whole_boot(&bl2, &fip, mediatek::Rates::default()));
+    let work = session
+        .start_recovery(serial, RomTask::MediatekRamBoot(boot), 0.0, no_wake())
+        .expect("nothing else is running");
+    pollster::block_on(work.run());
+    assert!(session.harvest_recovery());
+
+    let Some(Ok(Report::MediatekBooted {
+        identity,
+        console_baud,
+    })) = &session.last
+    else {
+        panic!("it is reported booted: {:?}", session.last.is_some());
+    };
+    assert_eq!(identity.hw_code, 0x7986);
+    assert_eq!(*console_baud, 115_200);
+    assert!(
+        session
+            .recovery
+            .transcript
+            .contains("Starting UART download handshake"),
+        "{}",
+        session.recovery.transcript
+    );
+
+    let transfer = &session.recovery.transfer;
+    for line in [
+        "the BootROM answered the handshake",
+        "the BootROM moved the line to 460800 baud",
+        "BL2 moved the line to 921600 baud",
+        "FIP packet 2 accepted",
+        "the line is back at 115200 baud, the console's rate",
+    ] {
+        assert!(transfer.contains(line), "{line:?} in {transfer}");
+    }
+}
+
+/// A MediaTek RAM boot refuses before the port is opened: with no port, with a
+/// file missing, and with BL2 and the FIP given in each other's place.
+#[test]
+fn preparing_a_mediatek_boot_refuses_what_it_should() {
+    use pyrographer_core::bootstrap::mediatek::{self, testing};
+
+    let chip = mediatek::Chip::parse("mt7986").unwrap();
+    let rates = mediatek::Rates::default();
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    session.set_recovery_bl2(Some(a_blob(testing::bl2())));
+    assert!(
+        session
+            .prepare_mediatek_boot("/dev/ttyUSB0", chip, rates, "=> ")
+            .is_err(),
+        "no FIP"
+    );
+
+    session.set_recovery_fip(Some(a_blob(testing::fip())));
+    assert!(
+        session
+            .prepare_mediatek_boot(" ", chip, rates, "=> ")
+            .is_err(),
+        "no port"
+    );
+    session
+        .prepare_mediatek_boot("/dev/ttyUSB0", chip, rates, "=> ")
+        .expect("both files and a port");
+
+    session.set_recovery_bl2(Some(a_blob(testing::fip())));
+    session.set_recovery_fip(Some(a_blob(testing::bl2())));
+    assert!(
+        matches!(
+            session.prepare_mediatek_boot("/dev/ttyUSB0", chip, rates, "=> "),
             Err(Error::InvalidRequest(_))
         ),
         "the two files swapped"

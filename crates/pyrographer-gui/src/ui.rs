@@ -38,7 +38,7 @@ use crate::state::{
     self, Aim, Chosen, Confirmation, Measured, Outcome, Plan, Report, Stoppable, Table, Task,
 };
 
-use crate::app::{PortField, RecoveryFileKind};
+use crate::app::{PortField, RecoveryFileKind, SerialRom};
 use pyrographer_core::codec::splhdr::Origin;
 
 use crate::app::{IngenicStageKind, MaskromStageKind};
@@ -3595,32 +3595,32 @@ fn ingenic_bootstrap_panel(
     );
 }
 
-/// The StarFive serial recovery entry, which opens the serial flow.
+/// The serial BootROM entry, which opens the serial flow.
 ///
-/// StarFive's JH7110 recovers over a UART, not the USB bus. It is therefore its own
-/// section, not a board in the device list with most verbs grayed. A recovery
-/// target has no LBAs, no partitions and no geometry, so there is nothing of the
-/// uniform verb surface to disable. One fact about it must be stated plainly:
-/// **the write is not read back**. This section states it, and the plan states it
-/// again.
+/// A StarFive JH7110 and a MediaTek MT7986 are reached through their BootROMs over a
+/// UART, not the USB bus. They are therefore a section of their own, not boards in
+/// the device list with most verbs grayed. A BootROM on a serial line has no LBAs,
+/// no partitions and no geometry, so there is nothing of the uniform verb surface
+/// to disable. One fact about a StarFive recovery must be stated plainly: **the
+/// write is not read back**. This section states it, and the plan states it again.
 ///
-/// Serial recovery cannot be discovered. A JH7110 in UART recovery is just a
-/// serial port, and nothing on it announces the board. No scan reveals it as one
-/// reveals a USB board, so it is declared. The section is shut until a person
-/// opens it, and its heading is the toggle. Once the flow holds a file, a plan or
-/// a job, it stays open, and the toggle says why it cannot be shut.
+/// A BootROM on a serial line cannot be discovered. It is just a serial port, and
+/// nothing on it announces the board. No scan reveals it as one reveals a USB board,
+/// so it is declared: the section is shut until a person opens it, and its first
+/// row names the chip. Once the flow holds a file, a plan or a job, it stays open,
+/// and the toggle says why it cannot be shut.
 fn recovery_entry(app: &mut App, ui: &mut egui::Ui) {
     ui.separator();
     let active = app.session.recovery.is_active();
     let open = app.show_recovery || active;
     let toggle = ui
         .add_enabled_ui(!active, |ui| {
-            disclosure(ui, "StarFive recovery (serial)", open, Level::Section)
+            disclosure(ui, "Serial BootROM", open, Level::Section)
         })
         .inner
         .explain(
-            "Recover a StarFive JH7110 over its UART: write its QSPI NOR flash through the \
-             recovery agent, or boot U-Boot in RAM.",
+            "Reach a board's BootROM over its UART: recover a StarFive JH7110's QSPI NOR \
+             flash through its agent, or boot U-Boot in RAM on a JH7110 or a MediaTek MT7986.",
         )
         .explain_disabled(
             "The section stays open while it holds a chosen file, a plan or a running job.",
@@ -3696,7 +3696,76 @@ fn port_field(app: &mut App, ui: &mut egui::Ui, column: Column, which: PortField
     });
 }
 
+/// The serial BootROM form: the chip, then what that chip's BootROM is sent.
+///
+/// The chip comes first because everything after it depends on it. A JH7110 can be
+/// recovered through StarFive's agent or booted in RAM, and a MediaTek chip booted
+/// in RAM. The form draws the files and the buttons of the chip it names, and
+/// nothing of the other, as the command line's `uartboot --rom` takes one chip's
+/// files and refuses the other's. The port, the job and what the last job left are
+/// the same for every chip.
 fn recovery_section(app: &mut App, ui: &mut egui::Ui) {
+    let column = Column::fit(
+        ui,
+        &[
+            "Chip",
+            "Port",
+            "Recovery agent",
+            "SPL",
+            "U-Boot payload",
+            "BL2",
+            "FIP",
+            "BL2 rate",
+            "FIP rate",
+        ],
+    );
+    let idle = !app.is_recovering();
+
+    let rom = app.recover.rom;
+    column
+        .field(ui, "Chip", |ui| {
+            ui.add_enabled_ui(idle, |ui| {
+                egui::ComboBox::from_id_salt("serial rom")
+                    .selected_text(rom.name())
+                    .show_ui(ui, |ui| {
+                        for candidate in SerialRom::all() {
+                            ui.selectable_value(&mut app.recover.rom, candidate, candidate.name());
+                        }
+                    })
+                    .response
+            })
+            .inner
+        })
+        .explain(
+            "A serial line does not say which BootROM is on its far end, and the BootROMs \
+             speak unrelated protocols, so name the board's chip.",
+        )
+        .explain_disabled("The chip stays as it is while a job runs.");
+
+    match app.recover.rom {
+        SerialRom::Jh7110 => starfive_form(app, ui, column, idle),
+        SerialRom::Mediatek(chip) => mediatek_form(app, ui, column, idle, chip),
+    }
+
+    // What the board said during the last job, kept once it has ended. The
+    // agent's own words are the best account of a write that failed.
+    if app.session.recovery.job.is_none() && !app.session.recovery.transcript.is_empty() {
+        ui.add_space(4.0);
+        ui.weak("What the board printed during the last job:");
+        let transcript = app.session.recovery.transcript.clone();
+        transcript_box(ui, &transcript);
+    }
+    // And what the transfer did, which says whether a block was resent.
+    if app.session.recovery.job.is_none() && !app.session.recovery.transfer.is_empty() {
+        ui.weak("The last job's transfer, step by step:");
+        let transfer = app.session.recovery.transfer.clone();
+        transcript_box(ui, &transfer);
+    }
+}
+
+/// A StarFive JH7110's half of the form: its three files, a recovery, and a RAM
+/// boot.
+fn starfive_form(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool) {
     prose(
         ui,
         "The JH7110 BootROM has no USB. Strap the board into UART recovery, connect a USB-serial \
@@ -3706,14 +3775,7 @@ fn recovery_section(app: &mut App, ui: &mut egui::Ui) {
          flash.",
     );
 
-    let column = Column::fit(ui, &["Port", "Recovery agent", "SPL", "U-Boot payload"]);
-    port_field(
-        app,
-        ui,
-        column,
-        PortField::Recovery,
-        "Port for the StarFive recovery",
-    );
+    port_field(app, ui, column, PortField::Recovery, "Port for the BootROM");
 
     recovery_file_row(
         app,
@@ -3744,7 +3806,6 @@ fn recovery_section(app: &mut App, ui: &mut egui::Ui) {
     let has_spl = app.session.recovery.spl.is_some();
     let has_uboot = app.session.recovery.uboot.is_some();
     let has_port = !app.recover.port.trim().is_empty();
-    let idle = !app.is_recovering();
 
     ui.add_space(4.0);
     column.under(ui, |ui| {
@@ -3785,29 +3846,107 @@ fn recovery_section(app: &mut App, ui: &mut egui::Ui) {
             }
         });
     });
-
-    // What the board said during the last job, kept once it has ended. The
-    // agent's own words are the best account of a write that failed.
-    if app.session.recovery.job.is_none() && !app.session.recovery.transcript.is_empty() {
-        ui.add_space(4.0);
-        ui.weak("What the board printed during the last job:");
-        let transcript = app.session.recovery.transcript.clone();
-        transcript_box(ui, &transcript);
-    }
-    // And what the transfer did, which says whether a block was resent.
-    if app.session.recovery.job.is_none() && !app.session.recovery.transfer.is_empty() {
-        ui.weak("The last job's transfer, block by block:");
-        let transfer = app.session.recovery.transfer.clone();
-        transcript_box(ui, &transfer);
-    }
 }
 
-/// One of a recovery's three files: what it is, whether it is chosen, and the
+/// A MediaTek chip's half of the form: BL2, the FIP, the two rates, and a RAM boot.
+///
+/// The rates are drawn, rather than kept in a menu, because an adapter that cannot
+/// carry the defaults is the likeliest reason a first boot fails, and the fix is to
+/// lower one of them.
+fn mediatek_form(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    column: Column,
+    idle: bool,
+    chip: pyrographer_core::bootstrap::mediatek::Chip,
+) {
+    prose(
+        ui,
+        format!(
+            "The {} BootROM listens on the board's debug UART for a moment after power-on, \
+             whatever the board boots from. Connect a USB-serial adapter, name its port, and \
+             choose BL2 and the FIP. Start the boot with the board powered off, then power it \
+             on. BL2 goes to the BootROM, the FIP to BL2, and U-Boot is stopped at its prompt. \
+             Nothing is written.",
+            chip.name().to_ascii_uppercase()
+        ),
+    );
+
+    port_field(app, ui, column, PortField::Recovery, "Port for the BootROM");
+
+    recovery_file_row(
+        app,
+        ui,
+        column,
+        RecoveryFileKind::Bl2,
+        "BL2",
+        "bl2.bin of a TF-A built for a RAM boot",
+    );
+    recovery_file_row(
+        app,
+        ui,
+        column,
+        RecoveryFileKind::Fip,
+        "FIP",
+        "BL31 and U-Boot, as *-bl31-uboot.fip",
+    );
+
+    column
+        .field(ui, "BL2 rate", |ui| {
+            ui.add_enabled(
+                idle,
+                egui::DragValue::new(&mut app.recover.rates.bl2)
+                    .speed(100.0)
+                    .range(9_600..=4_000_000),
+            )
+        })
+        .explain(
+            "The rate the BootROM takes BL2 at. Lower it for an adapter that cannot carry it.",
+        );
+    column
+        .field(ui, "FIP rate", |ui| {
+            ui.add_enabled(
+                idle,
+                egui::DragValue::new(&mut app.recover.rates.fip)
+                    .speed(100.0)
+                    .range(9_600..=4_000_000),
+            )
+        })
+        .explain("The rate BL2 takes the FIP at. Lower it for an adapter that cannot carry it.");
+
+    let has_bl2 = app.session.recovery.bl2.is_some();
+    let has_fip = app.session.recovery.fip.is_some();
+    let has_port = !app.recover.port.trim().is_empty();
+
+    ui.add_space(4.0);
+    column.under(ui, |ui| {
+        let boot = ui
+            .add_enabled(
+                has_bl2 && has_fip && has_port && idle,
+                egui::Button::new("Boot U-Boot in RAM"),
+            )
+            .explain(
+                "Probes for the BootROM, sends BL2 and checks the BootROM's checksum before BL2 \
+                 runs, sends the FIP to BL2, and stops U-Boot at the prompt the console form \
+                 names. Nothing is written. Press it with the board off, then power the board on.",
+            )
+            .explain_disabled(
+                "Name the port, and choose BL2 and the FIP. BL2 must be built for a RAM boot with \
+                 UART download.",
+            );
+        if boot.clicked() {
+            app.ram_boot();
+        }
+    });
+}
+
+/// One of the BootROM form's files: what it is, whether it is chosen, and the
 /// buttons to choose or forget it.
 ///
 /// Which files are needed depends on the job: a recovery needs the agent and at
-/// least one of the others, and a RAM boot the SPL and U-Boot. The buttons enforce
-/// that, not this row, and `note` says it beside an empty row.
+/// least one of the SPL and U-Boot, a StarFive RAM boot the SPL and U-Boot, and a
+/// MediaTek RAM boot BL2 and the FIP. The buttons enforce that, not this row, and
+/// `note` says it beside an empty row.
 fn recovery_file_row(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -3822,6 +3961,8 @@ fn recovery_file_row(
             RecoveryFileKind::Agent => app.session.recovery.agent.as_ref(),
             RecoveryFileKind::Spl => app.session.recovery.spl.as_ref(),
             RecoveryFileKind::Uboot => app.session.recovery.uboot.as_ref(),
+            RecoveryFileKind::Bl2 => app.session.recovery.bl2.as_ref(),
+            RecoveryFileKind::Fip => app.session.recovery.fip.as_ref(),
         };
         blob.map(|blob| (blob.name.clone(), blob.bytes.len() as u64))
     };
@@ -3843,6 +3984,8 @@ fn recovery_file_row(
             RecoveryFileKind::Agent => app.session.set_recovery_agent(None),
             RecoveryFileKind::Spl => app.session.set_recovery_spl(None),
             RecoveryFileKind::Uboot => app.session.set_recovery_uboot(None),
+            RecoveryFileKind::Bl2 => app.session.set_recovery_bl2(None),
+            RecoveryFileKind::Fip => app.session.set_recovery_fip(None),
         }
     }
 }
@@ -3915,7 +4058,7 @@ struct FileRowPressed {
     forget: bool,
 }
 
-/// A StarFive job running: the same shape as [`bootstrap_panel`], for the serial
+/// A BootROM job running: the same shape as [`bootstrap_panel`], for the serial
 /// job, with what the board prints below it.
 ///
 /// A recovery carries the same reminder the plan does. A progress bar filling up
@@ -3969,7 +4112,7 @@ fn recovery_job_panel(app: &App, job: &crate::state::RecoveryJob, ui: &mut egui:
                 lines
             }
         };
-        ui.weak("The transfer, block by block:");
+        ui.weak("The transfer, step by step:");
         transcript_box(ui, &lines);
     }
 }
@@ -4569,6 +4712,19 @@ fn success(report: &Report, ui: &mut egui::Ui) {
                  mass-storage gadget. The board's eMMC then appears under Disks, where a write \
                  reads back every window.",
             );
+        }
+        Report::MediatekBooted {
+            identity,
+            console_baud,
+        } => {
+            ui.strong("U-Boot is running in RAM, stopped at its prompt.");
+            // What the BootROM said, shown in full. It is what a first boot on a
+            // board pins, as the Ingenic report's CPU magic is.
+            ui.label(format!("The BootROM reported {identity}."));
+            ui.weak(format!(
+                "Nothing was written. Open the serial console below on the same port, at \
+                 {console_baud} baud, to drive U-Boot from its prompt."
+            ));
         }
         Report::TableWritten { format, authored } => {
             if *authored {
@@ -6847,7 +7003,7 @@ mod tests {
             .session
             .start_recovery(
                 ScriptedSerial::new(Vec::new()),
-                crate::state::StarfiveTask::Recover { request, confirmed },
+                crate::state::RomTask::Recover { request, confirmed },
                 0.0,
                 Box::new(|| {}),
             )
@@ -7161,8 +7317,12 @@ mod tests {
         app.show_recovery = true;
         let words = words_on(&mut app, Tab::Serial);
         assert!(
-            words.contains("StarFive recovery (serial)"),
+            words.contains("Serial BootROM"),
             "the flow is named: {words}"
+        );
+        assert!(
+            words.contains("StarFive JH7110"),
+            "and the chip it is set for: {words}"
         );
         assert!(
             words.contains("board's write is not read back"),
@@ -7193,6 +7353,52 @@ mod tests {
         assert!(words.contains("stopped at its prompt"), "{words}");
         assert!(words.contains("Nothing was written"), "{words}");
         assert!(words.contains("mass-storage gadget"), "{words}");
+    }
+
+    /// Named for a MediaTek chip, the section draws that chip's files, its two
+    /// rates and a RAM boot, and nothing of the JH7110's: no agent, and no
+    /// recovery, which a MediaTek BootROM is not offered.
+    #[test]
+    fn a_mediatek_chip_draws_its_files_and_a_ram_boot_and_no_recovery() {
+        let mut app = an_app();
+        app.show_recovery = true;
+        app.recover.rom = SerialRom::Mediatek(
+            pyrographer_core::bootstrap::mediatek::Chip::parse("mt7986").unwrap(),
+        );
+        let words = words_on(&mut app, Tab::Serial);
+        assert!(words.contains("MediaTek MT7986"), "the chip: {words}");
+        for label in ["BL2", "FIP", "BL2 rate", "FIP rate", "Boot U-Boot in RAM"] {
+            assert!(words.contains(label), "{label}: {words}");
+        }
+        assert!(
+            words.contains("powered off, then power it on"),
+            "and when to power the board on: {words}"
+        );
+        assert!(!words.contains("Plan recovery"), "{words}");
+        assert!(!words.contains("Recovery agent"), "{words}");
+    }
+
+    /// A MediaTek RAM boot's report shows what the BootROM said the chip is, which
+    /// is what a first boot on a board pins, and the rate U-Boot answers at.
+    #[test]
+    fn the_mediatek_report_shows_what_the_bootrom_reported() {
+        let words = drawn_report(&Report::MediatekBooted {
+            identity: pyrographer_core::codec::mtk_brom::Identity {
+                hw_code: 0x7986,
+                sub_code: 0x8a00,
+                hw_version: 0xca01,
+                sw_version: 0x0001,
+            },
+            console_baud: 115_200,
+        });
+        assert!(words.contains("stopped at its prompt"), "{words}");
+        assert!(words.contains("hardware code 0x7986"), "{words}");
+        assert!(words.contains("hardware version 0xca01"), "{words}");
+        assert!(words.contains("115200 baud"), "{words}");
+        assert!(
+            !words.contains("mass-storage"),
+            "a board with no USB device port is not sent to a gadget: {words}"
+        );
     }
 
     /// The console section is inside the serial flow, and declared the same way the
@@ -7318,8 +7524,9 @@ mod tests {
         let mut app = an_app();
         let words = words_on(&mut app, Tab::Serial);
         assert!(
-            words.contains("StarFive recovery (serial)"),
-            "a JH7110 cannot be discovered, so the flow is offered as a deliberate action: {words}"
+            words.contains("Serial BootROM"),
+            "a BootROM on a serial line cannot be discovered, so the flow is offered as a \
+             deliberate action: {words}"
         );
         assert!(
             !words.contains("board's write is not read back"),
@@ -9089,6 +9296,13 @@ mod tests {
             },
         });
 
+        let mut mediatek = an_app();
+        mediatek.tab = Tab::Serial;
+        mediatek.show_recovery = true;
+        mediatek.recover.rom = SerialRom::Mediatek(
+            pyrographer_core::bootstrap::mediatek::Chip::parse("mt7986").unwrap(),
+        );
+
         let mut maskrom = an_app();
         maskrom.tab = Tab::Flash;
         let mut board = a_device(12);
@@ -9108,6 +9322,7 @@ mod tests {
         vec![
             ("a disk's verb surface", flash),
             ("the serial flows", serial),
+            ("a MediaTek BootROM", mediatek),
             ("a board in maskrom", maskrom),
             ("a board in a boot ROM", boot_rom),
         ]
@@ -9145,14 +9360,26 @@ mod tests {
     /// is one section's controls, found by the names a screen reader announces.
     #[test]
     fn a_forms_controls_start_on_one_line() {
-        let sections: [(&str, &[&str]); 3] = [
+        let sections: [(&str, &[&str]); 4] = [
             (
                 "the recovery form",
                 &[
-                    "Port for the StarFive recovery",
+                    "Chip",
+                    "Port for the BootROM",
                     "Choose... Recovery agent",
                     "Choose... SPL",
                     "Choose... U-Boot payload",
+                ],
+            ),
+            (
+                "the MediaTek form",
+                &[
+                    "Chip",
+                    "Port for the BootROM",
+                    "Choose... BL2",
+                    "Choose... FIP",
+                    "BL2 rate",
+                    "FIP rate",
                 ],
             ),
             (
@@ -9262,7 +9489,7 @@ mod tests {
             "Partition table",
             "Author a fresh table",
             "Firmware",
-            "StarFive recovery (serial)",
+            "Serial BootROM",
             "Serial console",
             "U-Boot prompt",
             "Raw stages (no container)",

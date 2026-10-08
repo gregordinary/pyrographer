@@ -14,6 +14,7 @@
 use eframe::egui;
 use pyrographer_core::agent::FlashAgent;
 use pyrographer_core::block::BlockDevice;
+use pyrographer_core::bootstrap::mediatek;
 use pyrographer_core::codec::rkboot::LoaderImage;
 use pyrographer_core::codec::rockusb::ResetMode;
 use pyrographer_core::partition::TableFormat;
@@ -239,13 +240,16 @@ impl Default for AuthorForm {
     }
 }
 
-/// What has been typed into the StarFive form.
+/// What has been typed into the BootROM form.
 ///
 /// The serial flow's counterpart of [`Form`]. The picked files live on the
-/// session's recovery state, as the image does. This form holds the one small
-/// thing entered with them: which serial port the board is on.
+/// session's recovery state, as the image does. This form holds the small things
+/// entered with them: which BootROM is on the line, which serial port the board is
+/// on, and the rates a MediaTek boot's transfers run at.
 #[derive(Default)]
 pub struct RecoverForm {
+    /// Which BootROM the line reaches.
+    pub rom: SerialRom,
     /// What the port is called: natively the path somebody typed, and in a tab
     /// the name [`platform::port_name`] gives the object a chooser handed back.
     ///
@@ -254,6 +258,46 @@ pub struct RecoverForm {
     /// [`PortHandle`](platform::PortHandle), which natively is this same string and
     /// in a tab is the object.
     pub port: String,
+    /// The rates a MediaTek boot's two transfers run at.
+    pub rates: mediatek::Rates,
+}
+
+/// Which BootROM the serial BootROM form speaks to.
+///
+/// A serial line does not say which BootROM is on its far end, and the BootROMs
+/// speak unrelated protocols, so a person names it, as `uartboot --rom` does on the
+/// command line. The choice decides which files the form asks for and what it
+/// offers to do with them: a JH7110 can be recovered or RAM-booted, and a MediaTek
+/// chip RAM-booted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SerialRom {
+    /// A StarFive JH7110.
+    #[default]
+    Jh7110,
+    /// A MediaTek chip.
+    Mediatek(mediatek::Chip),
+}
+
+impl SerialRom {
+    /// Every BootROM the form can name, in the order it offers them.
+    pub fn all() -> Vec<SerialRom> {
+        std::iter::once(SerialRom::Jh7110)
+            .chain(
+                mediatek::Chip::all()
+                    .iter()
+                    .copied()
+                    .map(SerialRom::Mediatek),
+            )
+            .collect()
+    }
+
+    /// What the form calls it: the vendor and the chip.
+    pub fn name(&self) -> String {
+        match self {
+            SerialRom::Jh7110 => "StarFive JH7110".to_string(),
+            SerialRom::Mediatek(chip) => format!("MediaTek {}", chip.name().to_ascii_uppercase()),
+        }
+    }
 }
 
 /// What has been typed into the serial console form.
@@ -334,7 +378,7 @@ pub enum FirmwareFileKind {
     Loader,
 }
 
-/// One file dialog serves all three, so the file it is filling is remembered until
+/// One file dialog serves all five, so the file it is filling is remembered until
 /// it answers. The web build's `choosing_for` has the same shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryFileKind {
@@ -344,6 +388,10 @@ pub enum RecoveryFileKind {
     Spl,
     /// The U-Boot FIT payload, sent as-is.
     Uboot,
+    /// A MediaTek BL2, the raw `bl2.bin` of a RAM-boot TF-A build.
+    Bl2,
+    /// The FIP a MediaTek BL2 loads.
+    Fip,
 }
 
 /// What has been typed and picked into the Ingenic boot-ROM bootstrap form.
@@ -465,9 +513,9 @@ pub enum IngenicStageKind {
 ///
 /// [`ConfirmedRecovery`]: pyrographer_core::recovery::ConfirmedRecovery
 pub enum PendingSerial {
-    /// A StarFive job: a recovery, with the files it writes and the plan's
-    /// confirmation, or a RAM boot, which writes nothing.
-    Starfive(crate::state::StarfiveTask),
+    /// A BootROM job: a StarFive recovery, with the files it writes and the plan's
+    /// confirmation, or a StarFive or MediaTek RAM boot, which writes nothing.
+    Rom(crate::state::RomTask),
     /// A console session: a watch, a gadget, a typed line, a boot plan, or a
     /// boot override that has already been confirmed.
     Console {
@@ -483,12 +531,13 @@ impl PendingSerial {
     /// What to call the work in a fault report, for an open that never answers.
     fn what(&self) -> &'static str {
         match self {
-            PendingSerial::Starfive(crate::state::StarfiveTask::Recover { .. }) => {
+            PendingSerial::Rom(crate::state::RomTask::Recover { .. }) => {
                 "opening the port for a recovery"
             }
-            PendingSerial::Starfive(crate::state::StarfiveTask::RamBoot(_)) => {
-                "opening the port for a RAM boot"
-            }
+            PendingSerial::Rom(
+                crate::state::RomTask::StarfiveRamBoot(_)
+                | crate::state::RomTask::MediatekRamBoot(_),
+            ) => "opening the port for a RAM boot",
             PendingSerial::Console { .. } => "opening the port for a console session",
         }
     }
@@ -1872,7 +1921,7 @@ impl App {
         // confirmation it was opened for, silently. `collect_bootstrap` reports
         // its own refusal, and these two now say the same thing.
         let started = match pending {
-            PendingSerial::Starfive(task) => {
+            PendingSerial::Rom(task) => {
                 match self.session.start_recovery(serial, task, now, wake) {
                     Some(work) => {
                         platform::spawn(move || work.run());
@@ -1907,13 +1956,14 @@ impl App {
         self.is_picking()
     }
 
-    /// Whether a recovery is running, or its port is still being opened.
+    /// Whether a BootROM job is running, or its port is still being opened.
     pub fn is_recovering(&self) -> bool {
         self.session.recovery.job.is_some()
-            || matches!(self.pending_serial, Some(PendingSerial::Starfive(_)))
+            || matches!(self.pending_serial, Some(PendingSerial::Rom(_)))
     }
 
-    /// Pick one of a recovery's files: the agent, the SPL, or the U-Boot payload.
+    /// Pick one of the BootROM form's files: the agent, the SPL, the U-Boot payload,
+    /// a MediaTek BL2, or its FIP.
     pub fn pick_recovery_file(&mut self, which: RecoveryFileKind) {
         if self.is_picking_recovery_file() {
             return;
@@ -1962,6 +2012,8 @@ impl App {
             RecoveryFileKind::Agent => self.session.set_recovery_agent(blob),
             RecoveryFileKind::Spl => self.session.set_recovery_spl(blob),
             RecoveryFileKind::Uboot => self.session.set_recovery_uboot(blob),
+            RecoveryFileKind::Bl2 => self.session.set_recovery_bl2(blob),
+            RecoveryFileKind::Fip => self.session.set_recovery_fip(blob),
         }
     }
 
@@ -1996,12 +2048,15 @@ impl App {
         }
     }
 
-    /// Boot U-Boot in RAM over the StarFive form's port, and stop it at its prompt.
+    /// Boot U-Boot in RAM over the BootROM form's port, and stop it at its prompt.
     ///
     /// It writes nothing, so it has no plan screen, as a maskrom upload has none.
-    /// Its files are checked before the port is opened. The U-Boot is stopped at
-    /// the prompt the console form names, which is where the console flow takes
-    /// over on the same port.
+    /// Its files are checked before the port is opened, for the BootROM the form
+    /// names. The U-Boot is stopped at the prompt the console form names, which is
+    /// where the console flow takes over on the same port.
+    ///
+    /// A MediaTek line is opened at the chip's console rate, which is where its
+    /// BootROM listens, and where U-Boot answers at the end.
     pub fn ram_boot(&mut self) {
         if self.is_recovering() {
             return;
@@ -2013,21 +2068,35 @@ impl App {
                 return;
             }
         };
-        let boot = match self
-            .session
-            .prepare_ram_boot(&self.recover.port, &self.console.prompt)
-        {
-            Ok(boot) => boot,
-            Err(error) => {
-                self.failed(error);
-                return;
-            }
+        let prepared = match self.recover.rom {
+            SerialRom::Jh7110 => self
+                .session
+                .prepare_ram_boot(&self.recover.port, &self.console.prompt)
+                .map(|boot| {
+                    (
+                        pyrographer_core::transport::DEFAULT_BAUD,
+                        crate::state::RomTask::StarfiveRamBoot(boot),
+                    )
+                }),
+            SerialRom::Mediatek(chip) => self
+                .session
+                .prepare_mediatek_boot(
+                    &self.recover.port,
+                    chip,
+                    self.recover.rates,
+                    &self.console.prompt,
+                )
+                .map(|boot| {
+                    (
+                        chip.console_baud(),
+                        crate::state::RomTask::MediatekRamBoot(boot),
+                    )
+                }),
         };
-        self.open_port(
-            port,
-            pyrographer_core::transport::DEFAULT_BAUD,
-            PendingSerial::Starfive(crate::state::StarfiveTask::RamBoot(boot)),
-        );
+        match prepared {
+            Ok((baud, task)) => self.open_port(port, baud, PendingSerial::Rom(task)),
+            Err(error) => self.failed(error),
+        }
     }
 
     /// Confirm the recovery plan, and run it.
@@ -2057,7 +2126,7 @@ impl App {
         self.open_port(
             port,
             pyrographer_core::transport::DEFAULT_BAUD,
-            PendingSerial::Starfive(crate::state::StarfiveTask::Recover { request, confirmed }),
+            PendingSerial::Rom(crate::state::RomTask::Recover { request, confirmed }),
         );
     }
 

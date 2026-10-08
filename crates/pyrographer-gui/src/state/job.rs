@@ -26,10 +26,11 @@ use std::collections::VecDeque;
 use pyrographer_core::Error;
 use pyrographer_core::agent::{FlashAgent, FlashInfo, ReadBack};
 use pyrographer_core::bootstrap::ingenic::IngenicLoader;
-use pyrographer_core::bootstrap::starfive;
+use pyrographer_core::bootstrap::{mediatek, starfive};
 use pyrographer_core::codec::console as console_codec;
 use pyrographer_core::codec::gpt;
 use pyrographer_core::codec::ingenic_boot::CpuInfo;
+use pyrographer_core::codec::mtk_brom::Identity;
 use pyrographer_core::codec::rkboot::LoaderImage;
 use pyrographer_core::codec::rockusb::{Capability, ResetMode, StorageMedium};
 use pyrographer_core::console::{self, ConsoleSink, Watched};
@@ -415,6 +416,20 @@ pub enum Report {
     /// A StarFive board was booted into U-Boot in RAM over serial, and U-Boot is
     /// stopped at its prompt. Nothing was written.
     UartBooted,
+    /// A MediaTek board was booted into U-Boot in RAM over serial, and U-Boot is
+    /// stopped at its prompt. Nothing was written.
+    ///
+    /// The variant carries what the BootROM said the chip is, so the report can show
+    /// it for a person to read and record, as [`IngenicBootstrapped`] shows a CPU's
+    /// magic.
+    ///
+    /// [`IngenicBootstrapped`]: Report::IngenicBootstrapped
+    MediatekBooted {
+        /// What the BootROM said the chip is.
+        identity: Identity,
+        /// The rate U-Boot answers at, the chip's console rate.
+        console_baud: u32,
+    },
     /// A table write landed, and every window of it was read back.
     ///
     /// The write was a repair that rewrote damaged copies, or a freshly authored
@@ -1438,35 +1453,71 @@ impl OwnedUartBoot {
     }
 }
 
-/// What a StarFive job does over an opened serial line.
+/// Everything a MediaTek RAM boot sends, owned so that a job can hold it.
 ///
-/// Both start the same way, by sending a file to the BootROM, and both report a
-/// transfer's progress and the board's text. They differ in what is sent and in
-/// whether a person had to agree to it.
-pub enum StarfiveTask {
-    /// Write the boot flash through the recovery agent, as a person agreed to.
+/// The MediaTek counterpart of [`OwnedUartBoot`]: the chip, BL2 and the FIP, the
+/// rates the two transfers run at, and the prompt the U-Boot in the FIP presents.
+#[derive(Clone)]
+pub struct OwnedMediatekBoot {
+    /// The chip the board carries.
+    pub chip: mediatek::Chip,
+    /// The raw BL2 of a RAM-boot TF-A build.
+    pub bl2: Vec<u8>,
+    /// The FIP that holds BL31 and U-Boot.
+    pub fip: Vec<u8>,
+    /// The rates the two transfers run at.
+    pub rates: mediatek::Rates,
+    /// The prompt that U-Boot presents.
+    pub prompt: String,
+}
+
+impl OwnedMediatekBoot {
+    /// Borrow the owned bytes into the shape [`mediatek::uart_boot`] takes.
+    pub fn as_request(&self) -> mediatek::UartBootRequest<'_> {
+        mediatek::UartBootRequest {
+            chip: self.chip,
+            bl2: &self.bl2,
+            fip: &self.fip,
+            rates: self.rates,
+        }
+    }
+}
+
+/// What a job does with a BootROM over an opened serial line.
+///
+/// Each starts the same way, by sending a file to the BootROM, and each reports a
+/// transfer's progress, its steps, and the board's text. They differ in which
+/// BootROM, in what is sent, and in whether a person had to agree to it.
+pub enum RomTask {
+    /// Write a StarFive board's boot flash through the recovery agent, as a person
+    /// agreed to.
     Recover {
         /// The agent, and whichever of the SPL and U-Boot payload were chosen.
         request: OwnedRecoveryRequest,
         /// The plan, confirmed.
         confirmed: ConfirmedRecovery,
     },
-    /// Boot U-Boot in RAM, and stop it at its prompt. It writes nothing, so no
-    /// confirmation stands in front of it.
-    RamBoot(OwnedUartBoot),
+    /// Boot a StarFive board's U-Boot in RAM, and stop it at its prompt. It writes
+    /// nothing, so no confirmation stands in front of it.
+    StarfiveRamBoot(OwnedUartBoot),
+    /// Boot a MediaTek board's U-Boot in RAM, and stop it at its prompt. It writes
+    /// nothing either.
+    MediatekRamBoot(OwnedMediatekBoot),
 }
 
-impl StarfiveTask {
+impl RomTask {
     /// What to call this on screen while it runs.
     pub fn label(&self) -> &'static str {
         match self {
-            StarfiveTask::Recover { .. } => "Recovering over serial",
-            StarfiveTask::RamBoot(_) => "Booting U-Boot in RAM over serial",
+            RomTask::Recover { .. } => "Recovering over serial",
+            RomTask::StarfiveRamBoot(_) | RomTask::MediatekRamBoot(_) => {
+                "Booting U-Boot in RAM over serial"
+            }
         }
     }
 }
 
-/// What a running StarFive job publishes and the frame loop reads.
+/// What a running BootROM job publishes and the frame loop reads.
 ///
 /// The serial counterpart of [`BootstrapPublished`]. It holds no agent to hand
 /// back either, because it drives a serial line the port owns rather than a
@@ -1503,7 +1554,10 @@ impl RecoveryPublished {
     }
 
     /// Take one of the transfer's events, keeping the tail.
-    fn note(&mut self, event: ModemEvent) {
+    ///
+    /// An event is kept as the line core words it as. An XMODEM block and a
+    /// MediaTek FIP packet are both a line of the same log.
+    fn note(&mut self, event: impl std::fmt::Display) {
         self.transfer.push_back(event.to_string());
         self.events = self.events.saturating_add(1);
         if self.transfer.len() > TRANSFER_TAIL {
@@ -1519,11 +1573,12 @@ impl RecoveryPublished {
 /// that matters is the latest thing that happened.
 const TRANSFER_TAIL: usize = 200;
 
-/// A StarFive job in flight, from the frame loop's side.
+/// A BootROM job in flight, from the frame loop's side: a StarFive recovery, or a
+/// StarFive or MediaTek RAM boot.
 ///
 /// The serial counterpart of [`BootstrapJob`]. Like it, it is not generic over a
 /// transport, because it holds nothing to hand back. Its progress is the current
-/// XMODEM or YMODEM transfer's, and beside it is the board's transcript. A
+/// transfer's, and beside it is the board's transcript. A
 /// recovery's ending is a bare outcome, because **the write is not read back**:
 /// there is nothing to compare and no agent to restore.
 pub struct RecoveryJob {
@@ -1586,7 +1641,7 @@ impl RecoveryJob {
     }
 }
 
-/// A StarFive job made but not yet started.
+/// A BootROM job made but not yet started.
 ///
 /// The counterpart of [`BootstrapWork`] for the serial flow. It holds an opened
 /// [`Serial`] transport and the task, which carries the owned bytes and, for a
@@ -1598,17 +1653,17 @@ impl RecoveryJob {
 /// [`SerialWire`](crate::platform::SerialWire), and a test with a scripted serial.
 pub struct RecoveryWork<S: Serial> {
     serial: S,
-    task: StarfiveTask,
+    task: RomTask,
     shared: Shared<RecoveryPublished>,
     cancel: Cancel,
     wake: Wake,
 }
 
 impl<S: Serial> RecoveryWork<S> {
-    /// Make a StarFive job, and the handle the frame loop watches it through.
+    /// Make a BootROM job, and the handle the frame loop watches it through.
     pub(crate) fn new(
         serial: S,
-        task: StarfiveTask,
+        task: RomTask,
         started_at: f64,
         wake: Wake,
     ) -> (Self, RecoveryJob) {
@@ -1617,7 +1672,7 @@ impl<S: Serial> RecoveryWork<S> {
 
         let job = RecoveryJob {
             label: task.label(),
-            writes: matches!(task, StarfiveTask::Recover { .. }),
+            writes: matches!(task, RomTask::Recover { .. }),
             started_at,
             cancel: cancel.clone(),
             shared: shared.clone(),
@@ -1669,8 +1724,12 @@ impl<S: Serial> RecoveryWork<S> {
                 lock(&shared).note(event);
                 guard.wake();
             };
+            let mut steps = |event: mediatek::Event| {
+                lock(&shared).note(event);
+                guard.wake();
+            };
             match task {
-                StarfiveTask::Recover { request, confirmed } => {
+                RomTask::Recover { request, confirmed } => {
                     let request = request.as_request();
                     recovery::recover(
                         &mut serial,
@@ -1684,7 +1743,7 @@ impl<S: Serial> RecoveryWork<S> {
                     .await
                     .map(|()| Report::Recovered)
                 }
-                StarfiveTask::RamBoot(boot) => starfive::uart_boot(
+                RomTask::StarfiveRamBoot(boot) => starfive::uart_boot(
                     &mut serial,
                     &boot.as_request(),
                     &boot.prompt,
@@ -1695,6 +1754,20 @@ impl<S: Serial> RecoveryWork<S> {
                 )
                 .await
                 .map(|()| Report::UartBooted),
+                RomTask::MediatekRamBoot(boot) => mediatek::uart_boot(
+                    &mut serial,
+                    &boot.as_request(),
+                    &boot.prompt,
+                    &mut progress,
+                    &mut steps,
+                    &mut transcript,
+                    &cancel,
+                )
+                .await
+                .map(|booted| Report::MediatekBooted {
+                    identity: booted.identity,
+                    console_baud: boot.chip.console_baud(),
+                }),
             }
         };
 
