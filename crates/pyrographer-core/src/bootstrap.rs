@@ -30,8 +30,11 @@
 //! The submodule [`starfive`] RAM-boots a StarFive JH7110 board into U-Boot over
 //! its UART, because the JH7110 BootROM has no USB. It ends at a U-Boot prompt
 //! rather than at a flash agent, and [`uboot`](crate::uboot) takes over there.
+//! [`mediatek`] does the same for a MediaTek MT7986. Its BootROM loads TF-A's BL2
+//! over the UART, and BL2 then loads BL31 and U-Boot over the same line.
 
 pub mod ingenic;
+pub mod mediatek;
 pub mod starfive;
 
 use crate::codec::rkboot::{self, CHUNK_SIZE, LoaderImage};

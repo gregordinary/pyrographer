@@ -153,7 +153,7 @@ const NO_DRAM: [&[u8]; 3] = [
 ];
 
 /// The magic a FIT image begins with, a flattened devicetree's.
-const FIT_MAGIC: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
+pub(crate) const FIT_MAGIC: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
 
 /// How long to wait for the ROM to ask for the agent. A person powers the board
 /// on after starting the recovery, and the line is quiet until then. A board that

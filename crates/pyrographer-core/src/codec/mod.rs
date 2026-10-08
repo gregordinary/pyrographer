@@ -51,6 +51,15 @@
 //! receive over UART, and the two YMODEM batch blocks. [`splhdr`] is the 1024-byte
 //! header the ROM requires on the first image it loads.
 //!
+//! # MediaTek RAM boot
+//!
+//! [`mtk_brom`] is the MediaTek BootROM's UART protocol. It covers the handshake,
+//! the commands that identify the chip and load and run a download agent, and the
+//! BootROM's checksum. [`mtk_uartdl`] is the UART
+//! download in MediaTek's TF-A BL2, which takes the FIP over the same line. The two
+//! protocols come from different authors, and each module says what its facts rest
+//! on.
+//!
 //! # Console
 //!
 //! [`console`] is the accumulator and byte-oriented matcher a serial console is read
@@ -78,6 +87,8 @@ pub mod dfu_alt;
 pub mod gpt;
 pub mod idb;
 pub mod ingenic_boot;
+pub mod mtk_brom;
+pub mod mtk_uartdl;
 pub mod rc4;
 pub mod rkboot;
 pub mod rkfw;

@@ -2,8 +2,9 @@
 //! devices such as single-board computers and IP cameras.
 //!
 //! It supports Rockchip and Ingenic XBurst devices over USB, and StarFive JH7110
-//! recovery over a serial line. On Linux, it also supports block devices the host
-//! operating system shares, such as an SD card in a reader.
+//! recovery and a MediaTek MT7986 RAM boot over a serial line. On Linux, it also
+//! supports block devices the host operating system shares, such as an SD card in a
+//! reader.
 //!
 //! # Structure
 //!
@@ -25,8 +26,8 @@
 //! recovery, with a verb of its own, and [`modem`] is the XMODEM and YMODEM sender
 //! under it. [`console`] watches a serial console, and [`uboot`] drives a U-Boot
 //! prompt through it. That prompt is where a bootstrap that RAM-boots U-Boot hands
-//! off: the Rockchip maskrom bootstrap over USB, and the StarFive one over the
-//! serial line.
+//! off. The Rockchip maskrom bootstrap does so over USB, and the StarFive and
+//! MediaTek ones over the serial line.
 //!
 //! Core never prints and never reads a clock, so every front-end uses it unchanged,
 //! and so does a test harness. A long operation emits [`progress`] events and takes
