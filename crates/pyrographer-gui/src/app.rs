@@ -272,7 +272,7 @@ pub struct ConsoleForm {
     pub baud: u32,
     /// The prompt to match. Boards differ, and pyrographer catalogs none of them.
     pub prompt: String,
-    /// How many reads to spend on each wait.
+    /// How many quiet reads in a row each wait allows.
     pub reads: u32,
     /// Text that means it worked, one pattern per line.
     pub expect: String,
@@ -2070,7 +2070,7 @@ impl App {
     /// The serial line the console form names, as a session runs over it.
     ///
     /// It is read from the form once, at the start of a session, so what runs is
-    /// what was asked for. It refuses a budget of zero reads, one of the two ways a
+    /// what was asked for. It refuses an allowance of zero reads, one of the two ways a
     /// form can name a session that could never end. The other, a port the seam
     /// will not give, is checked by [`port_handle`](Self::port_handle), which
     /// [`start_console`](Self::start_console) calls alongside this. The `port` here
@@ -2078,7 +2078,7 @@ impl App {
     fn console_line(&self) -> Result<ConsoleLine> {
         if self.console.reads == 0 {
             return Err(Error::InvalidRequest(
-                "reads per wait must be at least 1, or the session cannot receive any output"
+                "quiet reads must be at least 1, or the session cannot wait for any output"
                     .to_string(),
             ));
         }

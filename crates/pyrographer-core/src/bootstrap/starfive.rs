@@ -42,7 +42,7 @@
 //!
 //! [`download_boot`]: super::download_boot
 
-use crate::codec::console::{Console, text};
+use crate::codec::console::{Console, Pattern, text};
 use crate::codec::splhdr::Origin;
 use crate::console::{self, ConsoleSink, Patience};
 use crate::modem;
@@ -167,7 +167,7 @@ pub async fn uart_boot<S: Serial>(
     let found = console::look_for_patiently(
         &mut *serial,
         &mut console,
-        &[TRYING, GAVE_UP[0]],
+        &[Pattern::anywhere(TRYING), Pattern::anywhere(GAVE_UP[0])],
         SPL_START,
         &mut *sink,
         cancel,
@@ -197,7 +197,7 @@ pub async fn uart_boot<S: Serial>(
     let asked = console::look_for_patiently(
         &mut *serial,
         &mut console,
-        &[b"C"],
+        &[Pattern::anywhere(b"C")],
         RECEIVER_START,
         &mut |_| {},
         cancel,
@@ -227,7 +227,12 @@ pub async fn uart_boot<S: Serial>(
     let up = console::look_for_patiently(
         &mut *serial,
         &mut console,
-        &[AUTOBOOT_BANNER, prompt.as_bytes(), GAVE_UP[0], GAVE_UP[1]],
+        &[
+            Pattern::anywhere(AUTOBOOT_BANNER),
+            Pattern::line_start(prompt.as_bytes()),
+            Pattern::anywhere(GAVE_UP[0]),
+            Pattern::anywhere(GAVE_UP[1]),
+        ],
         UBOOT_START,
         &mut *sink,
         cancel,
@@ -263,7 +268,15 @@ async fn rest_of_line<S: Serial>(
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
 ) -> Result<String> {
-    let found = console::look_for_patiently(serial, console, &[b"\n"], LINE, sink, cancel).await?;
+    let found = console::look_for_patiently(
+        serial,
+        console,
+        &[Pattern::anywhere(b"\n")],
+        LINE,
+        sink,
+        cancel,
+    )
+    .await?;
     let Some(found) = found else {
         return Err(Error::Protocol(format!(
             "the SPL stopped partway through a line. Recent console output:\n{}",
@@ -281,6 +294,7 @@ mod tests {
     use crate::codec::splhdr;
     use crate::codec::xmodem::{self, BlockSize};
     use crate::transport::testing::{ScriptedSerial, SerialStep};
+    use crate::uboot::INTERRUPT;
 
     fn spl() -> Vec<u8> {
         (0..300u32).map(|i| (i * 7 + 3) as u8).collect()
@@ -354,7 +368,7 @@ mod tests {
 
     /// The whole RAM boot, on the wire: the SPL to the ROM, `u-boot.itb` to the
     /// SPL once it has said it boots from the UART and asked, and U-Boot's countdown
-    /// stopped with a carriage return.
+    /// stopped with Ctrl-C.
     #[test]
     fn a_ram_boot_sends_the_spl_then_u_boot_and_stops_at_the_prompt() {
         let spl = spl();
@@ -373,7 +387,7 @@ mod tests {
         steps.push(SerialStep::Rx(
             b"\r\nU-Boot 2025.10\r\nHit any key to stop autoboot:  2 ".to_vec(),
         ));
-        steps.push(SerialStep::ExpectTx(b"\r".to_vec()));
+        steps.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
         steps.push(SerialStep::Rx(b"\x08\x08\x08 0 \r\n=> ".to_vec()));
 
         let (result, said) = run(&spl, &uboot, steps);

@@ -26,7 +26,7 @@ use pyrographer_core::testing::{
     scripted_read, sector,
 };
 use pyrographer_core::transport::testing::{ScriptedSerial, ScriptedTransport, SerialStep, Step};
-use pyrographer_core::uboot::{Gadget, GadgetDevice};
+use pyrographer_core::uboot::{Gadget, GadgetDevice, INTERRUPT};
 use pyrographer_core::verbs::{TableAction, Touches, WritePlan};
 
 use super::*;
@@ -1860,8 +1860,8 @@ fn a_recovery_plan_is_thrown_away_by_a_changed_file_and_confirms_nothing_on_a_wr
 /// It needs no plan screen and no confirmation, because it writes nothing. Its
 /// files are checked when it is prepared, and it runs against a scripted serial
 /// that prints what the ROM, the SPL and U-Boot print and asserts every byte sent:
-/// the SPL to the ROM, U-Boot to the SPL by YMODEM, and a carriage return that
-/// stops the countdown. It is reported as booted, and U-Boot's text is kept.
+/// the SPL to the ROM, U-Boot to the SPL by YMODEM, and the Ctrl-C that stops the
+/// countdown. It is reported as booted, and U-Boot's text is kept.
 #[test]
 fn a_ram_boot_runs_against_a_scripted_serial_and_stops_at_the_prompt() {
     let spl = vec![0x5au8; 64];
@@ -1900,7 +1900,7 @@ fn a_ram_boot_runs_against_a_scripted_serial_and_stops_at_the_prompt() {
     steps.push(SerialStep::Rx(
         b"U-Boot 2025.10\r\nHit any key to stop autoboot:  2 ".to_vec(),
     ));
-    steps.push(SerialStep::ExpectTx(b"\r".to_vec()));
+    steps.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
     steps.push(SerialStep::Rx(b"\r\n=> ".to_vec()));
     let serial = ScriptedSerial::new(steps);
 
@@ -2071,8 +2071,8 @@ fn a_boot_override_plans_confirms_and_sets_the_order_without_saving_it() {
     run_console(
         &mut session,
         vec![
-            SerialStep::ExpectTx(b"\r".to_vec()),
-            SerialStep::Rx(b"\r\n=> ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
             SerialStep::ExpectTx(b"printenv boot_targets\r".to_vec()),
             echoed("printenv boot_targets", "boot_targets=mmc1 usb0\r\n"),
         ],
@@ -2106,8 +2106,8 @@ fn a_boot_override_plans_confirms_and_sets_the_order_without_saving_it() {
     run_console(
         &mut session,
         vec![
-            SerialStep::ExpectTx(b"\r".to_vec()),
-            SerialStep::Rx(b"\r\n=> ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
             SerialStep::ExpectTx(b"setenv boot_targets mmc0\r".to_vec()),
             echoed("setenv boot_targets mmc0", ""),
             SerialStep::ExpectTx(b"boot\r".to_vec()),
@@ -2149,8 +2149,8 @@ fn a_boot_override_that_is_dismissed_mints_nothing() {
     run_console(
         &mut session,
         vec![
-            SerialStep::ExpectTx(b"\r".to_vec()),
-            SerialStep::Rx(b"\r\n=> ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
             SerialStep::ExpectTx(b"printenv boot_targets\r".to_vec()),
             echoed("printenv boot_targets", "boot_targets=mmc1 usb0\r\n"),
         ],
@@ -2174,8 +2174,8 @@ fn starting_the_gadget_reports_the_line_it_typed() {
     run_console(
         &mut session,
         vec![
-            SerialStep::ExpectTx(b"\r".to_vec()),
-            SerialStep::Rx(b"\r\n=> ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
             SerialStep::ExpectTx(b"rockusb 0 mmc 0\r".to_vec()),
             SerialStep::Rx(b"rockusb 0 mmc 0\r\n".to_vec()),
             SerialStep::Timeout,
@@ -2207,8 +2207,8 @@ fn starting_mass_storage_reports_which_gadget_it_was() {
     run_console(
         &mut session,
         vec![
-            SerialStep::ExpectTx(b"\r".to_vec()),
-            SerialStep::Rx(b"\r\n=> ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
             SerialStep::ExpectTx(b"ums 0 mmc 0\r".to_vec()),
             SerialStep::Rx(b"ums 0 mmc 0\r\nUMS: LUN 0, dev mmc 0, hwpart 0\r\n".to_vec()),
             SerialStep::Timeout,

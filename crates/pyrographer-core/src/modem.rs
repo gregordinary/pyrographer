@@ -54,7 +54,7 @@
 //!
 //! [`bootstrap::starfive`]: crate::bootstrap::starfive
 
-use crate::codec::console::Console;
+use crate::codec::console::{Console, Pattern};
 use crate::codec::xmodem::{self, BlockSize};
 use crate::console::{self, ConsoleSink};
 use crate::progress::{Cancel, Progress, ProgressSink};
@@ -242,7 +242,7 @@ impl<S: Serial> Sender<'_, S> {
         let found = console::look_for(
             &mut *self.serial,
             self.console,
-            &[&[xmodem::CRC_REQUEST]],
+            &[Pattern::anywhere(&[xmodem::CRC_REQUEST])],
             BATCH_READS,
             &mut |_| {},
             cancel,
@@ -512,11 +512,13 @@ mod tests {
         ];
         let console = run_xmodem(&data, Receiver::RecoveryAgent, steps).expect("a clean send");
         assert!(
-            console.find(&[b"updata first section"]).is_some(),
+            console
+                .find(&[Pattern::anywhere(b"updata first section")])
+                .is_some(),
             "the agent's text is after the cursor"
         );
         assert!(
-            console.find(&[&[xmodem::ACK]]).is_none(),
+            console.find(&[Pattern::anywhere(&[xmodem::ACK])]).is_none(),
             "and the answers are behind it"
         );
     }

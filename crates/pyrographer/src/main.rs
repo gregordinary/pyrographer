@@ -260,9 +260,10 @@ CONSOLE OPTIONS (watch a serial line):
     --expect <pattern>            Text that means it worked. Repeatable.
     --or-fail <pattern>           Text that means the board reported a failure.
                                   Repeatable. A match exits non-zero.
-    --reads <n>                   How many reads to spend waiting (default 30). Each
-                                  read waits about a second on a quiet line, and
-                                  returns as soon as bytes arrive.
+    --reads <n>                   How many quiet reads in a row the wait allows
+                                  (default 30). Each quiet read lasts about a
+                                  second, and a board that is printing keeps the
+                                  wait open.
 
     Patterns are matched as bytes, with no line splitting and no normalization, so
     a trailing space is part of the pattern. To write a byte the shell would remove
@@ -270,8 +271,9 @@ CONSOLE OPTIONS (watch a serial line):
     printed first is the one reported, whatever order the patterns were given in.
 
     console reports what appeared and does not assert a result. If nothing matches
-    within the budget, console reports that the pattern did not appear. The cause
-    can be a failure, a slow boot, a wrong baud rate, or a console on another UART.
+    before the line falls quiet, console reports that the pattern did not appear.
+    The cause can be a failure, a slow boot, a wrong baud rate, or a console on
+    another UART.
 
 UBOOT OPTIONS (drive a bootloader prompt over a serial line):
     --port <path>                 The serial port the board's console is on
@@ -279,7 +281,8 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
     --prompt <text>               The prompt to match (default \"=> \"). Boards
                                   use different prompts, and pyrographer keeps no
                                   catalog of them.
-    --reads <n>                   How many reads to spend on each wait (default 30)
+    --reads <n>                   How many quiet reads in a row each wait allows
+                                  (default 30)
 
     --gadget rockusb|ums          Start a U-Boot gadget, handing the board's flash
                                   to the USB side: rockusb answers as a loader in
@@ -304,8 +307,9 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   plan and no confirmation.
 
     uboot takes exactly one of --gadget, --boot-from, and --cmd. Every form first
-    sends a bare newline to interrupt autoboot. That stops a countdown, and on a
-    board already at a prompt it only produces another prompt.
+    sends Ctrl-C to interrupt autoboot, and sends nothing else until the prompt
+    appears. Ctrl-C stops a countdown and closes a boot menu without running an
+    entry. On a board already at a prompt it only produces another prompt.
 
 USBBOOT OPTIONS (Ingenic XBurst boot ROM -> DFU):
     --stage1 <file>               The DRAM-init stage (the SPL), uploaded first
@@ -3656,7 +3660,7 @@ struct LineArgs {
     port: String,
     /// The rate to open it at.
     baud: u32,
-    /// How many reads to spend on each wait.
+    /// How many quiet reads in a row each wait allows.
     reads: u32,
 }
 
@@ -3852,8 +3856,9 @@ const BOOT_WATCH_READS: u32 = 6;
 /// Drive a U-Boot prompt over a serial line.
 ///
 /// Every form starts the same way. It opens the port, interrupts the autoboot,
-/// and reaches the prompt. The interrupt is a bare newline, which is idempotent
-/// against a board already at a prompt. The one form that was named then runs.
+/// and reaches the prompt. The interrupt is Ctrl-C, which closes a boot menu
+/// without running an entry and is idempotent against a board already at a
+/// prompt. The one form that was named then runs.
 fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
     let UbootArgs {
         line,

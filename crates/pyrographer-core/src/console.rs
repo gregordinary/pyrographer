@@ -24,20 +24,27 @@
 //! # Read budgets
 //!
 //! `Instant::now()` panics on `wasm32`, so nothing in core measures elapsed time. A
-//! wait therefore spends a **budget of reads** rather than a [`Duration`]. Each
-//! read carries the transport's own deadline, so a budget still bounds the wait in
-//! wall-clock time, and core needs no clock. [`recovery`](crate::recovery) uses the
-//! same idiom, with the same naming (`HANDSHAKE_READS`, `ACK_READS`).
+//! wait therefore counts reads rather than a [`Duration`]. Each read carries the
+//! transport's own deadline, so a count still bounds the wait in wall-clock time,
+//! and core needs no clock. [`recovery`](crate::recovery) uses the same idiom, with
+//! the same naming (`HANDSHAKE_READS`, `ACK_READS`).
+//!
+//! A read returns as soon as any bytes arrive, so a far end that is printing spends
+//! reads fast. A board's boot log can cost a hundred reads before its autoboot
+//! countdown appears. A wait for a prompt or a verdict therefore counts only the
+//! **quiet** reads, as [`Patience`] describes. [`wait_for`] and [`watch`] wait that
+//! way. [`look_for`] counts every read, for a moment of watching or a far end that
+//! answers at once.
 //!
 //! A read that reaches its deadline with no bytes returns [`Error::Timeout`], not
-//! `Ok(0)`. Silence therefore costs one read of the budget, and the wait continues.
-//! Any other error is a real failure and is returned at once. A budget spent with no
-//! match returns [`Error::Protocol`] carrying the transcript tail. A console failure
-//! over a serial line cannot be diagnosed without a transcript.
+//! `Ok(0)`. Silence therefore costs one read, and the wait continues. Any other
+//! error is a real failure and is returned at once. A wait that ends with no match
+//! returns [`Error::Protocol`] carrying the transcript tail. A console failure over
+//! a serial line cannot be diagnosed without a transcript.
 //!
 //! [`Duration`]: std::time::Duration
 
-use crate::codec::console::{Console, Match, unescape};
+use crate::codec::console::{Console, Match, Pattern, unescape};
 use crate::progress::Cancel;
 use crate::transport::Serial;
 use crate::{Error, Result};
@@ -55,12 +62,20 @@ use crate::{Error, Result};
 /// exactly like a hang. Pass `&mut |_| {}` to ignore them.
 pub type ConsoleSink<'a> = &'a mut dyn FnMut(&[u8]);
 
-/// How many reads a wait spends before giving up, unless a caller says otherwise.
+/// How many quiet reads in a row a wait allows, unless a caller says otherwise.
 ///
 /// Each read carries the serial transport's own deadline, one second on the native
-/// transport. Against a far end that sends nothing, this is ~30 seconds of silence.
-/// Against a far end that answers, the wait ends as soon as the pattern arrives.
+/// transport, so this is about 30 seconds of silence. A far end that is printing
+/// keeps the wait open, up to [`MAX_BYTES`] of output. The wait ends as soon as its
+/// pattern arrives.
 pub const DEFAULT_READS: u32 = 30;
+
+/// The most output a wait reads before it ends with no match, unless a caller says
+/// otherwise.
+///
+/// It bounds a far end that never falls quiet, such as a board in a reboot loop. At
+/// 115200 baud it is about a minute and a half of output.
+pub const MAX_BYTES: u64 = 1024 * 1024;
 
 /// What a serial console line ends with.
 ///
@@ -87,9 +102,10 @@ pub enum Seen {
 /// returned as a finding, not raised as an error. The caller decides whether a board
 /// printing `FAIL` ends a script.
 ///
-/// A watch returns an error only after its budget runs out, and the error states
-/// only that the pattern did not appear. It does not claim the far end failed. The
-/// cause can be any of these:
+/// A watch returns an error only after the line falls quiet for the reads it
+/// allows, or sends [`MAX_BYTES`] with no match. The error states only that the
+/// pattern did not appear. It does not claim the far end failed. The cause can be
+/// any of these:
 ///
 /// - A failure
 /// - A slow boot
@@ -107,58 +123,62 @@ pub struct Watched {
     pub at: u64,
 }
 
-/// Read from `serial` into `console` until one of `patterns` appears.
+/// Read from `serial` into `console` until one of `patterns` appears, or `patience`
+/// runs out.
 ///
-/// It searches first, because the bytes that answer this wait can arrive while the
-/// previous wait is still being satisfied. It then spends one read of the budget,
-/// and searches again.
-/// A read that timed out is silence, not a failure: it costs one read, and the loop
-/// continues. Every byte read goes to `sink` as it arrives.
-///
-/// Nothing is consumed. The caller decides what a match means, and advances the
-/// cursor with [`Console::consume`]. A budget spent with no match returns
-/// [`Error::Protocol`], naming what was waited for and carrying the transcript tail.
+/// It is [`look_for_patiently`] plus one step that turns a wait with no match into
+/// an error. The error is [`Error::Protocol`]. It names what was waited for, says
+/// why the wait ended, and carries the transcript tail. Nothing is consumed. The
+/// caller decides what a match means, and advances the cursor with
+/// [`Console::consume`].
 pub async fn wait_for<S: Serial>(
     serial: &mut S,
     console: &mut Console,
-    patterns: &[&[u8]],
-    budget: u32,
+    patterns: &[Pattern<'_>],
+    patience: Patience,
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
 ) -> Result<Match> {
-    match look_for(serial, console, patterns, budget, sink, cancel).await? {
+    let start = console.stream_len();
+    match look_for_patiently(serial, console, patterns, patience, sink, cancel).await? {
         Some(found) => Ok(found),
         None => Err(Error::Protocol(format!(
-            "nothing matching {} arrived on the console within {budget} reads. Recent console \
-             output:\n{}",
+            "nothing matching {} arrived on the console {}. Recent console output:\n{}",
             name_patterns(patterns),
+            patience.why_it_ended(console.stream_len() - start),
             console.tail_text(),
         ))),
     }
 }
 
-/// The same loop, for a caller to whom a missing pattern is an answer.
+/// Read from `serial` into `console` until one of `patterns` appears, spending at
+/// most `budget` reads.
 ///
-/// [`wait_for`] is this loop plus one step that turns a spent budget into an error.
-/// For some waits, a spent budget is not a failure. A gadget that has taken over the
-/// console never returns the prompt.
-/// [`uboot::UBoot::start_gadget`](crate::uboot::UBoot::start_gadget) therefore
-/// treats a prompt that does not arrive as success. Such a caller gets `Ok(None)`,
-/// and does not have to parse an error message to tell the two outcomes apart.
+/// Every read counts, whether it brings bytes or not, so this wait is short against
+/// a far end that is printing. It suits a far end that answers at once, and a
+/// moment of watching. A wait for a prompt or a verdict uses [`wait_for`] instead.
+///
+/// It searches first, because the bytes that answer this wait can arrive while the
+/// previous wait is still being satisfied. A read that timed out is silence. It
+/// costs one read, and the loop continues. Every byte read goes to `sink` as it
+/// arrives. Nothing is consumed, and a budget spent with no match is `Ok(None)`, for
+/// a caller to whom a missing pattern is an answer.
 pub async fn look_for<S: Serial>(
     serial: &mut S,
     console: &mut Console,
-    patterns: &[&[u8]],
+    patterns: &[Pattern<'_>],
     budget: u32,
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
 ) -> Result<Option<Match>> {
     let mut buf = [0u8; READ_CHUNK];
+    let mut from = console.cursor();
 
     for _ in 0..budget {
-        if let Some(found) = console.find(patterns) {
+        if let Some(found) = console.find_from(patterns, from) {
             return Ok(Some(found));
         }
+        from = searched_to(console, patterns);
         if cancel.is_canceled() {
             return Err(Error::Canceled);
         }
@@ -176,7 +196,17 @@ pub async fn look_for<S: Serial>(
 
     // The last read's bytes have not been searched yet: the budget counts reads,
     // not searches.
-    Ok(console.find(patterns))
+    Ok(console.find_from(patterns, from))
+}
+
+/// Where the next search of a read loop can start, after a search that found
+/// nothing in everything `console` holds.
+///
+/// A match that begins earlier would have ended inside what was searched.
+fn searched_to(console: &Console, patterns: &[Pattern<'_>]) -> u64 {
+    let longest = patterns.iter().map(|pattern| pattern.bytes.len()).max();
+    let overlap = longest.unwrap_or(0).saturating_sub(1) as u64;
+    console.stream_len().saturating_sub(overlap)
 }
 
 /// How long a wait lasts against a far end that prints while it works.
@@ -192,12 +222,42 @@ pub async fn look_for<S: Serial>(
 /// row return none. A far end that is printing is working, and one that has gone
 /// quiet for that long has stopped. A far end that never falls quiet is bounded by
 /// [`max_bytes`](Self::max_bytes), so the wait still ends.
+///
+/// A bootloader prompt is such a far end too. It prints a boot log before its
+/// countdown, and some commands print pages before the next prompt. The U-Boot
+/// driver waits this way for both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Patience {
     /// How many reads in a row can come back empty before the wait ends.
     pub silent_reads: u32,
     /// How many bytes the far end can send before the wait ends anyway.
     pub max_bytes: u64,
+}
+
+impl Patience {
+    /// A wait that ends after `silent_reads` quiet reads in a row, or after
+    /// [`MAX_BYTES`] of output with no match.
+    pub const fn quiet_for(silent_reads: u32) -> Self {
+        Self {
+            silent_reads,
+            max_bytes: MAX_BYTES,
+        }
+    }
+
+    /// Why a wait that found nothing ended, given how many bytes it read.
+    ///
+    /// It is the end of a sentence, as in "nothing arrived on the console before
+    /// the line fell quiet for 30 reads in a row".
+    pub fn why_it_ended(&self, received: u64) -> String {
+        if received >= self.max_bytes {
+            format!("in {received} bytes of output")
+        } else {
+            format!(
+                "before the line fell quiet for {} reads in a row",
+                self.silent_reads
+            )
+        }
+    }
 }
 
 /// Read from `serial` into `console` until one of `patterns` appears, for as long
@@ -210,7 +270,7 @@ pub struct Patience {
 pub async fn look_for_patiently<S: Serial>(
     serial: &mut S,
     console: &mut Console,
-    patterns: &[&[u8]],
+    patterns: &[Pattern<'_>],
     patience: Patience,
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
@@ -218,11 +278,13 @@ pub async fn look_for_patiently<S: Serial>(
     let mut buf = [0u8; READ_CHUNK];
     let mut silent = 0;
     let mut received: u64 = 0;
+    let mut from = console.cursor();
 
     loop {
-        if let Some(found) = console.find(patterns) {
+        if let Some(found) = console.find_from(patterns, from) {
             return Ok(Some(found));
         }
+        from = searched_to(console, patterns);
         if silent >= patience.silent_reads || received >= patience.max_bytes {
             return Ok(None);
         }
@@ -255,15 +317,17 @@ pub async fn look_for_patiently<S: Serial>(
 /// Both lists are matched at once, and the **earliest occurrence in the stream
 /// wins**. A board that prints `FAIL` before `PASS` therefore reports the `FAIL`,
 /// whichever list was passed first. The transcript streams out to `sink` as it
-/// arrives.
+/// arrives. A node prints its whole boot log before its verdict. The wait therefore
+/// lasts until the line falls quiet for `reads` reads in a row, as [`Patience`]
+/// describes.
 ///
 /// It returns [`Error::InvalidRequest`] for an empty pattern, and for a call with
-/// nothing to look for. Either wait could only end with the budget spent.
+/// nothing to look for. Either wait could only end with nothing found.
 pub async fn watch<S: Serial>(
     serial: &mut S,
     expect: &[Vec<u8>],
     fail: &[Vec<u8>],
-    budget: u32,
+    reads: u32,
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
 ) -> Result<Watched> {
@@ -282,14 +346,15 @@ pub async fn watch<S: Serial>(
 
     // One search over both lists, so the earliest in the stream wins rather than
     // the first list passed. The index says which list it came from.
-    let patterns: Vec<&[u8]> = expect
+    let patterns: Vec<Pattern<'_>> = expect
         .iter()
         .chain(fail)
-        .map(|pattern| pattern.as_slice())
+        .map(|pattern| Pattern::anywhere(pattern))
         .collect();
 
     let mut console = Console::new();
-    let found = wait_for(serial, &mut console, &patterns, budget, sink, cancel).await?;
+    let patience = Patience::quiet_for(reads);
+    let found = wait_for(serial, &mut console, &patterns, patience, sink, cancel).await?;
 
     let (seen, index) = if found.pattern < expect.len() {
         (Seen::Expected, found.pattern)
@@ -299,7 +364,7 @@ pub async fn watch<S: Serial>(
     Ok(Watched {
         seen,
         index,
-        pattern: patterns[found.pattern].to_vec(),
+        pattern: patterns[found.pattern].bytes.to_vec(),
         at: found.start,
     })
 }
@@ -334,13 +399,18 @@ pub fn pattern(text: &str) -> Result<Vec<u8>> {
 }
 
 /// Name the patterns a wait was watching for, in an error a person reads.
-fn name_patterns(patterns: &[&[u8]]) -> String {
+fn name_patterns(patterns: &[Pattern<'_>]) -> String {
     if patterns.is_empty() {
         return "anything".to_string();
     }
     patterns
         .iter()
-        .map(|pattern| format!("\"{}\"", String::from_utf8_lossy(pattern).escape_debug()))
+        .map(|pattern| {
+            format!(
+                "\"{}\"",
+                String::from_utf8_lossy(pattern.bytes).escape_debug()
+            )
+        })
         .collect::<Vec<_>>()
         .join(" or ")
 }
@@ -416,11 +486,12 @@ mod tests {
         assert_eq!(watched.pattern, b"FAIL");
     }
 
-    /// Silence costs a read, and the wait continues, because a board that has not
-    /// been powered on yet has not failed. When the budget is spent, the error says
-    /// the pattern did not appear, and carries what the far end did send.
+    /// Silence is waited through, because a board that has not been powered on yet
+    /// has not failed. Once the line has been quiet for the reads the watch allows,
+    /// the error says the pattern did not appear, and carries what the far end did
+    /// send.
     #[test]
-    fn silence_is_waited_through_and_a_spent_budget_carries_the_transcript() {
+    fn silence_is_waited_through_and_a_quiet_line_ends_the_watch_with_the_transcript() {
         let (watched, _) = run_watch(
             vec![
                 SerialStep::Timeout,
@@ -430,17 +501,34 @@ mod tests {
             ],
             &["PASS"],
             &[],
-            3,
+            2,
         );
 
         let Err(Error::Protocol(message)) = watched else {
-            panic!("a spent budget is a protocol failure, not a match");
+            panic!("a quiet line with no match is a protocol failure, not a match");
         };
         assert!(message.contains("\"PASS\""), "{message}");
+        assert!(message.contains("quiet for 2 reads"), "{message}");
         assert!(
             message.contains("U-Boot SPL 2026.04"),
             "the transcript is the error message: {message}"
         );
+    }
+
+    /// A node prints its whole boot log before its verdict, and a read returns as
+    /// soon as any bytes arrive. Here the log takes far more reads than the watch
+    /// allows, and the verdict is still seen, because a read that brings bytes
+    /// costs nothing.
+    #[test]
+    fn a_long_boot_log_is_waited_through() {
+        let mut steps: Vec<SerialStep> = (0..200)
+            .map(|line| SerialStep::Rx(format!("[{line:4}] probing\r\n").into_bytes()))
+            .collect();
+        steps.push(SerialStep::Timeout);
+        steps.push(SerialStep::Rx(b"selftest: PASS\r\n".to_vec()));
+
+        let (watched, _) = run_watch(steps, &["PASS"], &[], 3);
+        assert_eq!(watched.expect("the verdict arrived").seen, Seen::Expected);
     }
 
     /// A port that disconnects mid-watch is a real failure, and the watch returns
@@ -526,7 +614,7 @@ mod tests {
         let result = pollster::block_on(look_for_patiently(
             &mut serial,
             &mut console,
-            &[b"updata success"],
+            &[Pattern::anywhere(b"updata success")],
             patience,
             &mut |_| {},
             &Cancel::new(),

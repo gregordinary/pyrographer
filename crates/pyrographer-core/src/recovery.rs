@@ -96,7 +96,7 @@
 //!
 //! [`Serial`]: crate::transport::Serial
 
-use crate::codec::console::{Console, Match, text};
+use crate::codec::console::{Console, Match, Pattern, text};
 use crate::codec::crc::crc32;
 use crate::codec::splhdr::{self, Origin};
 use crate::console::{self, ConsoleSink, Patience};
@@ -552,8 +552,11 @@ impl<S: Serial> Session<'_, S> {
     /// [`Error::FuseMenuOpened`] and the driver sends nothing more. A wait that
     /// runs out of patience returns `None`.
     async fn wait(&mut self, patterns: &[&[u8]], patience: Patience) -> Result<Option<Seen>> {
-        let mut watched: Vec<&[u8]> = patterns.to_vec();
-        watched.extend_from_slice(&FUSE_MENU);
+        let watched: Vec<Pattern<'_>> = patterns
+            .iter()
+            .chain(&FUSE_MENU)
+            .map(|pattern| Pattern::anywhere(pattern))
+            .collect();
         let found = console::look_for_patiently(
             &mut *self.serial,
             &mut self.console,
@@ -735,7 +738,7 @@ pub(crate) async fn send_to_rom<S: Serial>(
     let found = console::look_for_patiently(
         &mut *serial,
         console,
-        &[CRC_RUN],
+        &[Pattern::anywhere(CRC_RUN)],
         ROM_START,
         &mut *sink,
         cancel,

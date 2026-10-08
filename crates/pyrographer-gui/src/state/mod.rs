@@ -677,7 +677,7 @@ pub struct ConsoleLine {
     /// The prompt to match. Boards use different prompts, so it is named rather
     /// than assumed.
     pub prompt: String,
-    /// How many reads to spend on each wait.
+    /// How many quiet reads in a row each wait allows.
     pub reads: u32,
 }
 

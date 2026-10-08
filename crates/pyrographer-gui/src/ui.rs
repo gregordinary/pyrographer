@@ -4003,7 +4003,7 @@ fn console_section(app: &mut App, ui: &mut egui::Ui) {
             "Worked",
             "Failed",
             "Prompt",
-            "Reads per wait",
+            "Quiet reads",
             "Gadget device",
             "Boot order",
             "Command",
@@ -4115,8 +4115,9 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
 
     prose(
         ui,
-        "Every action here first interrupts the autoboot by sending a bare newline. The newline \
-         stops a countdown. On a board already at a prompt, it only produces another prompt.",
+        "Every action here first interrupts the autoboot with Ctrl-C, and sends nothing else \
+         until the prompt appears. Ctrl-C stops a countdown and closes a boot menu without running \
+         an entry. On a board already at a prompt, it only produces another prompt.",
     );
 
     column
@@ -4129,13 +4130,14 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
              part of the prompt.",
         );
     column
-        .field(ui, "Reads per wait", |ui| {
+        .field(ui, "Quiet reads", |ui| {
             ui.add(egui::DragValue::new(&mut app.console.reads).range(1..=600))
         })
         .explain(
-            "How long to wait, counted in reads rather than seconds. pyrographer's core reads \
-             no clock, because Instant::now() panics in a browser. Each read waits about one \
-             second on an idle line, and returns as soon as bytes arrive.",
+            "How long a wait lasts once the line falls quiet, counted in reads rather than \
+             seconds. pyrographer's core reads no clock, because Instant::now() panics in a \
+             browser. Each read waits about one second on an idle line. A board that is printing \
+             keeps the wait open.",
         );
 
     let has_port = !app.console.port.trim().is_empty();
@@ -9137,7 +9139,7 @@ mod tests {
                     "Worked",
                     "Failed",
                     "Prompt",
-                    "Reads per wait",
+                    "Quiet reads",
                     "Gadget device",
                     "Boot order",
                     "Command",

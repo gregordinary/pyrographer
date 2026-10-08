@@ -21,6 +21,36 @@
 //! loader blobs for the user to supply. [`DEFAULT_PROMPT`] is therefore a default,
 //! and [`UBoot::with_prompt`] names another.
 //!
+//! The prompt matches only where it begins a line, as [`Pattern::line_start`]
+//! describes. Command output can hold the prompt partway through a line. U-Boot's
+//! `crc32` prints `==> ` before the checksum, and a prompt matched there would end
+//! the command early.
+//!
+//! # Interrupting autoboot
+//!
+//! **Until the prompt appears, Ctrl-C is the only key the driver sends.** A board can
+//! show a boot menu in place of a plain countdown, and a menu acts on other keys.
+//! Enter runs the highlighted entry. From U-Boot 2025.10, a letter or a digit runs
+//! the entry it is the shortcut for. On an OpenWrt router, such an entry can
+//! install a bootloader. **\[DOC\]**
+//!
+//! Ctrl-C is safe wherever the board is:
+//!
+//! | Where the board is | What Ctrl-C does there |
+//! |---|---|
+//! | A plain countdown | Stops it, as any key does |
+//! | A boot menu, counting down or not | Closes the menu, and the prompt follows |
+//! | The prompt | Prints `<INTERRUPT>` and a new prompt, and drops a half-typed line |
+//!
+//! The menu row holds from U-Boot 2021.04. A boot menu from an earlier release has
+//! no key that closes it. Its console is one of its entries, and reaching that
+//! entry means moving through the menu and pressing Enter. The driver does neither.
+//! It names the menu in its error and stops.
+//!
+//! A build with `AUTOBOOT_KEYED` stops only for its own key or string, and prints a
+//! notice of its own in place of the countdown banner. The driver names that in its
+//! error too. **\[DOC\]** (U-Boot's source, from 2016.01 to 2026.10.)
+//!
 //! # Exit status
 //!
 //! U-Boot's hush shell sets `$?`. Whether a given build has hush or the simple
@@ -50,8 +80,8 @@
 //! [`bootstrap::download_boot`]: crate::bootstrap::download_boot
 //! [`Serial`]: crate::transport::Serial
 
-use crate::codec::console::{Console, text};
-use crate::console::{self, ConsoleSink, DEFAULT_READS};
+use crate::codec::console::{Console, Pattern, text};
+use crate::console::{self, ConsoleSink, DEFAULT_READS, MAX_BYTES, Patience};
 use crate::progress::Cancel;
 use crate::transport::Serial;
 use crate::{Error, Result};
@@ -65,16 +95,39 @@ pub const DEFAULT_PROMPT: &str = "=> ";
 /// some builds rewrite those in place with backspaces. **\[DOC\]**
 pub const AUTOBOOT_BANNER: &[u8] = b"Hit any key to stop autoboot";
 
+/// Ctrl-C, the one key the driver sends before it has seen the prompt.
+///
+/// The [module documentation](self#interrupting-autoboot) says why no other key is
+/// safe there.
+pub const INTERRUPT: &[u8] = &[0x03];
+
+/// What U-Boot's boot menu prints beneath its entries, in every release.
+///
+/// From 2021.04, the line goes on to name the key that closes the menu. **\[DOC\]**
+const BOOT_MENU: &[u8] = b"Press UP/DOWN to move, ENTER to select";
+
+/// Part of the notice a keyed autoboot prints in place of the countdown banner.
+///
+/// A build with `AUTOBOOT_KEYED` prints its own `CONFIG_AUTOBOOT_PROMPT`, such as
+/// `Autoboot in 3 seconds` or `Hit SPACE in 3 seconds to stop autoboot`, and
+/// nearly every one holds this. [`AUTOBOOT_BANNER`] holds it too, and both end at
+/// the same byte. The banner begins first, so the earliest match is the banner.
+const AUTOBOOT_NOTICE: &[u8] = b"utoboot";
+
 /// The environment variable that names U-Boot's boot order.
 pub const BOOT_TARGETS: &str = "boot_targets";
 
-/// How many reads to spend finding out whether a gadget command *returned*.
+/// How long to wait to find out whether a gadget command *returned*.
 ///
-/// It is small on purpose, because its exhaustion is the **success** signal. A
-/// running gadget holds the console and never returns the prompt. A prompt that does
-/// arrive means the command returned, and a gadget command that returns has failed.
-/// See [`UBoot::start_gadget`].
-const GADGET_SETTLE_READS: u32 = 3;
+/// It is short on purpose, because running out of it is the **success** signal. A
+/// running gadget holds the console and never returns the prompt. A prompt that
+/// does arrive means the command returned, and a gadget command that returns has
+/// failed. See [`UBoot::start_gadget`]. It counts quiet reads, as every wait here
+/// does, so an error that runs to several lines is read to its prompt.
+const GADGET_SETTLE: Patience = Patience {
+    silent_reads: 3,
+    max_bytes: 64 * 1024,
+};
 
 /// A U-Boot gadget that hands a board's flash to the host over USB.
 ///
@@ -296,7 +349,7 @@ impl<S: Serial> UBoot<S> {
         self
     }
 
-    /// Spend a different number of reads on each wait. See
+    /// Allow a different number of quiet reads in a row on each wait. See
     /// [`DEFAULT_READS`].
     pub fn with_reads(mut self, reads: u32) -> Self {
         self.reads = reads;
@@ -318,48 +371,69 @@ impl<S: Serial> UBoot<S> {
         self.serial
     }
 
-    /// Stop the autoboot countdown and reach the prompt.
+    /// Stop the autoboot countdown, or close a boot menu, and reach the prompt.
     ///
-    /// It sends a bare line end ([`LINE_END`](crate::console::LINE_END), a carriage
-    /// return), which stops the countdown and also submits an empty command line.
-    /// The call is therefore idempotent against a board already at a prompt. An
-    /// arbitrary keystroke would instead become the first character of a command.
+    /// It sends Ctrl-C ([`INTERRUPT`]) and nothing else, for the reasons in the
+    /// [module documentation](self#interrupting-autoboot). Ctrl-C at a prompt only
+    /// brings another prompt, so the call is idempotent against a board already at
+    /// one.
     ///
-    /// It then waits on the countdown banner and the prompt together, and the
-    /// earliest occurrence wins. A board already at a prompt never prints the
-    /// banner, and a board still counting down has not printed the prompt yet.
+    /// It sends one Ctrl-C at once. The first can go out before the board is
+    /// reading, so the countdown banner is answered with one more. It then waits
+    /// for the prompt at the start of a line. A board's boot log comes first, so
+    /// the wait counts quiet reads, as every wait here does.
     ///
-    /// If the banner arrives first, the driver sends a second line end before it
-    /// waits for the prompt. The first line end can go out before the board is
-    /// reading. An extra empty line at a prompt only produces another prompt.
+    /// A wait that ends with no prompt returns [`Error::Protocol`] with the
+    /// transcript. From what the console showed, the error names a boot menu that
+    /// Ctrl-C did not close, or a keyed autoboot.
     pub async fn interrupt_autoboot(
         &mut self,
         sink: ConsoleSink<'_>,
         cancel: &Cancel,
     ) -> Result<()> {
-        self.serial.write_all(console::LINE_END).await?;
+        self.serial.write_all(INTERRUPT).await?;
 
-        let patterns: [&[u8]; 2] = [self.prompt.as_bytes(), AUTOBOOT_BANNER];
-        let found = console::wait_for(
-            &mut self.serial,
-            &mut self.console,
-            &patterns,
-            self.reads,
-            sink,
-            cancel,
-        )
-        .await
-        .map_err(|err| self.no_prompt(err))?;
-        self.console.consume(&found);
+        let start = self.console.stream_len();
+        let mut shown = Shown::default();
+        loop {
+            let received = self.console.stream_len() - start;
+            let patience = Patience {
+                silent_reads: self.reads,
+                max_bytes: MAX_BYTES.saturating_sub(received),
+            };
+            let patterns = [
+                Pattern::line_start(self.prompt.as_bytes()),
+                Pattern::anywhere(AUTOBOOT_BANNER),
+                Pattern::anywhere(BOOT_MENU),
+                Pattern::anywhere(AUTOBOOT_NOTICE),
+            ];
+            let found = console::look_for_patiently(
+                &mut self.serial,
+                &mut self.console,
+                &patterns,
+                patience,
+                sink,
+                cancel,
+            )
+            .await?;
+            let Some(found) = found else {
+                let received = self.console.stream_len() - start;
+                return Err(self.not_interrupted(shown, received));
+            };
+            self.console.consume(&found);
 
-        // The prompt itself: nothing more to do.
-        if found.pattern == 0 {
-            return Ok(());
+            match found.pattern {
+                0 => return Ok(()),
+                // The board is counting down, so it is reading now.
+                1 if !shown.banner => {
+                    shown.banner = true;
+                    self.serial.write_all(INTERRUPT).await?;
+                }
+                1 => {}
+                2 => shown.menu = true,
+                _ => shown.notice = true,
+            }
         }
-
-        // The countdown. Ask again, now that the board is certainly listening.
-        self.serial.write_all(console::LINE_END).await?;
-        self.wait_for_prompt(sink, cancel).await
     }
 
     /// Run one command and return what it printed.
@@ -376,6 +450,10 @@ impl<S: Serial> UBoot<S> {
     /// status is read (see the module documentation), so a caller that must judge
     /// success judges this text. An empty command is refused, because an empty line
     /// only produces another prompt.
+    ///
+    /// The prompt that ends the output is the first one at the start of a line. A
+    /// line of output that itself begins with the prompt still ends it early, as an
+    /// `echo` of the prompt would.
     pub async fn run(
         &mut self,
         command: &str,
@@ -390,12 +468,11 @@ impl<S: Serial> UBoot<S> {
         }
         self.send(command, sink, cancel).await?;
 
-        let prompt: [&[u8]; 1] = [self.prompt.as_bytes()];
         let found = console::wait_for(
             &mut self.serial,
             &mut self.console,
-            &prompt,
-            self.reads,
+            &[Pattern::line_start(self.prompt.as_bytes())],
+            Patience::quiet_for(self.reads),
             sink,
             cancel,
         )
@@ -434,12 +511,11 @@ impl<S: Serial> UBoot<S> {
         let command = device.command(gadget);
         self.send(&command, sink, cancel).await?;
 
-        let prompt: [&[u8]; 1] = [self.prompt.as_bytes()];
-        let returned = console::look_for(
+        let returned = console::look_for_patiently(
             &mut self.serial,
             &mut self.console,
-            &prompt,
-            GADGET_SETTLE_READS,
+            &[Pattern::line_start(self.prompt.as_bytes())],
+            GADGET_SETTLE,
             sink,
             cancel,
         )
@@ -552,12 +628,11 @@ impl<S: Serial> UBoot<S> {
     async fn send(&mut self, command: &str, sink: ConsoleSink<'_>, cancel: &Cancel) -> Result<()> {
         console::send_line(&mut self.serial, command).await?;
 
-        let echo: [&[u8]; 1] = [command.as_bytes()];
-        let found = console::look_for(
+        let found = console::look_for_patiently(
             &mut self.serial,
             &mut self.console,
-            &echo,
-            self.reads,
+            &[Pattern::anywhere(command.as_bytes())],
+            Patience::quiet_for(self.reads),
             sink,
             cancel,
         )
@@ -576,38 +651,64 @@ impl<S: Serial> UBoot<S> {
         Ok(())
     }
 
-    /// Wait for the prompt and step past it.
-    async fn wait_for_prompt(&mut self, sink: ConsoleSink<'_>, cancel: &Cancel) -> Result<()> {
-        let prompt: [&[u8]; 1] = [self.prompt.as_bytes()];
-        let found = console::wait_for(
-            &mut self.serial,
-            &mut self.console,
-            &prompt,
-            self.reads,
-            sink,
-            cancel,
-        )
-        .await
-        .map_err(|err| self.no_prompt(err))?;
-        self.console.consume(&found);
-        Ok(())
-    }
-
     /// Add the most common cause to the error for a prompt that never came.
     ///
-    /// Only a spent budget is rewritten. A port that disconnected keeps its own
-    /// error, because a disconnected line is not a board with a different prompt.
+    /// Only a wait with no match is rewritten. A port that disconnected keeps its
+    /// own error, because a disconnected line is not a board with a different
+    /// prompt.
     fn no_prompt(&self, err: Error) -> Error {
         let Error::Protocol(message) = err else {
             return err;
         };
+        Error::Protocol(format!("{message}\n{}", self.prompt_hint()))
+    }
+
+    /// Say why an interrupt never reached the prompt, from what the console showed
+    /// while it waited.
+    fn not_interrupted(&self, shown: Shown, received: u64) -> Error {
+        let cause = if shown.menu {
+            "The board is showing U-Boot's boot menu, and Ctrl-C did not close it. A boot \
+             menu from U-Boot 2021.01 or earlier has no key that closes it. Choose its \
+             \"U-Boot console\" entry at a terminal, then run this again. pyrographer does \
+             not move through a menu, because Enter on the wrong entry runs it."
+                .to_string()
+        } else if shown.notice && !shown.banner {
+            "The board printed an autoboot notice of its own, not U-Boot's \"Hit any key to \
+             stop autoboot\". A U-Boot built with AUTOBOOT_KEYED stops only for its own key \
+             or string, and pyrographer sends only Ctrl-C. Stop the autoboot at a terminal \
+             with that key, then run this again."
+                .to_string()
+        } else {
+            self.prompt_hint()
+        };
         Error::Protocol(format!(
-            "{message}\nThe expected prompt is {:?}. Boards use different prompts, such as \
-             `=> `, `U-Boot> `, or a board-specific CONFIG_SYS_PROMPT. If the transcript above \
-             shows the board's prompt, name it.",
-            self.prompt
+            "the U-Boot prompt did not appear on the console {}. Recent console output:\n{}\n{cause}",
+            Patience::quiet_for(self.reads).why_it_ended(received),
+            self.console.tail_text(),
         ))
     }
+
+    /// The most common cause of a prompt that never came: a board with another one.
+    fn prompt_hint(&self) -> String {
+        format!(
+            "The expected prompt is {:?}. Boards use different prompts, such as `=> `, \
+             `U-Boot> `, or a board-specific CONFIG_SYS_PROMPT. If the transcript above shows \
+             the board's prompt, name it.",
+            self.prompt
+        )
+    }
+}
+
+/// What the console showed while [`UBoot::interrupt_autoboot`] waited for the
+/// prompt.
+#[derive(Debug, Default, Clone, Copy)]
+struct Shown {
+    /// U-Boot's own countdown banner, which has been answered with a second Ctrl-C.
+    banner: bool,
+    /// A boot menu.
+    menu: bool,
+    /// An autoboot notice other than the countdown banner.
+    notice: bool,
 }
 
 /// Check a boot order, and return the tidied form that will be set.
@@ -684,37 +785,217 @@ mod tests {
         SerialStep::ExpectTx(format!("{command}\r").into_bytes())
     }
 
-    /// A board that is counting down. The bare line end stops the countdown. The
-    /// board produced the banner first, so the driver answers it with a second line
-    /// end and reaches the prompt.
+    /// A board that is counting down. The first Ctrl-C can go out before the board
+    /// reads, so the banner is answered with a second one, and the prompt follows.
     #[test]
     fn autoboot_is_interrupted_on_a_board_that_is_counting_down() {
         let steps = vec![
-            SerialStep::ExpectTx(b"\r".to_vec()),
-            SerialStep::Rx(b"Hit any key to stop autoboot:  2 ".to_vec()),
-            SerialStep::ExpectTx(b"\r".to_vec()),
-            SerialStep::Rx(b"\r\n=> ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"\x1b[2K\rHit any key to stop autoboot: 2".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"\x1b[2K\rHit any key to stop autoboot: 0\r\n=> ".to_vec()),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
             .expect("the countdown was interrupted");
+        uboot.into_serial().assert_drained();
     }
 
     /// A board already at a prompt never prints the banner, and the same call must
-    /// work there. The driver therefore sends a line end. It submits an empty command
-    /// line and gets another prompt, and does not become the first character of a
-    /// command.
+    /// work there. Ctrl-C at a prompt prints `<INTERRUPT>` and a new prompt, so the
+    /// call is idempotent.
     #[test]
     fn autoboot_is_interrupted_on_a_board_already_at_a_prompt() {
         let steps = vec![
-            SerialStep::ExpectTx(b"\r".to_vec()),
-            SerialStep::Rx(b"\r\n=> ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
-            .expect("an empty line brings the prompt back");
-        // Nothing was left unread: one newline, one prompt.
+            .expect("Ctrl-C brings the prompt back");
         uboot.into_serial().assert_drained();
+    }
+
+    /// A boot menu drawn as OpenWrt's BPI-R3 U-Boot draws it, with control
+    /// sequences around every line. Ctrl-C during its countdown closes it. U-Boot
+    /// clears the screen and moves the cursor home as the menu closes, and the
+    /// prompt follows with no line end before it.
+    #[test]
+    fn a_boot_menu_is_closed_with_ctrl_c_and_its_prompt_is_found() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(R3_MENU.to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"\x1b[15;1H\x1b[2K\x1b[?25h\x1b[2J\x1b[1;1HMT7986> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_prompt("MT7986> ");
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the menu closed to the prompt");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// OpenWrt's BPI-R3 boot menu, as U-Boot 2025.10 draws it. Entries 6 and 7
+    /// install to NOR and NAND, and from 2025.10 their digits run them.
+    const R3_MENU: &[u8] = b"\x1b[?25l\x1b[2J\x1b[1;1H\x1b[1;1H\x1b[2K\x1b[2;3H\
+        ( ( ( OpenWrt ) ) )  [SD card]\x1b[K\x1b[3;1H\x1b[2K\
+        \x1b[4;7H\x1b[7m1. Run default boot command.\x1b[0m\
+        \x1b[5;7H  2. Boot system via TFTP.\
+        \x1b[9;7H  6. Install bootloader, recovery and production to NOR.\
+        \x1b[10;7H  7. Install bootloader, recovery and production to NAND.\
+        \x1b[14;1H\x1b[2K\x1b[15;3HPress UP/DOWN to move, ENTER to select, ESC to quit\x1b[K\
+        \x1b[16;1H\x1b[2K\x1b[15;3HHit any key to stop autoboot: 3 ";
+
+    /// A boot menu from U-Boot 2021.01 or earlier has no key that closes it.
+    /// Ctrl-C stops its countdown and leaves it drawn. The driver presses nothing
+    /// else, and its error names the menu rather than the prompt.
+    #[test]
+    fn a_boot_menu_with_no_way_out_is_named_and_left_alone() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(
+                b"\x1b[2J\x1b[1;1H  *** U-Boot Boot Menu ***\r\n\r\n     Boot from eMMC\r\n\
+                  \x1b[7m     U-Boot console\x1b[0m\r\n\r\n  Press UP/DOWN to move, ENTER to \
+                  select\x1b[6;1H  Hit any key to stop autoboot:  2 "
+                    .to_vec(),
+            ),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"\x1b[6;1H\x1b[2K".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_reads(2);
+        let result = pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("a menu that stays open is a protocol failure: {result:?}");
+        };
+        assert!(message.contains("boot menu"), "{message}");
+        assert!(message.contains("2021.01"), "{message}");
+        assert!(
+            !message.contains("Boards use different prompts"),
+            "{message}"
+        );
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A keyed autoboot prints a notice of its own and stops only for its own key.
+    /// The error says so, and does not suggest the prompt is wrong.
+    #[test]
+    fn a_keyed_autoboot_is_named_rather_than_the_prompt() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(
+                b"Net:   eth0\r\nAutoboot in 3 seconds, to stop use 's' key\r\n".to_vec(),
+            ),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_reads(2);
+        let result = pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(message.contains("AUTOBOOT_KEYED"), "{message}");
+        assert!(
+            !message.contains("Boards use different prompts"),
+            "{message}"
+        );
+    }
+
+    /// A board powered on after the port opened prints its boot log before the
+    /// countdown, and each read brings a few bytes of it. The wait counts quiet
+    /// reads, so a log far longer than the read allowance is waited through.
+    #[test]
+    fn a_long_boot_log_before_the_countdown_is_waited_through() {
+        let mut steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Timeout,
+        ];
+        for line in 0..120 {
+            steps.push(SerialStep::Rx(
+                format!("DRAM:  bank {line}\r\n").into_bytes(),
+            ));
+        }
+        steps.push(SerialStep::Rx(
+            b"Hit any key to stop autoboot:  2 ".to_vec(),
+        ));
+        steps.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
+        steps.push(SerialStep::Rx(b"\x08\x08\x08 0 \r\n=> ".to_vec()));
+
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_reads(3);
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the countdown arrived after the log");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A far end that prints `chunks`, one per read, whatever it is sent, and then
+    /// falls quiet. It records every byte it was sent.
+    struct Indifferent {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+        sent: Vec<u8>,
+    }
+
+    impl Serial for Indifferent {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let Some(chunk) = self.chunks.pop_front() else {
+                return Err(Error::Timeout {
+                    what: "serial read",
+                    waited: std::time::Duration::from_secs(1),
+                });
+            };
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                self.chunks.push_front(chunk[n..].to_vec());
+            }
+            Ok(n)
+        }
+
+        async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+            self.sent.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    /// **Until the prompt appears, nothing but Ctrl-C goes out.** No carriage
+    /// return, letter or digit reaches a boot menu, which would run an entry. The
+    /// far end here ignores what it is sent, so every case runs to its end and
+    /// every byte the driver wrote is checked. That includes the cases that fail.
+    #[test]
+    fn nothing_but_ctrl_c_is_sent_before_the_prompt() {
+        let cases: [(&str, Vec<&[u8]>); 6] = [
+            (
+                "a countdown",
+                vec![b"Hit any key to stop autoboot:  2 ", b"\r\n=> "],
+            ),
+            ("the R3's menu", vec![R3_MENU, b"\x1b[2J\x1b[1;1H=> "]),
+            (
+                "a menu with no way out",
+                vec![b"Press UP/DOWN to move, ENTER to select\r\n"],
+            ),
+            (
+                "a keyed autoboot",
+                vec![b"Autoboot in 3 seconds\r\n", b"Starting kernel"],
+            ),
+            (
+                "a prompt in the output",
+                vec![b"crc32 ==> 1234\r\n", b"=> "],
+            ),
+            ("a silent board", vec![]),
+        ];
+        for (case, chunks) in cases {
+            let far_end = Indifferent {
+                chunks: chunks.into_iter().map(<[u8]>::to_vec).collect(),
+                sent: Vec::new(),
+            };
+            let mut uboot = UBoot::new(far_end).with_reads(2);
+            let _ = pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()));
+            let sent = uboot.into_serial().sent;
+            assert!(!sent.is_empty(), "{case}: nothing was sent");
+            assert!(
+                sent.iter().all(|&byte| byte == INTERRUPT[0]),
+                "{case}: sent {sent:?}"
+            );
+        }
     }
 
     /// A command's output is what lay between the echo and the next prompt. It
@@ -765,6 +1046,7 @@ mod tests {
             typed("version"),
             SerialStep::Rx(b"U-Boot 2026.04\r\n=> ".to_vec()),
             SerialStep::Timeout,
+            SerialStep::Timeout,
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_reads(2);
         let result = pollster::block_on(uboot.run("version", &mut |_| {}, &Cancel::new()));
@@ -773,6 +1055,58 @@ mod tests {
         };
         assert!(message.contains("did not echo"), "{message}");
         assert!(message.contains("U-Boot 2026.04"), "{message}");
+    }
+
+    /// U-Boot's `crc32` prints `==> ` before the checksum, and `==> ` holds the
+    /// prompt `=> `. The command's output is returned whole, and the next command
+    /// reads its own output, not the rest of this one's.
+    #[test]
+    fn crc32_output_is_returned_whole_and_the_next_command_is_not_off_by_one() {
+        let steps = vec![
+            typed("crc32 0x40000000 0x100"),
+            echoed(
+                "crc32 0x40000000 0x100",
+                "crc32 for 40000000 ... 400000ff ==> e417ec0a\r\n",
+            ),
+            typed("version"),
+            echoed("version", "U-Boot 2026.10\r\n"),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let cancel = Cancel::new();
+        let (crc, version) = pollster::block_on(async {
+            let crc = uboot
+                .run("crc32 0x40000000 0x100", &mut |_| {}, &cancel)
+                .await?;
+            let version = uboot.run("version", &mut |_| {}, &cancel).await?;
+            Ok::<_, Error>((crc, version))
+        })
+        .expect("both ran");
+        assert_eq!(crc, b"crc32 for 40000000 ... 400000ff ==> e417ec0a");
+        assert_eq!(version, b"U-Boot 2026.10");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A value holding the prompt partway through a line is output, and so is a
+    /// board's own prompt printed partway through one.
+    #[test]
+    fn a_prompt_partway_through_a_line_is_output() {
+        let steps = vec![
+            typed("printenv note"),
+            echoed("printenv note", "note=type => to see the prompt\r\n"),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let output = pollster::block_on(uboot.run("printenv note", &mut |_| {}, &Cancel::new()))
+            .expect("it ran");
+        assert_eq!(output, b"note=type => to see the prompt");
+
+        let steps = vec![
+            typed("echo hello"),
+            SerialStep::Rx(b"echo hello\r\nhello MT7986> world\r\nMT7986> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_prompt("MT7986> ");
+        let output = pollster::block_on(uboot.run("echo hello", &mut |_| {}, &Cancel::new()))
+            .expect("it ran");
+        assert_eq!(output, b"hello MT7986> world");
     }
 
     /// The plan asks the board rather than assuming, and reports the board's answer
