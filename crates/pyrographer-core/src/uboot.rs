@@ -935,11 +935,15 @@ mod tests {
     }
 
     impl Serial for Indifferent {
-        async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        async fn read_within(
+            &mut self,
+            buf: &mut [u8],
+            deadline: std::time::Duration,
+        ) -> Result<usize> {
             let Some(chunk) = self.chunks.pop_front() else {
                 return Err(Error::Timeout {
                     what: "serial read",
-                    waited: std::time::Duration::from_secs(1),
+                    waited: deadline,
                 });
             };
             let n = chunk.len().min(buf.len());

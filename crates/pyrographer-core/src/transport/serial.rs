@@ -19,13 +19,10 @@
 //! control, at a baud rate the caller names. serial2 applies exactly that from a
 //! bare baud rate: a `u32` selects raw mode, 8N1, and no flow control.
 //!
-//! [`READ_TIMEOUT`] and the browser transport's `READ_DEADLINE` are both one
-//! second, and must stay equal. The drivers that consume this seam spend budgets
-//! counted in reads rather than seconds, because `Instant::now()` panics on
-//! `wasm32`. This constant therefore sets what a budget is worth in wall-clock
-//! time. Changing one constant alone changes the length of every wait in
-//! [`console`](crate::console) and [`recovery`](crate::recovery) on one platform
-//! only.
+//! A read waits [`READ_DEADLINE`], the seam's one deadline, unless the caller names
+//! a shorter one with [`read_within`](Serial::read_within). The browser transport
+//! reads the same constant, so a budget counted in reads lasts as long in either
+//! build.
 //!
 //! [`DEFAULT_BAUD`] is 115200, the JH7110 recovery UART's rate. A board's console
 //! runs at whatever rate its build sets, and an RK3576's runs at 1500000.
@@ -39,21 +36,8 @@ use serial2::SerialPort;
 use std::io;
 use std::time::Duration;
 
-use super::{DEFAULT_BAUD, Serial};
+use super::{DEFAULT_BAUD, READ_DEADLINE, Serial};
 use crate::{Error, Result};
-
-/// The longest a single read waits for bytes before it is abandoned.
-///
-/// It bounds one read, not the whole recovery. The XMODEM sender makes many
-/// reads, and each returns as soon as any bytes arrive. On a live line this limit
-/// is never reached. It is reached only on a silent line, such as a board that is
-/// not strapped into recovery or not powered. There it lets the sender give up
-/// rather than hang.
-///
-/// The recovery driver treats a read timeout as a retransmit trigger while it
-/// waits for the receiver, so the value is generous but finite. It is not
-/// measured against hardware. **\[WEAK\]**
-const READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The longest a single write takes before it is abandoned.
 ///
@@ -85,6 +69,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// the refusal is the driver's. **\[UNVERIFIED\]**
 pub struct SerialTransport {
     port: SerialPort,
+    /// The read deadline the port is set to now.
+    ///
+    /// It is kept so that a read changes the port's setting only when its deadline
+    /// differs from the last one. On Windows the change is a system call, and a
+    /// console session makes thousands of reads at the one deadline.
+    read_deadline: Duration,
     /// The port's lock, held for as long as the transport is.
     #[cfg(unix)]
     _claim: std::fs::File,
@@ -116,12 +106,13 @@ impl SerialTransport {
         let mut port = SerialPort::open(path, baud).map_err(|e| open_error(e, path))?;
         #[cfg(unix)]
         let claim = claim(&port, path)?;
-        port.set_read_timeout(READ_TIMEOUT)
+        port.set_read_timeout(READ_DEADLINE)
             .map_err(|e| open_error(e, path))?;
         port.set_write_timeout(WRITE_TIMEOUT)
             .map_err(|e| open_error(e, path))?;
         Ok(Self {
             port,
+            read_deadline: READ_DEADLINE,
             #[cfg(unix)]
             _claim: claim,
         })
@@ -202,7 +193,13 @@ fn io_error(err: io::Error, what: &'static str, waited: Duration) -> Error {
 }
 
 impl Serial for SerialTransport {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+    async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
+        if deadline != self.read_deadline {
+            self.port
+                .set_read_timeout(deadline)
+                .map_err(|e| Error::Transport(format!("cannot set the read deadline: {e}")))?;
+            self.read_deadline = deadline;
+        }
         match self.port.read(buf) {
             // A serial read returns as soon as any bytes arrive, so a short read
             // is normal and carries no meaning of its own. A read of zero,
@@ -211,10 +208,10 @@ impl Serial for SerialTransport {
             // be handed a silent zero to spin on, so it is made one here too.
             Ok(0) => Err(Error::Timeout {
                 what: "serial read",
-                waited: READ_TIMEOUT,
+                waited: deadline,
             }),
             Ok(n) => Ok(n),
-            Err(e) => Err(io_error(e, "serial read", READ_TIMEOUT)),
+            Err(e) => Err(io_error(e, "serial read", deadline)),
         }
     }
 
@@ -281,6 +278,27 @@ mod tests {
         let other = SerialPort::open(&path, serial2::KeepSettings).expect("another handle");
         let rate = other.get_configuration().unwrap().get_baud_rate().unwrap();
         assert_eq!(rate, 921_600);
+    }
+
+    /// A read with a short deadline gives up at that deadline and says so. What
+    /// arrives after it is not lost, and a read at the seam's own deadline, made
+    /// next, returns it.
+    #[test]
+    fn a_short_read_reports_its_own_deadline_and_loses_nothing() {
+        let (near, path) = pty();
+        let mut line = SerialTransport::open(&path).expect("the line opens");
+        let mut buf = [0u8; 8];
+
+        let short = Duration::from_millis(20);
+        let result = pollster::block_on(line.read_within(&mut buf, short));
+        let Err(Error::Timeout { waited, .. }) = result else {
+            panic!("a silent line times out: {result:?}");
+        };
+        assert_eq!(waited, short);
+
+        near.write_all(b"\x5f").expect("the far end answers");
+        let n = pollster::block_on(line.read(&mut buf)).expect("the answer arrives");
+        assert_eq!(&buf[..n], b"\x5f");
     }
 
     /// A port is claimed while it is open. A second open, here pyrographer's own,

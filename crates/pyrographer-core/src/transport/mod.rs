@@ -64,7 +64,23 @@ mod wiretap;
 
 pub use wiretap::{WireSink, Wiretap};
 
+use std::time::Duration;
+
 use crate::Result;
+
+/// How long a [`Serial::read`] waits for bytes before it reports a timeout.
+///
+/// It is one second on every implementation of [`Serial`], because this is the one
+/// place it is defined. The drivers that consume the seam count their waits in
+/// reads rather than seconds, because `Instant::now()` panics on `wasm32`. The
+/// wall-clock length of every wait in [`console`](crate::console) and
+/// [`recovery`](crate::recovery) is therefore this value multiplied by a count. That
+/// holds on the native build and in the browser alike.
+///
+/// On a live line a read returns as soon as bytes arrive. The deadline is reached
+/// only on a silent line, such as a board not yet powered, or one that has stopped.
+/// The value is not measured against a board. **\[WEAK\]**
+pub const READ_DEADLINE: Duration = Duration::from_secs(1);
 
 /// The default baud rate for a serial line.
 ///
@@ -221,15 +237,32 @@ pub struct DfuOpen<T> {
 /// implemented by the [`codec::xmodem`](crate::codec::xmodem) block layout and the
 /// [`recovery`](crate::recovery) sender that drives it over this seam.
 pub trait Serial {
-    /// Read up to `buf.len()` bytes, returning how many arrived within the
-    /// transport's deadline.
+    /// Read up to `buf.len()` bytes, returning how many arrived within
+    /// [`READ_DEADLINE`].
     ///
     /// A serial read is not framed, so a short read is normal and carries no
     /// meaning of its own. The caller reads again for more. A read that receives
     /// nothing before the deadline returns [`Timeout`](crate::Error::Timeout), not
     /// zero bytes. A wait on a wedged device therefore ends rather than hanging,
     /// and a caller in a read loop does not spin on empty reads.
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+    ///
+    /// It is [`read_within`](Self::read_within) at the seam's one deadline.
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        self.read_within(buf, READ_DEADLINE).await
+    }
+
+    /// Read up to `buf.len()` bytes, returning how many arrived within `deadline`.
+    ///
+    /// It is [`read`](Self::read) with a deadline the caller names. It exists for a
+    /// far end that answers at once or not at all, and that listens only briefly. A
+    /// MediaTek BootROM listens for its handshake for a fraction of a second after
+    /// power-on. The host probes it every few tens of milliseconds, and a one-second
+    /// read would miss the window. Every other wait uses [`read`](Self::read).
+    ///
+    /// A read that receives nothing before `deadline` returns
+    /// [`Timeout`](crate::Error::Timeout), as [`read`](Self::read) does. Bytes that
+    /// arrive after it are not lost: the next read returns them.
+    async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize>;
 
     /// Write all of `data` to the line.
     async fn write_all(&mut self, data: &[u8]) -> Result<()>;
@@ -260,6 +293,10 @@ impl<S: Serial + ?Sized> Serial for &mut S {
         (**self).read(buf).await
     }
 
+    async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
+        (**self).read_within(buf, deadline).await
+    }
+
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
         (**self).write_all(data).await
     }
@@ -283,6 +320,7 @@ pub mod testing {
     use super::{Control, Serial, Transport};
     use crate::{Error, Result};
     use std::collections::VecDeque;
+    use std::time::Duration;
 
     /// One turn of a scripted conversation.
     #[derive(Debug, Clone)]
@@ -614,7 +652,10 @@ pub mod testing {
     }
 
     impl Serial for ScriptedSerial {
-        async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        /// A [`Timeout`](SerialStep::Timeout) step stands for whatever deadline the
+        /// read was given, and reports that one. The script says what the far end
+        /// does, and the deadline is the host's.
+        async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
             match self.steps.front_mut() {
                 Some(SerialStep::Rx(bytes)) => {
                     // A serial read takes up to the buffer's length. Draining the
@@ -632,7 +673,7 @@ pub mod testing {
                     self.steps.pop_front();
                     Err(Error::Timeout {
                         what: "serial read",
-                        waited: std::time::Duration::from_secs(1),
+                        waited: deadline,
                     })
                 }
                 Some(SerialStep::Disconnect) => {

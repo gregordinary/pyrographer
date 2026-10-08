@@ -94,14 +94,15 @@
 //!
 //! # The read deadline
 //!
-//! [`READ_DEADLINE`] is one second because the native
-//! [`SerialTransport`](super::SerialTransport)'s `READ_TIMEOUT` is one second. The
+//! A read waits [`READ_DEADLINE`](super::READ_DEADLINE), the seam's one deadline,
+//! which the native [`SerialTransport`](super::SerialTransport) reads too. The
 //! drivers that consume this seam count their waits in reads, not seconds, because
 //! `Instant::now()` panics on `wasm32`.
-//! [`console::DEFAULT_READS`](crate::console::DEFAULT_READS) is 30 reads,
-//! documented as ~30 seconds of silence. That holds only while the two transports
-//! agree on the length of a read. A ten-second deadline here would silently turn
-//! that budget into five minutes.
+//! [`console::DEFAULT_READS`](crate::console::DEFAULT_READS) is 30 reads, documented
+//! as ~30 seconds of silence, and that holds in both builds because both read one
+//! constant. A read whose caller names a shorter deadline, through
+//! [`read_within`](Serial::read_within), races a shorter timer. A read it leaves
+//! pending is kept exactly as a one-second read's is.
 //!
 //! # Browser support
 //!
@@ -131,18 +132,6 @@ use super::Serial;
 use super::chunk::ChunkBuffer;
 use super::web::{after, await_js, describe, timed_out};
 use crate::{Error, Result};
-
-/// How long one read waits for bytes before it is abandoned.
-///
-/// It is one second, and it must match [`SerialTransport`](super::SerialTransport)
-/// exactly. The drivers that consume this seam spend a budget counted in reads
-/// rather than a `Duration`, because `Instant::now()` panics on `wasm32`. The
-/// wall-clock length of every wait in [`console`](crate::console) and
-/// [`recovery`](crate::recovery) is therefore this constant multiplied by a count.
-/// Changing it here alone would change those budgets in the browser and nowhere
-/// else. Neither this value nor the native one is measured against a board.
-/// **\[WEAK\]**
-const READ_DEADLINE: Duration = Duration::from_secs(1);
 
 /// How long one write waits to be accepted before it is abandoned.
 ///
@@ -445,7 +434,7 @@ fn stream_error(error: &JsValue, what: &str) -> Error {
 }
 
 impl Serial for WebSerialTransport {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+    async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
         // A zero-length read is answered the way the native transport answers
         // one -- serial2 reports it as a timeout -- rather than with a silent
         // `Ok(0)` a driver in a read loop would spin on. No caller asks for one;
@@ -453,7 +442,7 @@ impl Serial for WebSerialTransport {
         if buf.is_empty() {
             return Err(Error::Timeout {
                 what: "serial read",
-                waited: READ_DEADLINE,
+                waited: deadline,
             });
         }
 
@@ -471,7 +460,7 @@ impl Serial for WebSerialTransport {
         // still queued on the reader, and the next read would be served the chunk
         // that one was owed. That is the exact reordering this module is built to
         // prevent, so the order is the fix rather than an unwind.
-        let timer = after(READ_DEADLINE)?;
+        let timer = after(deadline)?;
 
         // A read left pending by an earlier deadline is raced again rather than
         // replaced. The module docs say why at length; the short of it is that a
@@ -493,7 +482,7 @@ impl Serial for WebSerialTransport {
             self.pending = Some(read);
             return Err(Error::Timeout {
                 what: "serial read",
-                waited: READ_DEADLINE,
+                waited: deadline,
             });
         }
 
@@ -528,7 +517,7 @@ impl Serial for WebSerialTransport {
         if chunk.is_empty() {
             return Err(Error::Timeout {
                 what: "serial read",
-                waited: READ_DEADLINE,
+                waited: deadline,
             });
         }
 

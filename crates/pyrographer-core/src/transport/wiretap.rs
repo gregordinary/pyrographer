@@ -9,6 +9,8 @@
 //! The adapter is portable, so the browser's line can be tapped as the native one
 //! is, and so can a scripted line in a test.
 
+use std::time::Duration;
+
 use super::Serial;
 use crate::Result;
 use crate::codec::wire::Wire;
@@ -45,6 +47,12 @@ impl<'a, S> Wiretap<'a, S> {
 impl<S: Serial> Serial for Wiretap<'_, S> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         let n = self.line.read(buf).await?;
+        (self.sink)(Wire::Received(&buf[..n]));
+        Ok(n)
+    }
+
+    async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
+        let n = self.line.read_within(buf, deadline).await?;
         (self.sink)(Wire::Received(&buf[..n]));
         Ok(n)
     }
