@@ -16,6 +16,7 @@ use std::time::Instant;
 use pyrographer_core::agent::{DfuAgent, FlashAgent, RockusbAgent};
 use pyrographer_core::block::{self, BlockDevice};
 use pyrographer_core::bootstrap::ingenic::{IngenicLoader, Stage};
+use pyrographer_core::bootstrap::mediatek;
 use pyrographer_core::bootstrap::starfive::{self, UartBootRequest};
 use pyrographer_core::codec::console as console_codec;
 use pyrographer_core::codec::rkboot;
@@ -29,7 +30,6 @@ use pyrographer_core::fill::FillReport;
 use pyrographer_core::firmware::{self, Package};
 use pyrographer_core::image::{SyncReader, SyncWriter};
 use pyrographer_core::layout::Layout;
-use pyrographer_core::modem::ModemEvent;
 use pyrographer_core::partition::{Partition, PartitionTable, TableFormat};
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::recovery::{self, RecoveryPlan, RecoveryRequest};
@@ -89,9 +89,9 @@ COMMANDS:
                                   another way (see RESET OPTIONS)
     recover                       Write a StarFive JH7110 board's boot flash over
                                   a serial line (see RECOVER OPTIONS)
-    uartboot                      Boot a StarFive JH7110 board into U-Boot over a
-                                  serial line, writing nothing (see UARTBOOT
-                                  OPTIONS)
+    uartboot --rom <chip>         Boot a StarFive JH7110 or MediaTek MT7986 board
+                                  into U-Boot over a serial line, writing nothing
+                                  (see UARTBOOT OPTIONS)
     console                       Watch a serial console for the text that says a
                                   board worked, or that it did not (see CONSOLE
                                   OPTIONS)
@@ -245,22 +245,43 @@ RECOVER OPTIONS (StarFive JH7110, over a serial line):
     not read back, because the agent cannot read flash. OTP fuse burning is
     never offered.
 
-UARTBOOT OPTIONS (StarFive JH7110, over a serial line):
+UARTBOOT OPTIONS (boot U-Boot in RAM over a serial line):
     --port <path>                 The serial port, e.g. /dev/ttyUSB0 or COM3
+    --rom <chip>                  The board's chip: jh7110 or mt7986. Required.
+                                  The two BootROMs speak unrelated protocols, and
+                                  a serial line does not say which one is there.
+    --prompt <text>               U-Boot's prompt (default \"=> \")
+    --verbose                     Print each step of the transfers as it happens
+    --wire-log <file>             Write every byte sent and received to <file>,
+                                  stamped, in hex and ASCII
+
+  For --rom jh7110:
     --spl <file>                  A mainline SPL built with
                                   CONFIG_SPL_YMODEM_SUPPORT: u-boot-spl.bin, or
                                   u-boot-spl.bin.normal.out
     --uboot <file>                The u-boot.itb that SPL loads
-    --prompt <text>               U-Boot's prompt (default \"=> \")
-    --verbose                     Print each block sent and each answer to it
-    --wire-log <file>             Write every byte sent and received to <file>,
-                                  stamped, in hex and ASCII
 
     uartboot sends the SPL to the board's BootROM and U-Boot to the SPL, and
     stops U-Boot at its prompt. Nothing is written to the board, which must be
     strapped into UART recovery. `uboot --gadget ums` on the same port then hands
     the board's eMMC to this machine as a disk, and the block-device commands
     write it with a read-back of every window.
+
+  For --rom mt7986:
+    --bl2 <file>                  The raw bl2.bin of a TF-A built with
+                                  BOOT_DEVICE=ram and RAM_BOOT_UART_DL=1. A BL2
+                                  for a flash medium (*-preloader.bin) is refused.
+    --fip <file>                  The FIP holding BL31 and U-Boot, such as
+                                  OpenWrt's *-bl31-uboot.fip
+    --bl2-baud <rate>             The rate BL2 is sent at (default 460800)
+    --fip-baud <rate>             The rate the FIP is sent at (default 921600)
+
+    uartboot probes for the BootROM, which listens for a moment after power-on:
+    start it with the board off, then power the board on. It sends BL2 to the
+    BootROM and checks the BootROM's checksum before BL2 runs, sends the FIP to
+    BL2 in packets BL2 checks, and stops U-Boot at its prompt. Nothing is written
+    to the board. The console runs at 115200 baud before and after. A lower rate
+    helps an adapter or a line that cannot carry the defaults.
 
 CONSOLE OPTIONS (watch a serial line):
     --port <path>                 The serial port, e.g. /dev/ttyUSB0 or COM3
@@ -3486,10 +3507,8 @@ fn cmd_recover(mut args: pico_args::Arguments) -> Run {
 struct UartbootArgs {
     /// The serial port path: `/dev/ttyUSB0`, `COM3`.
     port: String,
-    /// The SPL, raw or headered, built to load U-Boot by YMODEM.
-    spl: String,
-    /// The U-Boot FIT the SPL loads.
-    uboot: String,
+    /// Which BootROM is on the far end, and the files it is sent.
+    rom: UartbootRom,
     /// The prompt the U-Boot being sent presents.
     prompt: String,
     /// Print the transfers' events as they happen.
@@ -3498,36 +3517,142 @@ struct UartbootArgs {
     wire_log: Option<String>,
 }
 
-/// Read `uartboot`'s port, files and prompt.
+/// The BootROM a RAM boot speaks to, and the files each one takes.
+///
+/// The two speak unrelated protocols, and a serial line does not say which one is
+/// on its far end, so `--rom` names it. Each takes its files under the names its
+/// vendor's builds use.
+#[derive(Debug, PartialEq, Eq)]
+enum UartbootRom {
+    /// A StarFive JH7110: an SPL by XMODEM, then U-Boot by YMODEM.
+    Jh7110 {
+        /// The SPL, raw or headered, built to load U-Boot by YMODEM.
+        spl: String,
+        /// The U-Boot FIT the SPL loads.
+        uboot: String,
+    },
+    /// A MediaTek chip: BL2 to the BootROM, then the FIP to BL2.
+    Mediatek {
+        /// The chip the board carries.
+        chip: mediatek::Chip,
+        /// The raw BL2 of a RAM-boot TF-A build.
+        bl2: String,
+        /// The FIP that holds BL31 and U-Boot.
+        fip: String,
+        /// The rates the two transfers run at.
+        rates: mediatek::Rates,
+    },
+}
+
+/// The flags that belong to one BootROM's files, which the other refuses.
+const JH7110_FLAGS: [&str; 2] = ["--spl", "--uboot"];
+/// The flags that belong to a MediaTek boot, which the JH7110 refuses.
+const MEDIATEK_FLAGS: [&str; 4] = ["--bl2", "--fip", "--bl2-baud", "--fip-baud"];
+
+/// Read `uartboot`'s port, BootROM, files and prompt.
 fn parse_uartboot(args: &mut pico_args::Arguments) -> std::result::Result<UartbootArgs, CliError> {
     let verbose = args.contains("--verbose");
     let wire_log = wire_log_option(args)?;
     let port: String = args
         .value_from_str("--port")
         .map_err(|e| CliError::Usage(format!("uartboot needs --port <path>: {e}")))?;
-    let spl: String = args.value_from_str("--spl").map_err(|e| {
+    let rom: String = args.value_from_str("--rom").map_err(|e| {
         CliError::Usage(format!(
-            "uartboot needs --spl <file>, an SPL built with CONFIG_SPL_YMODEM_SUPPORT: {e}"
+            "uartboot needs --rom <chip>, jh7110 or {}. The BootROMs speak unrelated \
+             protocols, and a serial line does not say which one is on its far end: {e}",
+            mediatek::Chip::names()
         ))
-    })?;
-    let uboot: String = args.value_from_str("--uboot").map_err(|e| {
-        CliError::Usage(format!("uartboot needs --uboot <file>, a u-boot.itb: {e}"))
     })?;
     let prompt: String = args
         .opt_value_from_str("--prompt")
         .map_err(|e| CliError::Usage(format!("--prompt takes the prompt to match: {e}")))?
         .unwrap_or_else(|| pyrographer_core::uboot::DEFAULT_PROMPT.to_string());
+
+    let rom = if rom.trim().eq_ignore_ascii_case("jh7110") {
+        refuse_flags(args, &MEDIATEK_FLAGS, "a JH7110")?;
+        let spl: String = args.value_from_str("--spl").map_err(|e| {
+            CliError::Usage(format!(
+                "uartboot --rom jh7110 needs --spl <file>, an SPL built with \
+                 CONFIG_SPL_YMODEM_SUPPORT: {e}"
+            ))
+        })?;
+        let uboot: String = args.value_from_str("--uboot").map_err(|e| {
+            CliError::Usage(format!(
+                "uartboot --rom jh7110 needs --uboot <file>, a u-boot.itb: {e}"
+            ))
+        })?;
+        UartbootRom::Jh7110 { spl, uboot }
+    } else {
+        let chip = mediatek::Chip::parse(&rom).map_err(|_| {
+            CliError::Usage(format!(
+                "uartboot --rom takes jh7110 or {}, not '{rom}'",
+                mediatek::Chip::names()
+            ))
+        })?;
+        refuse_flags(args, &JH7110_FLAGS, "a MediaTek chip")?;
+        let bl2: String = args.value_from_str("--bl2").map_err(|e| {
+            CliError::Usage(format!(
+                "uartboot --rom {} needs --bl2 <file>, the bl2.bin of a TF-A built with \
+                 BOOT_DEVICE=ram and RAM_BOOT_UART_DL=1: {e}",
+                chip.name()
+            ))
+        })?;
+        let fip: String = args.value_from_str("--fip").map_err(|e| {
+            CliError::Usage(format!(
+                "uartboot --rom {} needs --fip <file>, a FIP holding BL31 and U-Boot: {e}",
+                chip.name()
+            ))
+        })?;
+        let defaults = mediatek::Rates::default();
+        let rate = |args: &mut pico_args::Arguments, flag: &'static str, default: u32| {
+            args.opt_value_from_str::<_, u32>(flag)
+                .map_err(|e| CliError::Usage(format!("{flag} takes a rate in baud: {e}")))
+                .map(|rate| rate.unwrap_or(default))
+        };
+        let rates = mediatek::Rates {
+            bl2: rate(args, "--bl2-baud", defaults.bl2)?,
+            fip: rate(args, "--fip-baud", defaults.fip)?,
+        };
+        UartbootRom::Mediatek {
+            chip,
+            bl2,
+            fip,
+            rates,
+        }
+    };
+
     Ok(UartbootArgs {
         port,
-        spl,
-        uboot,
+        rom,
         prompt,
         verbose,
         wire_log,
     })
 }
 
-/// Boot a StarFive JH7110 board into U-Boot over a serial line, writing nothing.
+/// Refuse any of `flags` on the command line, rather than ignore it.
+///
+/// A flag for another BootROM's files, quietly dropped, would leave a person
+/// believing a file was sent that was not.
+fn refuse_flags(
+    args: &mut pico_args::Arguments,
+    flags: &[&'static str],
+    rom: &str,
+) -> std::result::Result<(), CliError> {
+    for flag in flags {
+        let given: Option<String> = args
+            .opt_value_from_str(*flag)
+            .map_err(|e| CliError::Usage(format!("{flag}: {e}")))?;
+        if given.is_some() {
+            return Err(CliError::Usage(format!(
+                "uartboot takes no {flag} for {rom}, whose BootROM is sent other files"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Boot a board into U-Boot over a serial line, writing nothing.
 ///
 /// It is the serial counterpart of `db`: it leaves a full U-Boot running in DRAM,
 /// stopped at its prompt, where `uboot` takes over on the same port. A RAM boot
@@ -3535,18 +3660,46 @@ fn parse_uartboot(args: &mut pico_args::Arguments) -> std::result::Result<Uartbo
 fn cmd_uartboot(mut args: pico_args::Arguments) -> Run {
     let UartbootArgs {
         port,
-        spl,
-        uboot,
+        rom,
         prompt,
         verbose,
         wire_log,
     } = parse_uartboot(&mut args)?;
     no_more(args)?;
 
-    let spl_bytes =
-        std::fs::read(&spl).map_err(|e| Error::Io(format!("cannot read {spl}: {e}")))?;
+    match rom {
+        UartbootRom::Jh7110 { spl, uboot } => {
+            uartboot_jh7110(&port, &spl, &uboot, &prompt, verbose, wire_log.as_deref())
+        }
+        UartbootRom::Mediatek {
+            chip,
+            bl2,
+            fip,
+            rates,
+        } => uartboot_mediatek(
+            &port,
+            chip,
+            (&bl2, &fip),
+            rates,
+            &prompt,
+            verbose,
+            wire_log.as_deref(),
+        ),
+    }
+}
+
+/// RAM-boot a StarFive JH7110: the SPL to the BootROM, then U-Boot to the SPL.
+fn uartboot_jh7110(
+    port: &str,
+    spl: &str,
+    uboot: &str,
+    prompt: &str,
+    verbose: bool,
+    wire_log: Option<&str>,
+) -> Run {
+    let spl_bytes = std::fs::read(spl).map_err(|e| Error::Io(format!("cannot read {spl}: {e}")))?;
     let uboot_bytes =
-        std::fs::read(&uboot).map_err(|e| Error::Io(format!("cannot read {uboot}: {e}")))?;
+        std::fs::read(uboot).map_err(|e| Error::Io(format!("cannot read {uboot}: {e}")))?;
     let request = UartBootRequest {
         spl: &spl_bytes,
         uboot: &uboot_bytes,
@@ -3565,13 +3718,13 @@ fn cmd_uartboot(mut args: pico_args::Arguments) -> Run {
 
     let mut render = ProgressRenderer::new("Sending", "Sent");
     let cancel = Cancel::new();
-    let line = SerialTransport::open(&port)?;
+    let line = SerialTransport::open(port)?;
     eprintln!("Waiting for the board. Power it on, strapped into UART recovery.");
-    tapped(line, wire_log.as_deref(), |serial| {
+    tapped(line, wire_log, |serial| {
         pollster::block_on(starfive::uart_boot(
             serial,
             &request,
-            &prompt,
+            prompt,
             &mut |event| render.render(event),
             &mut |event| show_event(verbose, event),
             &mut echo_console,
@@ -3588,6 +3741,80 @@ fn cmd_uartboot(mut args: pico_args::Arguments) -> Run {
          disk."
     );
     Ok(())
+}
+
+/// RAM-boot a MediaTek chip: BL2 to the BootROM, then the FIP to BL2.
+fn uartboot_mediatek(
+    port: &str,
+    chip: mediatek::Chip,
+    (bl2, fip): (&str, &str),
+    rates: mediatek::Rates,
+    prompt: &str,
+    verbose: bool,
+    wire_log: Option<&str>,
+) -> Run {
+    let bl2_bytes = std::fs::read(bl2).map_err(|e| Error::Io(format!("cannot read {bl2}: {e}")))?;
+    let fip_bytes = std::fs::read(fip).map_err(|e| Error::Io(format!("cannot read {fip}: {e}")))?;
+    let request = mediatek::UartBootRequest {
+        chip,
+        bl2: &bl2_bytes,
+        fip: &fip_bytes,
+        rates,
+    };
+
+    let plan = mediatek::plan_uart_boot(&request)?;
+    print!("{}", render_mediatek_plan(port, &plan));
+
+    let mut render = ProgressRenderer::new("Sending", "Sent");
+    let cancel = Cancel::new();
+    let line = SerialTransport::open_at(port, chip.console_baud())?;
+    eprintln!("Waiting for the BootROM. Power the board on now.");
+    let booted = tapped(line, wire_log, |serial| {
+        Ok(pollster::block_on(mediatek::uart_boot(
+            serial,
+            &request,
+            prompt,
+            &mut |event| render.render(event),
+            &mut |event| show_event(verbose, event),
+            &mut echo_console,
+            &cancel,
+        ))?)
+    })?;
+
+    println!(
+        "\nU-Boot is running in RAM, stopped at its prompt. Nothing was written to the board."
+    );
+    println!("The BootROM reported {}.", booted.identity);
+    println!(
+        "U-Boot answers on {port} at {} baud, where `pyrographer uboot --port {port} --prompt \
+         '{prompt}'` drives it.",
+        chip.console_baud()
+    );
+    Ok(())
+}
+
+/// Render a MediaTek [`UartBootPlan`](mediatek::UartBootPlan) for a person about to
+/// power a board on.
+///
+/// It names the port, the chip, both files and their rates, and the one thing the
+/// person has to do in order: start with the board off.
+fn render_mediatek_plan(port: &str, plan: &mediatek::UartBootPlan) -> String {
+    let chip = plan.chip;
+    format!(
+        "\nBooting U-Boot in RAM on an {} board over {port}. Nothing is written to the board.\n\
+         \n  \
+         BL2          {}, sent to the BootROM at {} baud, run at {:#x}\n  \
+         FIP          {}, sent to BL2 at {} baud\n\
+         \n\
+         The board must be powered off now. Its BootROM listens for a moment after\n\
+         power-on, and pyrographer probes for it until it answers.\n\n",
+        chip.name().to_ascii_uppercase(),
+        human_bytes(plan.bl2_bytes),
+        plan.rates.bl2,
+        chip.bl2_address(),
+        human_bytes(plan.fip_bytes),
+        plan.rates.fip,
+    )
 }
 
 /// How an SPL's header came to be, in the words a plan uses.
@@ -3769,7 +3996,7 @@ fn tapped<T>(
 ///
 /// The progress line is rewritten in place, so it is cleared first. The next
 /// progress event draws it again under the event.
-fn show_event(verbose: bool, event: ModemEvent) {
+fn show_event(verbose: bool, event: impl fmt::Display) {
     if !verbose {
         return;
     }
@@ -6373,13 +6600,15 @@ mod tests {
         );
     }
 
-    /// A RAM boot names a port and both files, and the prompt defaults to
-    /// mainline's.
+    /// A JH7110 RAM boot names a port, the ROM and both files, and the prompt
+    /// defaults to mainline's.
     #[test]
     fn uartboot_reads_its_port_files_and_prompt() {
         let args = parse_uartboot(&mut arguments(&[
             "--port",
             "/dev/ttyUSB0",
+            "--rom",
+            "jh7110",
             "--spl",
             "u-boot-spl.bin.normal.out",
             "--uboot",
@@ -6390,17 +6619,139 @@ mod tests {
             args,
             UartbootArgs {
                 port: "/dev/ttyUSB0".to_string(),
-                spl: "u-boot-spl.bin.normal.out".to_string(),
-                uboot: "u-boot.itb".to_string(),
+                rom: UartbootRom::Jh7110 {
+                    spl: "u-boot-spl.bin.normal.out".to_string(),
+                    uboot: "u-boot.itb".to_string(),
+                },
                 prompt: "=> ".to_string(),
                 verbose: false,
                 wire_log: None,
             }
         );
 
-        let error = parse_uartboot(&mut arguments(&["--port", "/dev/ttyUSB0", "--spl", "s"]))
-            .expect_err("no U-Boot");
+        let error = parse_uartboot(&mut arguments(&[
+            "--port",
+            "/dev/ttyUSB0",
+            "--rom",
+            "jh7110",
+            "--spl",
+            "s",
+        ]))
+        .expect_err("no U-Boot");
         assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+    }
+
+    /// A MediaTek RAM boot names its chip, BL2 and FIP, and runs at the default
+    /// rates unless it is given others.
+    #[test]
+    fn uartboot_reads_a_mediatek_chip_its_files_and_rates() {
+        let args = parse_uartboot(&mut arguments(&[
+            "--port",
+            "/dev/ttyUSB0",
+            "--rom",
+            "MT7986A",
+            "--bl2",
+            "bl2.bin",
+            "--fip",
+            "emmc-bl31-uboot.fip",
+            "--prompt",
+            "MT7986> ",
+        ]))
+        .expect("a valid MediaTek RAM boot");
+        assert_eq!(
+            args.rom,
+            UartbootRom::Mediatek {
+                chip: mediatek::Chip::parse("mt7986").unwrap(),
+                bl2: "bl2.bin".to_string(),
+                fip: "emmc-bl31-uboot.fip".to_string(),
+                rates: mediatek::Rates::default(),
+            }
+        );
+        assert_eq!(args.prompt, "MT7986> ");
+
+        let args = parse_uartboot(&mut arguments(&[
+            "--port",
+            "COM3",
+            "--rom",
+            "mt7986",
+            "--bl2",
+            "b",
+            "--fip",
+            "f",
+            "--bl2-baud",
+            "115200",
+            "--fip-baud",
+            "460800",
+        ]))
+        .expect("rates given");
+        let UartbootRom::Mediatek { rates, .. } = args.rom else {
+            panic!("a MediaTek boot");
+        };
+        assert_eq!(
+            rates,
+            mediatek::Rates {
+                bl2: 115_200,
+                fip: 460_800
+            }
+        );
+    }
+
+    /// `--rom` is required and has no default, a ROM nobody knows is refused, and
+    /// a flag for the other ROM's files is refused rather than ignored.
+    #[test]
+    fn uartboot_is_told_its_rom_and_refuses_the_other_roms_files() {
+        let usage = |argv: &[&str]| match parse_uartboot(&mut arguments(argv)) {
+            Err(CliError::Usage(message)) => message,
+            other => panic!("expected a usage error: {other:?}"),
+        };
+
+        let message = usage(&["--port", "p", "--spl", "s", "--uboot", "u"]);
+        assert!(message.contains("--rom"), "{message}");
+        assert!(message.contains("jh7110 or mt7986"), "{message}");
+
+        let message = usage(&["--port", "p", "--rom", "rk3576", "--bl2", "b", "--fip", "f"]);
+        assert!(message.contains("not 'rk3576'"), "{message}");
+
+        let message = usage(&[
+            "--port", "p", "--rom", "jh7110", "--spl", "s", "--uboot", "u", "--fip", "f",
+        ]);
+        assert!(message.contains("no --fip"), "{message}");
+
+        let message = usage(&[
+            "--port", "p", "--rom", "mt7986", "--bl2", "b", "--fip", "f", "--spl", "s",
+        ]);
+        assert!(message.contains("no --spl"), "{message}");
+
+        let message = usage(&["--port", "p", "--rom", "mt7986", "--bl2", "b"]);
+        assert!(message.contains("--fip"), "{message}");
+    }
+
+    /// A MediaTek plan names the chip, both files with their rates, and that the
+    /// board starts powered off.
+    #[test]
+    fn a_mediatek_plan_says_what_goes_where_and_to_start_with_the_board_off() {
+        let plan = mediatek::UartBootPlan {
+            chip: mediatek::Chip::parse("mt7986").unwrap(),
+            bl2_bytes: 189_696,
+            bl2_checksum: 0xaf88,
+            fip_bytes: 275_377,
+            rates: mediatek::Rates::default(),
+        };
+        let rendered = render_mediatek_plan("/dev/ttyUSB0", &plan);
+        assert!(
+            rendered.contains("an MT7986 board over /dev/ttyUSB0"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("Nothing is written"), "{rendered}");
+        assert!(
+            rendered.contains("185.25 KiB, sent to the BootROM at 460800 baud, run at 0x201000"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("sent to BL2 at 921600 baud"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("must be powered off now"), "{rendered}");
     }
 
     /// Every serial command takes `--wire-log`, and the two that run a transfer
@@ -6410,6 +6761,8 @@ mod tests {
         let args = parse_uartboot(&mut arguments(&[
             "--port",
             "/dev/ttyUSB0",
+            "--rom",
+            "jh7110",
             "--spl",
             "s",
             "--uboot",
