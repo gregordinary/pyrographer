@@ -1,0 +1,702 @@
+//! A bench pass of the serial console against a real U-Boot, run in QEMU.
+//!
+//! Everything the console and the U-Boot driver do is pinned against a scripted
+//! serial line. A script agrees with the code that was written to it, so this pass
+//! puts the same code in front of mainline U-Boot itself: the board is
+//! `qemu-system-aarch64 -M virt`, its console is a pseudo-terminal, and the far end
+//! of every check is pyrographer's own CLI.
+//!
+//! It is the instrument, not the driver. What it adds is the board's lifecycle.
+//! QEMU starts with the CPU stopped, and the board is powered on through QEMU's QMP
+//! socket. The CLI starts as soon as U-Boot has printed its first line, so it
+//! attaches partway through the boot log and meets the countdown or the boot menu,
+//! as it does when a person starts it just after power-on.
+//!
+//! # A property of QEMU, not of a board
+//!
+//! In QEMU 8.2, a byte that reaches the emulated PL011 before U-Boot has set the
+//! UART up leaves the console's input stuck for the rest of the session. Nothing
+//! typed afterwards arrives. The CLI sends Ctrl-C as soon as it opens the port,
+//! which is right for a board, where a byte sent before the UART is up is lost.
+//! So the CLI is never started before the board has spoken. The harness holds its
+//! own handle on the port from power-on, and reads only that first output, so QEMU
+//! sees a reader throughout and nothing the CLI needs is lost.
+//!
+//! # Running
+//!
+//! `bench/run-uboot-bench.sh` builds the two U-Boot images and runs this. By hand:
+//!
+//! ```text
+//! cargo build --release -p pyrographer --bin pyrographer
+//! cargo build --release -p pyrographer-core --example ubootbench
+//! ./target/release/examples/ubootbench --cli target/release/pyrographer \
+//!     --base <u-boot.bin> --menu <u-boot.bin with AUTOBOOT_MENU_SHOW>
+//! ```
+//!
+//! It needs no privilege. Linux only: it watches `/proc` to know when the CLI has
+//! opened the port.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use pyrographer_core::codec::console::{Console, Pattern};
+use pyrographer_core::console::{self, Patience};
+use pyrographer_core::progress::Cancel;
+use pyrographer_core::transport::{Serial, SerialTransport};
+use pyrographer_core::uboot::AUTOBOOT_BANNER;
+
+/// What the boot-menu build's default entry prints when it runs.
+const DEFAULT_RAN: &str = "DEFAULT-RAN";
+/// What its second entry, the one standing in for an install, prints.
+const DANGER_RAN: &str = "DANGER-RAN";
+/// What every boot menu prints beneath its entries.
+const BOOT_MENU: &str = "Press UP/DOWN to move, ENTER to select";
+
+/// How long one CLI command may take before the bench gives up on it.
+const CLI_DEADLINE: Duration = Duration::from_secs(90);
+
+fn main() {
+    let args = match Args::parse() {
+        Ok(args) => args,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
+
+    let mut bench = Bench::default();
+    if let Err(message) = run(&args, &mut bench) {
+        bench.record("the bench ran to its end", false, message);
+    }
+    bench.report();
+    std::process::exit(if bench.failed() { 1 } else { 0 });
+}
+
+// ---------------------------------------------------------------------------
+// The passes
+// ---------------------------------------------------------------------------
+
+fn run(args: &Args, bench: &mut Bench) -> Result<(), String> {
+    println!("== pass 1: the base build, interrupted during its boot ==");
+    let mut board = Board::start(args, &args.base, "base")?;
+    let version = cli_from_boot(args, &mut board, &["uboot", "--cmd", "version"])?;
+    bench.record(
+        "uboot reaches the prompt from partway through the boot",
+        version.status.success(),
+        version.verdict(),
+    );
+    bench.record(
+        "and answers with U-Boot's version",
+        version.stdout.contains("U-Boot 20"),
+        first_line(&version.stdout),
+    );
+    bench.record(
+        "the countdown was stopped, not run out",
+        version.stderr.contains(as_text(AUTOBOOT_BANNER))
+            && !version.stderr.contains("Scanning for bootflows"),
+        "the banner is in the transcript, and no boot was attempted",
+    );
+
+    println!();
+    println!("== pass 2: a prompt inside command output ==");
+    let crc = cli(
+        args,
+        &board.pty,
+        &["uboot", "--cmd", "crc32 0x40000000 0x100"],
+    )?;
+    let line = crc.stdout.trim();
+    bench.record(
+        "crc32's `==> ` line comes back whole",
+        crc.status.success() && is_crc32_line(line),
+        line,
+    );
+    let next = cli(args, &board.pty, &["uboot", "--cmd", "echo after-crc32"])?;
+    bench.record(
+        "the next command reads its own output",
+        next.status.success() && next.stdout.trim() == "after-crc32",
+        next.stdout.trim(),
+    );
+
+    println!();
+    println!("== pass 3: the port is claimed ==");
+    claim_pass(args, &board, bench)?;
+    drop(board);
+
+    let Some(menu) = &args.menu else {
+        println!();
+        println!("no --menu: the boot-menu passes were not run.");
+        return Ok(());
+    };
+
+    println!();
+    println!("== pass 4: a carriage return at a boot menu ==");
+    let board = Board::start(args, menu, "menu")?;
+    let ran = carriage_return_at_the_menu(&board)?;
+    // The countdown starts at 5. Had it ticked to 4, the entry could have run
+    // because time ran out rather than because of the keystroke.
+    bench.record(
+        "a carriage return runs the menu's default entry",
+        ran.contains(DEFAULT_RAN) && !ran.contains("autoboot: 4"),
+        "at once, before the countdown moved. This is the keystroke uboot no longer sends",
+    );
+    drop(board);
+
+    println!();
+    println!("== pass 5: Ctrl-C at a boot menu ==");
+    let mut board = Board::start(args, menu, "menu")?;
+    let reached = cli_from_boot(args, &mut board, &["uboot", "--cmd", "echo at-the-prompt"])?;
+    bench.record(
+        "uboot reaches the prompt through the boot menu",
+        reached.status.success() && reached.stdout.trim() == "at-the-prompt",
+        reached.verdict(),
+    );
+    bench.record(
+        "the menu was on the screen",
+        reached.stderr.contains(BOOT_MENU),
+        "its statusline is in the transcript",
+    );
+    bench.record(
+        "and no entry ran",
+        !reached.stderr.contains(DEFAULT_RAN) && !reached.stderr.contains(DANGER_RAN),
+        "neither entry's marker is in the transcript",
+    );
+    Ok(())
+}
+
+/// Hold the port with one CLI run, and try it with another and with a lock of the
+/// kind tio takes.
+fn claim_pass(args: &Args, board: &Board, bench: &mut Bench) -> Result<(), String> {
+    let mut holder = Running::spawn(
+        args,
+        &board.pty,
+        &["console", "--expect", "NEVER-PRINTED", "--reads", "15"],
+    )?;
+    if !holder.wait_until_open(&board.pty) {
+        holder.stop();
+        return Err("the holding console run never opened the port".to_string());
+    }
+
+    let second = cli(args, &board.pty, &["uboot", "--cmd", "version"])?;
+    bench.record(
+        "a second pyrographer is refused",
+        !second.status.success() && second.stderr.contains("is in use"),
+        line_with(&second.stderr, "is in use"),
+    );
+
+    let other = other_programs_lock(&board.pty);
+    bench.record(
+        "another program's lock is refused too",
+        other == Some(false),
+        match other {
+            Some(false) => "an independent flock on the port would block",
+            Some(true) => "an independent flock was granted while pyrographer held the port",
+            None => "the port could not be opened to try",
+        },
+    );
+
+    holder.stop();
+    let after = cli(args, &board.pty, &["uboot", "--cmd", "version"])?;
+    bench.record(
+        "the port is free once the holder ends",
+        after.status.success(),
+        after.verdict(),
+    );
+    Ok(())
+}
+
+/// The keystroke the interrupt used to send, sent at a boot menu's countdown, and
+/// what the board printed for a while after it.
+fn carriage_return_at_the_menu(board: &Board) -> Result<String, String> {
+    let mut serial = SerialTransport::open(&board.pty).map_err(|e| e.to_string())?;
+    board.power_on()?;
+
+    let mut console = Console::new();
+    let mut said = Vec::new();
+    let cancel = Cancel::new();
+    pollster::block_on(async {
+        let banner = console::wait_for(
+            &mut serial,
+            &mut console,
+            &[Pattern::anywhere(AUTOBOOT_BANNER)],
+            Patience::quiet_for(30),
+            &mut |bytes| said.extend_from_slice(bytes),
+            &cancel,
+        )
+        .await?;
+        console.consume(&banner);
+        serial.write_all(b"\r").await?;
+        // Whatever the board does next. The markers end the wait early.
+        console::look_for_patiently(
+            &mut serial,
+            &mut console,
+            &[
+                Pattern::anywhere(DEFAULT_RAN.as_bytes()),
+                Pattern::anywhere(DANGER_RAN.as_bytes()),
+            ],
+            Patience::quiet_for(5),
+            &mut |bytes| said.extend_from_slice(bytes),
+            &cancel,
+        )
+        .await
+    })
+    .map_err(|e| e.to_string())?;
+
+    let said = pyrographer_core::codec::console::text(&said);
+    print_transcript(&said);
+    Ok(said)
+}
+
+/// Whether a program that takes the same lock tio takes would be granted it.
+///
+/// `None` when the port could not be opened at all. The port is opened as serial2
+/// opens it, keeping its settings, so the check changes nothing on the line.
+fn other_programs_lock(pty: &str) -> Option<bool> {
+    let port = serial2::SerialPort::open(pty, serial2::KeepSettings).ok()?;
+    let file = std::fs::File::from(std::os::fd::OwnedFd::from(port));
+    Some(file.try_lock().is_ok())
+}
+
+/// Whether `line` is the one line `crc32` prints over the range the pass asked for.
+fn is_crc32_line(line: &str) -> bool {
+    let Some(sum) = line.strip_prefix("crc32 for 40000000 ... 400000ff ==> ") else {
+        return false;
+    };
+    sum.len() == 8 && sum.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+// ---------------------------------------------------------------------------
+// The board
+// ---------------------------------------------------------------------------
+
+/// A U-Boot in QEMU, its CPU stopped until [`power_on`](Board::power_on).
+struct Board {
+    child: Child,
+    /// The pseudo-terminal its console is on.
+    pty: String,
+    /// QEMU's QMP socket, which powers it on.
+    qmp: PathBuf,
+    /// The harness's own handle on the console, held from power-on and no longer
+    /// read once the board has spoken.
+    watch: Option<serial2::SerialPort>,
+}
+
+impl Board {
+    /// Start QEMU with `bios` and the CPU stopped, and find its console.
+    fn start(args: &Args, bios: &Path, name: &str) -> Result<Self, String> {
+        let qmp = args
+            .work
+            .join(format!("qmp-{name}-{}.sock", std::process::id()));
+        // A UNIX socket's path is held in 108 bytes, terminator included.
+        if qmp.as_os_str().len() >= 108 {
+            return Err(format!(
+                "{} is too long for a UNIX socket. Name a shorter --work directory",
+                qmp.display()
+            ));
+        }
+        let _ = std::fs::remove_file(&qmp);
+        let mut child = Command::new(&args.qemu)
+            .args(["-M", "virt", "-cpu", "cortex-a57", "-m", "1G"])
+            .args(["-display", "none", "-monitor", "none", "-nic", "none"])
+            .args(["-serial", "pty", "-S"])
+            .arg("-qmp")
+            .arg(format!("unix:{},server=on,wait=off", qmp.display()))
+            .arg("-bios")
+            .arg(bios)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start {}: {e}", args.qemu))?;
+
+        // QEMU names the pseudo-terminal on its output as it starts. Every line
+        // comes back, so a QEMU that refuses to start says why.
+        let (tx, rx) = mpsc::channel::<String>();
+        for stream in [
+            child
+                .stdout
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+            child
+                .stderr
+                .take()
+                .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    let _ = tx.send(line);
+                }
+            });
+        }
+        drop(tx);
+
+        let mut said = Vec::new();
+        let pty = loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(line) => match line.find("/dev/pts/") {
+                    Some(at) => break line[at..].split_whitespace().next().unwrap_or("").into(),
+                    None => said.push(line),
+                },
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "QEMU did not say where its console is. It said: {}",
+                        said.join(" / ")
+                    ));
+                }
+            }
+        };
+
+        println!(
+            "  board: QEMU with {}, console {pty}, powered off",
+            short(bios)
+        );
+        Ok(Self {
+            child,
+            pty,
+            qmp,
+            watch: None,
+        })
+    }
+
+    /// Power the board on, and return once U-Boot has printed something, which
+    /// means its UART is set up. See the module documentation for why.
+    fn power_on_until_it_speaks(&mut self) -> Result<(), String> {
+        let mut watch = serial2::SerialPort::open(&self.pty, serial2::KeepSettings)
+            .map_err(|e| format!("cannot open {}: {e}", self.pty))?;
+        watch
+            .set_read_timeout(Duration::from_secs(20))
+            .map_err(|e| e.to_string())?;
+        self.power_on()?;
+        let mut first = [0u8; 256];
+        let n = watch
+            .read(&mut first)
+            .map_err(|e| format!("the board printed nothing after power-on: {e}"))?;
+        let said = pyrographer_core::codec::console::text(&first[..n]);
+        println!("  board: first output, before the CLI started: {said:?}");
+        self.watch = Some(watch);
+        Ok(())
+    }
+
+    /// Start the CPU, through QMP.
+    fn power_on(&self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let stream = loop {
+            match UnixStream::connect(&self.qmp) {
+                Ok(stream) => break stream,
+                Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(format!("cannot reach QEMU's QMP socket: {e}")),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|e| e.to_string())?;
+        let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(stream);
+
+        // The greeting, then one answer per command. Events can come between.
+        let mut line = String::new();
+        reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        for command in ["qmp_capabilities", "cont"] {
+            writeln!(writer, "{{\"execute\":\"{command}\"}}").map_err(|e| e.to_string())?;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
+                    return Err(format!("QEMU closed QMP before answering {command}"));
+                }
+                if line.contains("\"return\"") {
+                    break;
+                }
+                if line.contains("\"error\"") {
+                    return Err(format!("QEMU refused {command}: {}", line.trim()));
+                }
+            }
+        }
+        println!("  board: powered on");
+        Ok(())
+    }
+}
+
+impl Drop for Board {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.qmp);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The CLI
+// ---------------------------------------------------------------------------
+
+/// What one CLI run ended with.
+struct Outcome {
+    status: ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+impl Outcome {
+    /// One line for the summary: the exit status, and the last thing it said.
+    fn verdict(&self) -> String {
+        let said = if self.status.success() {
+            first_line(&self.stdout)
+        } else {
+            last_line(&self.stderr)
+        };
+        format!("{}, {said}", self.status)
+    }
+}
+
+/// A CLI run in the background, its output collected as it arrives.
+struct Running {
+    child: Child,
+    out: Option<JoinHandle<String>>,
+    err: Option<JoinHandle<String>>,
+}
+
+impl Running {
+    /// Start `pyrographer <words> --port <pty>`.
+    fn spawn(args: &Args, pty: &str, words: &[&str]) -> Result<Self, String> {
+        println!("  $ pyrographer {} --port {pty}", words.join(" "));
+        let mut child = Command::new(&args.cli)
+            .args(words)
+            .args(["--port", pty])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run {}: {e}", args.cli.display()))?;
+        let collect = |mut stream: Box<dyn Read + Send>| {
+            thread::spawn(move || {
+                let mut bytes = Vec::new();
+                let _ = stream.read_to_end(&mut bytes);
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+        };
+        let out = child.stdout.take().map(|s| collect(Box::new(s)));
+        let err = child.stderr.take().map(|s| collect(Box::new(s)));
+        Ok(Self { child, out, err })
+    }
+
+    /// Wait until the run has the port open, by its file descriptors in `/proc`.
+    fn wait_until_open(&self, pty: &str) -> bool {
+        let fds = PathBuf::from(format!("/proc/{}/fd", self.child.id()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let open = std::fs::read_dir(&fds)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|fd| {
+                    std::fs::read_link(fd.path()).is_ok_and(|target| target == Path::new(pty))
+                });
+            if open {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// Wait for the run to end, and print what it said.
+    fn finish(mut self) -> Result<Outcome, String> {
+        let deadline = Instant::now() + CLI_DEADLINE;
+        let status = loop {
+            match self.child.try_wait().map_err(|e| e.to_string())? {
+                Some(status) => break status,
+                None if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                None => {
+                    self.stop();
+                    return Err(format!("the CLI ran past {CLI_DEADLINE:?}"));
+                }
+            }
+        };
+        let stdout = self
+            .out
+            .take()
+            .map(|h| h.join().unwrap_or_default())
+            .unwrap_or_default();
+        let stderr = self
+            .err
+            .take()
+            .map(|h| h.join().unwrap_or_default())
+            .unwrap_or_default();
+        print_transcript(&stderr);
+        for line in stdout.trim().lines() {
+            println!("  stdout> {line}");
+        }
+        Ok(Outcome {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// End the run now.
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Run one CLI command against a board that is already on.
+fn cli(args: &Args, pty: &str, words: &[&str]) -> Result<Outcome, String> {
+    Running::spawn(args, pty, words)?.finish()
+}
+
+/// Power the board on, and run one CLI command as soon as U-Boot has spoken.
+fn cli_from_boot(args: &Args, board: &mut Board, words: &[&str]) -> Result<Outcome, String> {
+    board.power_on_until_it_speaks()?;
+    cli(args, &board.pty, words)
+}
+
+// ---------------------------------------------------------------------------
+// Reporting
+// ---------------------------------------------------------------------------
+
+/// One expectation and what happened to it.
+#[derive(Default)]
+struct Bench {
+    checks: Vec<(String, bool, String)>,
+}
+
+impl Bench {
+    /// Note what a check expected and what it got.
+    fn record(&mut self, what: &str, ok: bool, detail: impl Into<String>) {
+        let detail = detail.into();
+        println!("  [{}] {what}: {detail}", if ok { "ok" } else { "FAIL" });
+        self.checks.push((what.to_string(), ok, detail));
+    }
+
+    /// Whether anything did not hold.
+    fn failed(&self) -> bool {
+        self.checks.iter().any(|(_, ok, _)| !ok)
+    }
+
+    /// The summary a report is pasted from.
+    fn report(&self) {
+        println!();
+        println!("== summary ==");
+        for (what, ok, detail) in &self.checks {
+            println!("{:<5} {what}: {detail}", if *ok { "ok" } else { "FAIL" });
+        }
+        let failed = self.checks.iter().filter(|(_, ok, _)| !ok).count();
+        println!();
+        println!("{} checks, {failed} failed", self.checks.len());
+    }
+}
+
+/// A transcript, indented under the command that produced it.
+fn print_transcript(text: &str) {
+    for line in text.lines() {
+        println!("    | {line}");
+    }
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn line_with(text: &str, needle: &str) -> String {
+    text.lines()
+        .find(|l| l.contains(needle))
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// A path as the report shows it: its directory's name and its own, which says
+/// which build it is without saying whose home it is in.
+fn short(path: &Path) -> String {
+    let mut parts: Vec<_> = path.iter().rev().take(2).collect();
+    parts.reverse();
+    parts
+        .iter()
+        .map(|p| p.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn last_line(text: &str) -> String {
+    text.lines()
+        .rfind(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn as_text(bytes: &[u8]) -> &str {
+    std::str::from_utf8(bytes).unwrap_or("")
+}
+
+// ---------------------------------------------------------------------------
+// Arguments
+// ---------------------------------------------------------------------------
+
+struct Args {
+    cli: PathBuf,
+    base: PathBuf,
+    menu: Option<PathBuf>,
+    qemu: String,
+    work: PathBuf,
+}
+
+const USAGE: &str = "\
+usage: ubootbench --cli <pyrographer> --base <u-boot.bin> [--menu <u-boot.bin>]
+                  [--qemu <qemu-system-aarch64>] [--work <dir>]
+
+    --cli <path>     the pyrographer binary to drive
+    --base <path>    a qemu_arm64 U-Boot with a plain countdown
+    --menu <path>    the same with AUTOBOOT_MENU_SHOW, whose default entry prints
+                     DEFAULT-RAN and whose second prints DANGER-RAN
+    --qemu <path>    the emulator (default qemu-system-aarch64)
+    --work <dir>     where QEMU's QMP sockets go (default the system's temp dir)";
+
+impl Args {
+    fn parse() -> Result<Self, String> {
+        let mut cli = None;
+        let mut base = None;
+        let mut menu = None;
+        let mut qemu = "qemu-system-aarch64".to_string();
+        let mut work = std::env::temp_dir();
+
+        let mut words = std::env::args().skip(1);
+        while let Some(word) = words.next() {
+            let mut value = || {
+                words
+                    .next()
+                    .ok_or_else(|| format!("{word} needs a value\n\n{USAGE}"))
+            };
+            match word.as_str() {
+                "--cli" => cli = Some(PathBuf::from(value()?)),
+                "--base" => base = Some(PathBuf::from(value()?)),
+                "--menu" => menu = Some(PathBuf::from(value()?)),
+                "--qemu" => qemu = value()?,
+                "--work" => work = PathBuf::from(value()?),
+                "--help" | "-h" => return Err(USAGE.to_string()),
+                other => return Err(format!("unknown option {other}\n\n{USAGE}")),
+            }
+        }
+        Ok(Self {
+            cli: cli.ok_or_else(|| format!("--cli is required\n\n{USAGE}"))?,
+            base: base.ok_or_else(|| format!("--base is required\n\n{USAGE}"))?,
+            menu,
+            qemu,
+            work,
+        })
+    }
+}

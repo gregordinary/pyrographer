@@ -1,6 +1,7 @@
 # bench
 
-The bench runs pyrographer against real hardware and keeps a transcript of each run.
+The bench runs pyrographer against real hardware, and against real firmware in an emulator, and
+keeps a transcript of each run.
 
 Every other test in this repository runs against a scripted transport: bytes in, bytes out, no
 device. That makes the codecs and the verbs testable without hardware, but it cannot stand in
@@ -60,3 +61,63 @@ page cache), and the passes test those semantics. Its backing store is a file in
 page cache. A durability result measured here therefore applies to the API path, not to a
 physical medium. To test durability on a physical medium, run the same harness against a USB
 stick. `--max-bytes` exists to allow that run.
+
+## The U-Boot bench
+
+`ubootbench` runs pyrographer's serial console against mainline U-Boot in QEMU. The console and
+the U-Boot driver are pinned against a scripted serial line, and a script agrees with the code it
+was written for. This bench puts the same code in front of U-Boot itself. The board is
+`qemu-system-aarch64 -M virt`, its console is a pseudo-terminal, and each check runs
+pyrographer's own CLI.
+
+Run the bench with one command:
+
+    ./bench/run-uboot-bench.sh
+
+The script fetches U-Boot v2026.10 into a cache directory, builds two images, and runs five
+passes. It tees the transcript to `bench/reports/uboot-<timestamp>.log`, and it needs no
+privilege. The cache is `~/.cache/pyrographer-bench`, or `$PYROGRAPHER_BENCH_CACHE`. A first run
+takes a minute or two, and a later run reuses the build.
+
+U-Boot is licensed GPL-2.0, so this repository holds neither its source nor an image built from
+it. The two fragments in `bench/uboot/` are applied to U-Boot's own `qemu_arm64_defconfig`, and
+the script checks that each line survives. `base.config` adds TFTP in all three directions.
+`bootmenu.config` adds a boot menu in the shape OpenWrt's BPI-R3 U-Boot has, and its two entries
+only print markers.
+
+| Pass | Image | What it proves |
+| --- | --- | --- |
+| 1. interrupted during its boot | base | that `uboot` waits through the boot log, stops the countdown before it runs out, and runs a command |
+| 2. a prompt inside command output | base | that the line `crc32` prints with `==> ` comes back whole, and the next command reads its own output |
+| 3. the port is claimed | base | that a second pyrographer and another program's lock are both refused while one holds the port, and that the port is free afterward |
+| 4. a carriage return at a boot menu | boot menu | that the keystroke the interrupt no longer sends runs the menu's default entry at once |
+| 5. Ctrl-C at a boot menu | boot menu | that `uboot` closes the menu and reaches the prompt with no entry run |
+
+Each check prints `ok` or `FAIL` as it runs, and again in a summary. If any check fails, the
+script exits non-zero.
+
+### Host tools
+
+The script checks for these, and names any that is missing:
+
+- `git`, `make` and `python3`
+- `qemu-system-aarch64`
+- A cross compiler, `aarch64-linux-gnu-gcc` by default
+- `bison` and `flex`
+
+U-Boot's build also needs OpenSSL's headers. If bison and flex are missing and the host has
+`apt-get`, the script fetches them into the cache without root:
+
+    ./bench/run-uboot-bench.sh --fetch-host-tools
+
+`CROSS_COMPILE` names another cross compiler, and `UBOOT_REPO` another copy of U-Boot's
+repository.
+
+### A property of QEMU
+
+In QEMU 8.2, a byte can reach the emulated UART before U-Boot has set the UART up. The
+console's input then stays stuck for the rest of the session. `uboot` sends Ctrl-C as soon as it
+opens the port. That is right for a board, where a byte sent before the UART is up is lost. The
+harness therefore powers the board on first, and starts the CLI once U-Boot has printed its
+first line. The CLI attaches partway through the boot log, as it does for a person who starts it
+just after power-on.
