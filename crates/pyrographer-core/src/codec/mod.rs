@@ -59,6 +59,9 @@
 //! builds none. It owns the search, which is the part of reading a console that a
 //! test can exercise without a board.
 //!
+//! [`wire`] renders what crossed a serial line, in both directions, as lines of hex
+//! and ASCII for a wire log.
+//!
 //! # Checksums
 //!
 //! [`crc`] is the checksum arithmetic for the on-flash tables, the maskrom payload,
@@ -82,4 +85,5 @@ pub mod rkparam;
 pub mod rockusb;
 pub mod sha256;
 pub mod splhdr;
+pub mod wire;
 pub mod xmodem;

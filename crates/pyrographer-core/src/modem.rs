@@ -32,6 +32,16 @@
 //! The sender resends the identical block, and never advances on anything but an
 //! `ACK`. It gives up after [`MAX_RESENDS`] resends of one block.
 //!
+//! # Events
+//!
+//! A transfer reports what it does and hears as a [`ModemEvent`], through a
+//! [`ModemSink`]. That is each frame sent, each answer, and why a frame went out
+//! again. A
+//! byte count cannot tell a clean transfer from one that resent every block, and
+//! an event list can. A burst of `NAK`s read together is one event, carrying how
+//! many arrived and the frame the sender holds at. It is not a list of resends,
+//! because the sender resends once.
+//!
 //! # Anything else
 //!
 //! What a receiver does with bytes that are not a block depends on the receiver,
@@ -103,13 +113,114 @@ impl Receiver {
     }
 }
 
-/// What the receiver said after a block.
+/// A frame a sender puts on the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame {
+    /// YMODEM's block 0, which carries the file's name and length.
+    Header,
+    /// A block of the file.
+    Block {
+        /// Which block of the file it is, counting from 1. The number on the wire
+        /// is this one modulo 256.
+        index: u64,
+        /// How many bytes of the file it carries, before padding.
+        len: usize,
+    },
+    /// The `EOT` that ends the file.
+    Eot,
+    /// YMODEM's empty block 0, which ends the batch.
+    End,
+}
+
+impl std::fmt::Display for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Frame::Header => write!(f, "the header block"),
+            Frame::Block { index, len } => write!(f, "block {index} ({len} bytes)"),
+            Frame::Eot => write!(f, "the end of the file (EOT)"),
+            Frame::End => write!(f, "the block that ends the batch"),
+        }
+    }
+}
+
+/// Something a sender did, or heard from the receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModemEvent {
+    /// A frame went out. `resend` is 0 the first time, and counts the resends
+    /// after.
+    Sent {
+        /// The frame.
+        frame: Frame,
+        /// Which resend this is.
+        resend: u32,
+    },
+    /// The receiver accepted the frame with an `ACK`.
+    Accepted {
+        /// The frame.
+        frame: Frame,
+    },
+    /// The receiver asked for the frame again, with `NAK`s, or with a `C` once it
+    /// has accepted a block. However many arrived together, they ask once, and
+    /// the sender holds at this frame.
+    Asked {
+        /// The frame the sender holds at.
+        frame: Frame,
+        /// How many requests were read together.
+        requests: usize,
+    },
+    /// A read's deadline passed with no answer, which asks for the frame again.
+    Silence {
+        /// The frame that went unanswered.
+        frame: Frame,
+    },
+    /// Reads brought only bytes that are not an answer until the sender stopped
+    /// waiting, which asks for the frame again.
+    Noise {
+        /// The frame that went unanswered.
+        frame: Frame,
+    },
+    /// The receiver canceled the transfer with `CAN`.
+    Canceled {
+        /// The frame it canceled at.
+        frame: Frame,
+    },
+}
+
+impl std::fmt::Display for ModemEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ModemEvent::Sent { frame, resend: 0 } => write!(f, "sent {frame}"),
+            ModemEvent::Sent { frame, resend } => write!(f, "sent {frame} again, resend {resend}"),
+            ModemEvent::Accepted { frame } => write!(f, "{frame} accepted"),
+            ModemEvent::Asked { frame, requests: 1 } => write!(f, "{frame} asked for again"),
+            ModemEvent::Asked { frame, requests } => {
+                write!(
+                    f,
+                    "{frame} asked for again by {requests} requests read together"
+                )
+            }
+            ModemEvent::Silence { frame } => write!(f, "no answer to {frame} within one read"),
+            ModemEvent::Noise { frame } => {
+                write!(f, "only bytes that are not an answer after {frame}")
+            }
+            ModemEvent::Canceled { frame } => write!(f, "the receiver canceled at {frame}"),
+        }
+    }
+}
+
+/// Where a transfer reports its [`ModemEvent`]s.
+///
+/// It is a plain closure, the same idiom as [`ProgressSink`]. Pass `&mut |_| {}`
+/// to ignore them.
+pub type ModemSink<'a> = &'a mut dyn FnMut(ModemEvent);
+
+/// What the receiver said after a frame.
 enum Reply {
-    /// It accepted the block, and the sender moves on.
+    /// It accepted the frame, and the sender moves on.
     Accepted,
-    /// It wants the block again, or has gone quiet long enough to warrant a resend.
-    /// Either way the *same* block is sent again.
-    Again,
+    /// It wants the frame again, or has gone quiet long enough to warrant a resend.
+    /// Either way the *same* frame is sent again. The event says why.
+    Again(ModemEvent),
 }
 
 /// One transfer's sender: the line, the transcript, and what the receiver has
@@ -118,6 +229,7 @@ struct Sender<'a, S> {
     serial: &'a mut S,
     console: &'a mut Console,
     receiver: Receiver,
+    events: ModemSink<'a>,
     /// Whether the receiver has accepted a block yet. Before it has, a `C` is left
     /// over from its request to begin. After, a `C` asks for the block again.
     accepted_any: bool,
@@ -129,17 +241,19 @@ impl<S: Serial> Sender<'_, S> {
     /// `what` names what is being sent, for the error a person reads. On success,
     /// the bytes that followed the receiver's `ACK` are in the console after the
     /// cursor, and the control bytes before it are behind the cursor.
-    async fn send(&mut self, frame: &[u8], what: &str) -> Result<()> {
-        for _ in 0..=MAX_RESENDS {
-            self.serial.write_all(frame).await?;
-            match self.reply().await? {
+    async fn send(&mut self, bytes: &[u8], frame: Frame, what: &str) -> Result<()> {
+        for resend in 0..=MAX_RESENDS {
+            self.serial.write_all(bytes).await?;
+            (self.events)(ModemEvent::Sent { frame, resend });
+            match self.reply(frame).await? {
                 Reply::Accepted => {
+                    (self.events)(ModemEvent::Accepted { frame });
                     self.accepted_any = true;
                     return Ok(());
                 }
                 // Resend the same bytes. Nothing touches the sequence number or the
                 // data, which is the invariant a NAK burst must not break.
-                Reply::Again => continue,
+                Reply::Again(why) => (self.events)(why),
             }
         }
         Err(Error::Protocol(format!(
@@ -157,24 +271,34 @@ impl<S: Serial> Sender<'_, S> {
     /// `C`s accepts the block, and a burst of `NAK`s is one request. Every byte read
     /// goes into the console's transcript. Bytes up to the deciding one are put
     /// behind the cursor, and bytes after it are left for the caller's next wait.
-    async fn reply(&mut self) -> Result<Reply> {
+    async fn reply(&mut self, frame: Frame) -> Result<Reply> {
         let mut buf = [0u8; 64];
         for _ in 0..NOISE_READS {
             let n = match self.serial.read(&mut buf).await {
                 Ok(n) => n,
                 // The receiver said nothing in a read's time. In XMODEM that is a
                 // resend trigger, bounded by the caller's resend cap.
-                Err(Error::Timeout { .. }) => return Ok(Reply::Again),
+                Err(Error::Timeout { .. }) => {
+                    return Ok(Reply::Again(ModemEvent::Silence { frame }));
+                }
                 Err(other) => return Err(other),
             };
             let chunk = &buf[..n];
+            let accepted_any = self.accepted_any;
+            let asks =
+                |byte: u8| byte == xmodem::NAK || (byte == xmodem::CRC_REQUEST && accepted_any);
             for (i, &byte) in chunk.iter().enumerate() {
                 let decided = match byte {
                     xmodem::ACK => Some(Reply::Accepted),
-                    xmodem::NAK => Some(Reply::Again),
-                    xmodem::CRC_REQUEST if self.accepted_any => Some(Reply::Again),
+                    // A burst read together asks once. The ones after the first are
+                    // counted for the event and otherwise passed over.
+                    _ if asks(byte) => Some(Reply::Again(ModemEvent::Asked {
+                        frame,
+                        requests: chunk[i..].iter().filter(|&&b| asks(b)).count(),
+                    })),
                     xmodem::CRC_REQUEST => None,
                     xmodem::CAN => {
+                        (self.events)(ModemEvent::Canceled { frame });
                         self.console.push(chunk);
                         return Err(Error::Protocol(format!(
                             "the receiver canceled the transfer (CAN). Recent console output:\n{}",
@@ -197,7 +321,7 @@ impl<S: Serial> Sender<'_, S> {
             }
             self.console.push(chunk);
         }
-        Ok(Reply::Again)
+        Ok(Reply::Again(ModemEvent::Noise { frame }))
     }
 
     /// Send `data` as numbered blocks of `size`, from block 1, and then `EOT`.
@@ -216,11 +340,15 @@ impl<S: Serial> Sender<'_, S> {
 
         let mut seq: u8 = 1;
         let mut done: u64 = 0;
-        for chunk in data.chunks(size.data_len()) {
+        for (index, chunk) in (1u64..).zip(data.chunks(size.data_len())) {
             if cancel.is_canceled() {
                 return Err(Error::Canceled);
             }
-            self.send(&xmodem::block(size, seq, chunk), "a block")
+            let frame = Frame::Block {
+                index,
+                len: chunk.len(),
+            };
+            self.send(&xmodem::block(size, seq, chunk), frame, "a block")
                 .await?;
             seq = seq.wrapping_add(1);
             done += chunk.len() as u64;
@@ -230,7 +358,8 @@ impl<S: Serial> Sender<'_, S> {
             });
         }
 
-        self.send(&[xmodem::EOT], "the end of the transfer").await?;
+        self.send(&[xmodem::EOT], Frame::Eot, "the end of the transfer")
+            .await?;
         progress(Progress::Finished { done_bytes: done });
         Ok(())
     }
@@ -268,12 +397,18 @@ impl<S: Serial> Sender<'_, S> {
 /// transfer sends 128-byte blocks from block 1 and ends with `EOT`. Whatever the
 /// receiver printed after accepting the `EOT` goes to `sink` and stays in `console`
 /// for the caller's next wait.
+// A transfer takes the line and transcript it runs over, what it sends and to
+// whom, and the three things a front-end watches it through, which each go
+// somewhere different. Bundling the sinks would be a type that exists to satisfy a
+// count rather than to name anything.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_xmodem<S: Serial>(
     serial: &mut S,
     console: &mut Console,
     data: &[u8],
     receiver: Receiver,
     progress: ProgressSink<'_>,
+    events: ModemSink<'_>,
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
 ) -> Result<()> {
@@ -281,6 +416,7 @@ pub async fn send_xmodem<S: Serial>(
         serial,
         console,
         receiver,
+        events,
         accepted_any: false,
     };
     sender
@@ -301,6 +437,7 @@ pub async fn send_ymodem<S: Serial>(
     console: &mut Console,
     data: &[u8],
     progress: ProgressSink<'_>,
+    events: ModemSink<'_>,
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
 ) -> Result<()> {
@@ -308,11 +445,14 @@ pub async fn send_ymodem<S: Serial>(
         serial,
         console,
         receiver: Receiver::Spl,
+        events,
         accepted_any: false,
     };
 
     let header = xmodem::ymodem_header(YMODEM_NAME, data.len() as u64);
-    sender.send(&header, "the file's header block").await?;
+    sender
+        .send(&header, Frame::Header, "the file's header block")
+        .await?;
     sender.batch_request(cancel).await?;
 
     sender
@@ -321,7 +461,11 @@ pub async fn send_ymodem<S: Serial>(
 
     sender.batch_request(cancel).await?;
     sender
-        .send(&xmodem::ymodem_end(), "the block that ends the batch")
+        .send(
+            &xmodem::ymodem_end(),
+            Frame::End,
+            "the block that ends the batch",
+        )
         .await?;
     sink(unread(sender.console));
     Ok(())
@@ -379,6 +523,7 @@ mod tests {
             receiver,
             &mut |_| {},
             &mut |_| {},
+            &mut |_| {},
             &Cancel::new(),
         ))?;
         serial.assert_drained();
@@ -423,6 +568,137 @@ mod tests {
         ];
         run_xmodem(&data, Receiver::BootRom, steps)
             .expect("a NAK burst is tolerated, not doubled or advanced past");
+    }
+
+    /// Drive `send_xmodem` alone against `steps`, and return the events it
+    /// reported.
+    fn events_of(data: &[u8], steps: Vec<SerialStep>) -> (Result<()>, Vec<ModemEvent>) {
+        let mut serial = ScriptedSerial::new(steps);
+        let mut console = Console::new();
+        let mut events = Vec::new();
+        let result = pollster::block_on(send_xmodem(
+            &mut serial,
+            &mut console,
+            data,
+            Receiver::BootRom,
+            &mut |_| {},
+            &mut |event| events.push(event),
+            &mut |_| {},
+            &Cancel::new(),
+        ));
+        (result, events)
+    }
+
+    fn block(index: u64, len: usize) -> Frame {
+        Frame::Block { index, len }
+    }
+
+    /// A clean send reports each frame going out and being accepted, in order,
+    /// and nothing else.
+    #[test]
+    fn a_clean_send_reports_each_frame_sent_and_accepted() {
+        let data = vec![0x11u8; 200];
+        let (result, events) = events_of(&data, acked_blocks(&data, SMALL));
+        result.expect("a clean send");
+        assert_eq!(
+            events,
+            vec![
+                ModemEvent::Sent {
+                    frame: block(1, 128),
+                    resend: 0
+                },
+                ModemEvent::Accepted {
+                    frame: block(1, 128)
+                },
+                ModemEvent::Sent {
+                    frame: block(2, 72),
+                    resend: 0
+                },
+                ModemEvent::Accepted {
+                    frame: block(2, 72)
+                },
+                ModemEvent::Sent {
+                    frame: Frame::Eot,
+                    resend: 0
+                },
+                ModemEvent::Accepted { frame: Frame::Eot },
+            ]
+        );
+    }
+
+    /// **A NAK burst is one event, not a run of resends.** Three NAKs read
+    /// together ask once: one event carries the count and the block the sender
+    /// holds at, and one resend follows it.
+    #[test]
+    fn a_nak_burst_is_one_held_event_and_one_resend() {
+        let data = vec![0x22u8; 128];
+        let steps = vec![
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data)),
+            SerialStep::Rx(vec![xmodem::NAK, xmodem::NAK, xmodem::NAK]),
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data)),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Rx(vec![xmodem::ACK]),
+        ];
+        let (result, events) = events_of(&data, steps);
+        result.expect("the burst is tolerated");
+        assert_eq!(
+            &events[..4],
+            &[
+                ModemEvent::Sent {
+                    frame: block(1, 128),
+                    resend: 0
+                },
+                ModemEvent::Asked {
+                    frame: block(1, 128),
+                    requests: 3
+                },
+                ModemEvent::Sent {
+                    frame: block(1, 128),
+                    resend: 1
+                },
+                ModemEvent::Accepted {
+                    frame: block(1, 128)
+                },
+            ]
+        );
+        assert_eq!(
+            events[1].to_string(),
+            "block 1 (128 bytes) asked for again by 3 requests read together"
+        );
+    }
+
+    /// Silence and a `CAN` each say what they are.
+    #[test]
+    fn silence_and_a_cancel_are_reported_as_themselves() {
+        let data = vec![0x33u8; 10];
+        let steps = vec![
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data)),
+            SerialStep::Timeout,
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data)),
+            SerialStep::Rx(vec![xmodem::CAN]),
+        ];
+        let (result, events) = events_of(&data, steps);
+        assert!(result.is_err(), "a CAN ends the transfer");
+        assert_eq!(
+            events,
+            vec![
+                ModemEvent::Sent {
+                    frame: block(1, 10),
+                    resend: 0
+                },
+                ModemEvent::Silence {
+                    frame: block(1, 10)
+                },
+                ModemEvent::Sent {
+                    frame: block(1, 10),
+                    resend: 1
+                },
+                ModemEvent::Canceled {
+                    frame: block(1, 10)
+                },
+            ]
+        );
     }
 
     /// Leftover `C`s from the request to begin arrive while the sender waits for
@@ -576,6 +852,7 @@ mod tests {
                 }
             },
             &mut |_| {},
+            &mut |_| {},
             &cancel,
         ))
         .expect_err("the send was canceled after the first block");
@@ -619,6 +896,7 @@ mod tests {
             &mut serial,
             &mut console,
             &data,
+            &mut |_| {},
             &mut |_| {},
             &mut |bytes| said.extend_from_slice(bytes),
             &Cancel::new(),

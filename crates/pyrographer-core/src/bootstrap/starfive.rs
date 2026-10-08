@@ -45,7 +45,7 @@
 use crate::codec::console::{Console, Pattern, text};
 use crate::codec::splhdr::Origin;
 use crate::console::{self, ConsoleSink, Patience};
-use crate::modem;
+use crate::modem::{self, ModemSink};
 use crate::progress::{Cancel, ProgressSink};
 use crate::recovery::{check_uboot, prepare_spl, send_to_rom};
 use crate::transport::Serial;
@@ -145,6 +145,7 @@ pub async fn uart_boot<S: Serial>(
     request: &UartBootRequest<'_>,
     prompt: &str,
     progress: ProgressSink<'_>,
+    events: ModemSink<'_>,
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
 ) -> Result<()> {
@@ -157,6 +158,7 @@ pub async fn uart_boot<S: Serial>(
         &mut console,
         &spl.image,
         progress,
+        &mut *events,
         &mut *sink,
         cancel,
     )
@@ -217,6 +219,7 @@ pub async fn uart_boot<S: Serial>(
         &mut console,
         request.uboot,
         progress,
+        &mut *events,
         &mut *sink,
         cancel,
     )
@@ -357,6 +360,7 @@ mod tests {
             &UartBootRequest { spl, uboot },
             "=> ",
             &mut |_| {},
+            &mut |_| {},
             &mut |bytes| said.extend_from_slice(bytes),
             &Cancel::new(),
         ));
@@ -450,6 +454,7 @@ mod tests {
             &mut serial,
             &swapped,
             "=> ",
+            &mut |_| {},
             &mut |_| {},
             &mut |_| {},
             &Cancel::new(),

@@ -1781,6 +1781,29 @@ fn a_recovery_plans_confirms_and_runs_against_a_scripted_serial() {
         "the agent's words are kept: {}",
         session.recovery.transcript
     );
+
+    // The transfer is kept beside them, block for block as the script played it:
+    // the agent to the ROM, then U-Boot to the agent, every block sent once and
+    // accepted once.
+    let mut expected = clean_transfer(&agent);
+    expected.extend(clean_transfer(&uboot));
+    assert_eq!(session.recovery.transfer, expected.join("\n"));
+}
+
+/// The transfer lines a clean XMODEM send of `data` shows, in 128-byte blocks.
+///
+/// They are written out here rather than built from core's events, so the test
+/// pins the words the window shows.
+fn clean_transfer(data: &[u8]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (index, chunk) in data.chunks(128).enumerate() {
+        let frame = format!("block {} ({} bytes)", index + 1, chunk.len());
+        lines.push(format!("sent {frame}"));
+        lines.push(format!("{frame} accepted"));
+    }
+    lines.push("sent the end of the file (EOT)".to_string());
+    lines.push("the end of the file (EOT) accepted".to_string());
+    lines
 }
 
 /// A recovery plan refuses what it can before a serial line is opened.
@@ -1921,6 +1944,18 @@ fn a_ram_boot_runs_against_a_scripted_serial_and_stops_at_the_prompt() {
         "{}",
         session.recovery.transcript
     );
+
+    // The YMODEM batch reads as one: the header, U-Boot's one block, its end, and
+    // the block that ends the batch.
+    let transfer = &session.recovery.transfer;
+    for line in [
+        "sent the header block",
+        "the header block accepted",
+        "block 1 (304 bytes) accepted",
+        "the block that ends the batch accepted",
+    ] {
+        assert!(transfer.contains(line), "{line:?} in {transfer}");
+    }
 }
 
 /// A RAM boot refuses before the port is opened: with no port, with a file

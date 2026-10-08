@@ -3794,6 +3794,12 @@ fn recovery_section(app: &mut App, ui: &mut egui::Ui) {
         let transcript = app.session.recovery.transcript.clone();
         transcript_box(ui, &transcript);
     }
+    // And what the transfer did, which says whether a block was resent.
+    if app.session.recovery.job.is_none() && !app.session.recovery.transfer.is_empty() {
+        ui.weak("The last job's transfer, block by block:");
+        let transfer = app.session.recovery.transfer.clone();
+        transcript_box(ui, &transfer);
+    }
 }
 
 /// One of a recovery's three files: what it is, whether it is chosen, and the
@@ -3948,6 +3954,24 @@ fn recovery_job_panel(app: &App, job: &crate::state::RecoveryJob, ui: &mut egui:
         }
     };
     transcript_box(ui, &text);
+
+    // The transfer block by block, cached the same way, keyed on how many events
+    // there have been.
+    let events = job.events_seen();
+    if events > 0 {
+        let id = ui.id().with("recovery_transfer");
+        let cached: Option<(u64, String)> = ui.memory(|memory| memory.data.get_temp(id));
+        let lines = match cached {
+            Some((at, lines)) if at == events => lines,
+            _ => {
+                let lines = job.transfer();
+                ui.memory_mut(|memory| memory.data.insert_temp(id, (events, lines.clone())));
+                lines
+            }
+        };
+        ui.weak("The transfer, block by block:");
+        transcript_box(ui, &lines);
+    }
 }
 
 /// The serial console entry.

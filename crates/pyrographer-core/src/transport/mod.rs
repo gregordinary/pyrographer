@@ -60,6 +60,10 @@ mod webserial;
 #[cfg(target_arch = "wasm32")]
 pub use webserial::{WebSerialTransport, list_permitted_ports, request_port};
 
+mod wiretap;
+
+pub use wiretap::{WireSink, Wiretap};
+
 use crate::Result;
 
 /// The default baud rate for a serial line.

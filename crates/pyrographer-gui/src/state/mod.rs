@@ -643,6 +643,9 @@ pub struct Recovery {
     /// What the board printed during the last job, kept after it ends. The
     /// agent's own words are the best account of a write that failed.
     pub transcript: String,
+    /// The end of the last job's transfer events, kept after it ends beside the
+    /// transcript, one line each.
+    pub transfer: String,
 }
 
 impl Recovery {
@@ -1203,6 +1206,7 @@ impl<T: Transport> Session<T> {
             return None;
         }
         self.recovery.transcript.clear();
+        self.recovery.transfer.clear();
         let (work, job) = RecoveryWork::new(serial, task, now, wake);
         self.recovery.job = Some(job);
         Some(work)
@@ -1567,6 +1571,7 @@ impl<T: Transport> Session<T> {
         // Taken before the job is dropped: the agent's own words are the best
         // account of a write that failed.
         self.recovery.transcript = job.transcript();
+        self.recovery.transfer = job.transfer();
         self.recovery.job = None;
         self.last = Some(outcome);
         true

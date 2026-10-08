@@ -22,17 +22,19 @@ use pyrographer_core::codec::rkboot;
 use pyrographer_core::codec::rkfw;
 use pyrographer_core::codec::rockusb::{ResetMode, StorageMedium};
 use pyrographer_core::codec::splhdr::Origin;
+use pyrographer_core::codec::wire::{self, Wire};
 use pyrographer_core::console::{self, Seen};
 use pyrographer_core::discovery::{self, DeviceInfo, Mode};
 use pyrographer_core::fill::FillReport;
 use pyrographer_core::firmware::{self, Package};
 use pyrographer_core::image::{SyncReader, SyncWriter};
 use pyrographer_core::layout::Layout;
+use pyrographer_core::modem::ModemEvent;
 use pyrographer_core::partition::{Partition, PartitionTable, TableFormat};
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::recovery::{self, RecoveryPlan, RecoveryRequest};
 use pyrographer_core::soc::Soc;
-use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UsbTransport};
+use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UsbTransport, Wiretap};
 use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, UBoot};
 use pyrographer_core::verbs::{
     ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, ParamAuthorSource, ParamMedium,
@@ -230,6 +232,9 @@ RECOVER OPTIONS (StarFive JH7110, over a serial line):
     --uboot <file>                The U-Boot payload to write, sent as-is
     --dry-run                     Show what the recovery would write, and stop
     --yes                         Do not ask for confirmation
+    --verbose                     Print each block sent and each answer to it
+    --wire-log <file>             Write every byte sent and received to <file>,
+                                  stamped, in hex and ASCII
 
     recover writes the board's QSPI NOR flash: the SPL at 0x0 and U-Boot at
     0x100000. It writes at least one of --spl or --uboot, and an SPL needs
@@ -247,6 +252,9 @@ UARTBOOT OPTIONS (StarFive JH7110, over a serial line):
                                   u-boot-spl.bin.normal.out
     --uboot <file>                The u-boot.itb that SPL loads
     --prompt <text>               U-Boot's prompt (default \"=> \")
+    --verbose                     Print each block sent and each answer to it
+    --wire-log <file>             Write every byte sent and received to <file>,
+                                  stamped, in hex and ASCII
 
     uartboot sends the SPL to the board's BootROM and U-Boot to the SPL, and
     stops U-Boot at its prompt. Nothing is written to the board, which must be
@@ -264,6 +272,8 @@ CONSOLE OPTIONS (watch a serial line):
                                   (default 30). Each quiet read lasts about a
                                   second, and a board that is printing keeps the
                                   wait open.
+    --wire-log <file>             Write every byte received to <file>, stamped,
+                                  in hex and ASCII
 
     Patterns are matched as bytes, with no line splitting and no normalization, so
     a trailing space is part of the pattern. To write a byte the shell would remove
@@ -283,6 +293,8 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   catalog of them.
     --reads <n>                   How many quiet reads in a row each wait allows
                                   (default 30)
+    --wire-log <file>             Write every byte sent and received to <file>,
+                                  stamped, in hex and ASCII
 
     --gadget rockusb|ums          Start a U-Boot gadget, handing the board's flash
                                   to the USB side: rockusb answers as a loader in
@@ -3339,6 +3351,10 @@ struct RecoverArgs {
     yes: bool,
     /// Produce the plan and stop, without opening the port.
     dry_run: bool,
+    /// Print the transfer's events as they happen.
+    verbose: bool,
+    /// Where to write the wire log, if anywhere.
+    wire_log: Option<String>,
 }
 
 /// Read `recover`'s port and files.
@@ -3350,6 +3366,8 @@ struct RecoverArgs {
 fn parse_recover(args: &mut pico_args::Arguments) -> std::result::Result<RecoverArgs, CliError> {
     let yes = args.contains("--yes");
     let dry_run = args.contains("--dry-run");
+    let verbose = args.contains("--verbose");
+    let wire_log = wire_log_option(args)?;
 
     let port: String = args
         .value_from_str("--port")
@@ -3382,6 +3400,8 @@ fn parse_recover(args: &mut pico_args::Arguments) -> std::result::Result<Recover
         uboot,
         yes,
         dry_run,
+        verbose,
+        wire_log,
     })
 }
 
@@ -3402,6 +3422,8 @@ fn cmd_recover(mut args: pico_args::Arguments) -> Run {
         uboot,
         yes,
         dry_run,
+        verbose,
+        wire_log,
     } = parse_recover(&mut args)?;
     no_more(args)?;
 
@@ -3436,16 +3458,20 @@ fn cmd_recover(mut args: pico_args::Arguments) -> Run {
     let mut render = ProgressRenderer::new("Sending", "Sent");
     let cancel = Cancel::new();
 
-    let mut serial = SerialTransport::open(&port)?;
+    let line = SerialTransport::open(&port)?;
     eprintln!("Waiting for the board. Power it on, strapped into UART recovery.");
-    pollster::block_on(recovery::recover(
-        &mut serial,
-        &request,
-        plan.confirm(),
-        &mut |event| render.render(event),
-        &mut echo_console,
-        &cancel,
-    ))?;
+    tapped(line, wire_log.as_deref(), |serial| {
+        pollster::block_on(recovery::recover(
+            serial,
+            &request,
+            plan.confirm(),
+            &mut |event| render.render(event),
+            &mut |event| show_event(verbose, event),
+            &mut echo_console,
+            &cancel,
+        ))?;
+        Ok(())
+    })?;
 
     println!(
         "\nRecovery complete. The agent reported every write as done. This board's write \
@@ -3466,10 +3492,16 @@ struct UartbootArgs {
     uboot: String,
     /// The prompt the U-Boot being sent presents.
     prompt: String,
+    /// Print the transfers' events as they happen.
+    verbose: bool,
+    /// Where to write the wire log, if anywhere.
+    wire_log: Option<String>,
 }
 
 /// Read `uartboot`'s port, files and prompt.
 fn parse_uartboot(args: &mut pico_args::Arguments) -> std::result::Result<UartbootArgs, CliError> {
+    let verbose = args.contains("--verbose");
+    let wire_log = wire_log_option(args)?;
     let port: String = args
         .value_from_str("--port")
         .map_err(|e| CliError::Usage(format!("uartboot needs --port <path>: {e}")))?;
@@ -3490,6 +3522,8 @@ fn parse_uartboot(args: &mut pico_args::Arguments) -> std::result::Result<Uartbo
         spl,
         uboot,
         prompt,
+        verbose,
+        wire_log,
     })
 }
 
@@ -3504,6 +3538,8 @@ fn cmd_uartboot(mut args: pico_args::Arguments) -> Run {
         spl,
         uboot,
         prompt,
+        verbose,
+        wire_log,
     } = parse_uartboot(&mut args)?;
     no_more(args)?;
 
@@ -3529,16 +3565,20 @@ fn cmd_uartboot(mut args: pico_args::Arguments) -> Run {
 
     let mut render = ProgressRenderer::new("Sending", "Sent");
     let cancel = Cancel::new();
-    let mut serial = SerialTransport::open(&port)?;
+    let line = SerialTransport::open(&port)?;
     eprintln!("Waiting for the board. Power it on, strapped into UART recovery.");
-    pollster::block_on(starfive::uart_boot(
-        &mut serial,
-        &request,
-        &prompt,
-        &mut |event| render.render(event),
-        &mut echo_console,
-        &cancel,
-    ))?;
+    tapped(line, wire_log.as_deref(), |serial| {
+        pollster::block_on(starfive::uart_boot(
+            serial,
+            &request,
+            &prompt,
+            &mut |event| render.render(event),
+            &mut |event| show_event(verbose, event),
+            &mut echo_console,
+            &cancel,
+        ))?;
+        Ok(())
+    })?;
 
     println!(
         "\nU-Boot is running in RAM, stopped at its prompt. Nothing was written to the board."
@@ -3631,6 +3671,114 @@ fn echo_console(bytes: &[u8]) {
     let _ = std::io::stderr().flush();
 }
 
+/// Read `--wire-log <file>`, where a serial command writes its wire log.
+fn wire_log_option(
+    args: &mut pico_args::Arguments,
+) -> std::result::Result<Option<String>, CliError> {
+    args.opt_value_from_str("--wire-log")
+        .map_err(|e| CliError::Usage(format!("--wire-log names a file to write the log to: {e}")))
+}
+
+/// The wire log a serial command keeps, when `--wire-log` names a file.
+///
+/// Each read, write and change of rate is stamped with the time since the log
+/// began, which is when the port opened, and rendered by `codec::wire`, the one
+/// layout core defines. A log that cannot be written is reported at the end and
+/// never stops the session. A recovery stopped for want of its log would cost more
+/// than the log saves.
+struct WireLog<W: Write> {
+    out: Option<W>,
+    started: Instant,
+    failed: Option<std::io::Error>,
+}
+
+impl WireLog<BufWriter<File>> {
+    /// Create the log `path` names, or a log that keeps nothing.
+    fn create(path: Option<&str>) -> std::result::Result<Self, CliError> {
+        let out = match path {
+            Some(path) => Some(BufWriter::new(File::create(path).map_err(|e| {
+                Error::Io(format!("cannot create the wire log {path}: {e}"))
+            })?)),
+            None => None,
+        };
+        Ok(Self::over(out))
+    }
+}
+
+impl<W: Write> WireLog<W> {
+    /// A log that writes to `out`, or keeps nothing.
+    fn over(out: Option<W>) -> Self {
+        Self {
+            out,
+            started: Instant::now(),
+            failed: None,
+        }
+    }
+
+    /// Log one event.
+    fn record(&mut self, event: Wire<'_>) {
+        if self.failed.is_some() {
+            return;
+        }
+        let Some(out) = &mut self.out else {
+            return;
+        };
+        let lines = wire::render(Some(self.started.elapsed()), &event);
+        if let Err(e) = out.write_all(lines.as_bytes()) {
+            self.failed = Some(e);
+        }
+    }
+
+    /// Flush the log and hand back what it wrote to, saying so if any of it was
+    /// lost.
+    fn finish(mut self) -> Option<W> {
+        if self.failed.is_none()
+            && let Some(out) = &mut self.out
+            && let Err(e) = out.flush()
+        {
+            self.failed = Some(e);
+        }
+        if let Some(e) = &self.failed {
+            eprintln!("warning: the wire log is incomplete: {e}");
+        }
+        self.out
+    }
+}
+
+/// Run `session` over `line`, tapped for the wire log `path` names.
+///
+/// Every serial command goes through here, so each takes `--wire-log` the same
+/// way. The log is created once the port is open, so a port another program holds
+/// leaves no empty log behind.
+fn tapped<T>(
+    line: SerialTransport,
+    path: Option<&str>,
+    session: impl FnOnce(&mut Wiretap<'_, SerialTransport>) -> std::result::Result<T, CliError>,
+) -> std::result::Result<T, CliError> {
+    let mut log = WireLog::create(path)?;
+    let outcome = {
+        let mut tap = |event: Wire<'_>| log.record(event);
+        let mut serial = Wiretap::new(line, &mut tap);
+        session(&mut serial)
+    };
+    log.finish();
+    outcome
+}
+
+/// Print one of a transfer's events, for `--verbose`.
+///
+/// The progress line is rewritten in place, so it is cleared first. The next
+/// progress event draws it again under the event.
+fn show_event(verbose: bool, event: ModemEvent) {
+    if !verbose {
+        return;
+    }
+    if std::io::stderr().is_terminal() {
+        eprint!("\r{:PROGRESS_WIDTH$}\r", "");
+    }
+    eprintln!("  {event}");
+}
+
 /// Read a repeated pattern option (`--expect`, `--or-fail`) into the bytes it
 /// names.
 ///
@@ -3662,9 +3810,11 @@ struct LineArgs {
     baud: u32,
     /// How many quiet reads in a row each wait allows.
     reads: u32,
+    /// Where to write the wire log, if anywhere.
+    wire_log: Option<String>,
 }
 
-/// Read `--port`, `--baud`, and `--reads`.
+/// Read `--port`, `--baud`, `--reads`, and `--wire-log`.
 fn parse_line(args: &mut pico_args::Arguments) -> std::result::Result<LineArgs, CliError> {
     let port: String = args
         .value_from_str("--port")
@@ -3683,7 +3833,13 @@ fn parse_line(args: &mut pico_args::Arguments) -> std::result::Result<LineArgs, 
             "--reads must be at least 1. With 0, the command waits for no output".to_string(),
         ));
     }
-    Ok(LineArgs { port, baud, reads })
+    let wire_log = wire_log_option(args)?;
+    Ok(LineArgs {
+        port,
+        baud,
+        reads,
+        wire_log,
+    })
 }
 
 /// What `console` reads off the command line.
@@ -3730,17 +3886,16 @@ fn cmd_console(mut args: pico_args::Arguments) -> Run {
     no_more(args)?;
 
     let cancel = Cancel::new();
-    let watched = pollster::block_on(async {
-        let mut serial = SerialTransport::open_at(&line.port, line.baud)?;
-        console::watch(
-            &mut serial,
+    let port = SerialTransport::open_at(&line.port, line.baud)?;
+    let watched = tapped(port, line.wire_log.as_deref(), |serial| {
+        Ok(pollster::block_on(console::watch(
+            serial,
             &expect,
             &fail,
             line.reads,
             &mut echo_console,
             &cancel,
-        )
-        .await
+        ))?)
     })?;
 
     let seen = show_pattern(&watched.pattern);
@@ -3870,72 +4025,79 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
     no_more(args)?;
 
     let cancel = Cancel::new();
-    let serial = SerialTransport::open_at(&line.port, line.baud)?;
-    let mut uboot = UBoot::new(serial)
-        .with_prompt(&prompt)
-        .with_reads(line.reads);
+    let port = SerialTransport::open_at(&line.port, line.baud)?;
+    tapped(port, line.wire_log.as_deref(), |serial| {
+        let mut uboot = UBoot::new(serial)
+            .with_prompt(&prompt)
+            .with_reads(line.reads);
 
-    pollster::block_on(uboot.interrupt_autoboot(&mut echo_console, &cancel))?;
-    eprintln!("\nAt the prompt.");
+        pollster::block_on(uboot.interrupt_autoboot(&mut echo_console, &cancel))?;
+        eprintln!("\nAt the prompt.");
 
-    match action {
-        UbootAction::Gadget(gadget, device) => {
-            let sent = pollster::block_on(uboot.start_gadget(
-                gadget,
-                &device,
-                &mut echo_console,
-                &cancel,
-            ))?;
-            println!("\nRan `{sent}`. The gadget is running, so the prompt does not return.");
-            match gadget {
-                Gadget::Rockusb => println!("Run `pyrographer list` to find the board on USB."),
-                Gadget::Ums => {
-                    println!("Run `pyrographer list --blocks` to find the board's flash as a disk.")
+        match action {
+            UbootAction::Gadget(gadget, device) => {
+                let sent = pollster::block_on(uboot.start_gadget(
+                    gadget,
+                    &device,
+                    &mut echo_console,
+                    &cancel,
+                ))?;
+                println!("\nRan `{sent}`. The gadget is running, so the prompt does not return.");
+                match gadget {
+                    Gadget::Rockusb => println!("Run `pyrographer list` to find the board on USB."),
+                    Gadget::Ums => println!(
+                        "Run `pyrographer list --blocks` to find the board's flash as a disk."
+                    ),
                 }
-            }
-            Ok(())
-        }
-
-        UbootAction::Command(command) => {
-            let output = pollster::block_on(uboot.run(&command, &mut echo_console, &cancel))?;
-            // The answer goes to stdout, where a script reads it; the transcript
-            // went to stderr on the way past.
-            println!("{}", console_codec::text(&output));
-            Ok(())
-        }
-
-        UbootAction::BootFrom(targets) => {
-            let plan =
-                pollster::block_on(uboot.plan_boot_override(&targets, &mut echo_console, &cancel))?;
-            print!("{}", render_boot_plan(&line.port, &plan));
-
-            if dry_run {
-                println!("Dry run: the board was asked what it boots from, and nothing was set.");
-                return Ok(());
-            }
-            if !confirmed_that(yes, NO_TERMINAL_FOR_BOOT)? {
-                println!("Nothing was changed.");
-                return Ok(());
+                Ok(())
             }
 
-            pollster::block_on(async {
-                uboot
-                    .boot_override(plan.confirm(), &mut echo_console, &cancel)
-                    .await?;
-                // What the board says as it comes up. Best-effort: the override
-                // has already gone out, so a line that goes quiet here is the
-                // board booting, not a failure of the thing that was asked for.
-                let _ = uboot
-                    .drain(BOOT_WATCH_READS, &mut echo_console, &cancel)
-                    .await;
-                Ok::<(), Error>(())
-            })?;
+            UbootAction::Command(command) => {
+                let output = pollster::block_on(uboot.run(&command, &mut echo_console, &cancel))?;
+                // The answer goes to stdout, where a script reads it; the transcript
+                // went to stderr on the way past.
+                println!("{}", console_codec::text(&output));
+                Ok(())
+            }
 
-            println!("\nThe board is booting from {targets}, for this boot only.");
-            println!("Nothing was saved, so the next reset restores the order it had.");
-            Ok(())
+            UbootAction::BootFrom(targets) => {
+                let plan = pollster::block_on(uboot.plan_boot_override(
+                    &targets,
+                    &mut echo_console,
+                    &cancel,
+                ))?;
+                print!("{}", render_boot_plan(&line.port, &plan));
+
+                if dry_run {
+                    println!(
+                        "Dry run: the board was asked what it boots from, and nothing was set."
+                    );
+                    return Ok(());
+                }
+                if !confirmed_that(yes, NO_TERMINAL_FOR_BOOT)? {
+                    println!("Nothing was changed.");
+                    return Ok(());
+                }
+
+                pollster::block_on(async {
+                    uboot
+                        .boot_override(plan.confirm(), &mut echo_console, &cancel)
+                        .await?;
+                    // What the board says as it comes up. Best-effort: the override
+                    // has already gone out, so a line that goes quiet here is the
+                    // board booting, not a failure of the thing that was asked for.
+                    let _ = uboot
+                        .drain(BOOT_WATCH_READS, &mut echo_console, &cancel)
+                        .await;
+                    Ok::<(), Error>(())
+                })?;
+
+                println!("\nThe board is booting from {targets}, for this boot only.");
+                println!("Nothing was saved, so the next reset restores the order it had.");
+                Ok(())
+            }
         }
-    }
+    })
 }
 
 /// Render a [`BootPlan`] for a person about to change what a board boots from.
@@ -6102,6 +6264,8 @@ mod tests {
                 uboot: Some("u-boot.itb".to_string()),
                 yes: false,
                 dry_run: false,
+                verbose: false,
+                wire_log: None,
             }
         );
 
@@ -6229,12 +6393,145 @@ mod tests {
                 spl: "u-boot-spl.bin.normal.out".to_string(),
                 uboot: "u-boot.itb".to_string(),
                 prompt: "=> ".to_string(),
+                verbose: false,
+                wire_log: None,
             }
         );
 
         let error = parse_uartboot(&mut arguments(&["--port", "/dev/ttyUSB0", "--spl", "s"]))
             .expect_err("no U-Boot");
         assert!(matches!(error, CliError::Usage(_)), "{error:?}");
+    }
+
+    /// Every serial command takes `--wire-log`, and the two that run a transfer
+    /// take `--verbose` too.
+    #[test]
+    fn the_serial_commands_read_the_wire_log_and_verbose() {
+        let args = parse_uartboot(&mut arguments(&[
+            "--port",
+            "/dev/ttyUSB0",
+            "--spl",
+            "s",
+            "--uboot",
+            "u",
+            "--verbose",
+            "--wire-log",
+            "boot.log",
+        ]))
+        .expect("a RAM boot with a log");
+        assert!(args.verbose);
+        assert_eq!(args.wire_log.as_deref(), Some("boot.log"));
+
+        let line = parse_line(&mut arguments(&["--port", "COM3", "--wire-log", "c.log"]))
+            .expect("a line with a log");
+        assert_eq!(line.wire_log.as_deref(), Some("c.log"));
+    }
+
+    /// The bytes a wire log shows going one way, read back out of its hex column.
+    fn logged(log: &str, mark: char) -> Vec<u8> {
+        log.lines()
+            .filter(|line| line.chars().nth(13) == Some(mark))
+            .flat_map(|line| {
+                let hex = &line[15..line.find("  |").expect("the ASCII column")];
+                hex.split_whitespace()
+                    .map(|byte| u8::from_str_radix(byte, 16).expect("hex"))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// **The wire log holds exactly what crossed the line.** A StarFive RAM boot
+    /// runs against a scripted board, through the log `--wire-log` writes. Read
+    /// back out of the log's hex, every byte that went out is a byte the script
+    /// expected, in order, and every byte that came in is one the script supplied.
+    #[test]
+    fn a_wire_log_holds_exactly_what_crossed_the_line() {
+        use pyrographer_core::codec::splhdr;
+        use pyrographer_core::codec::xmodem::{self, BlockSize};
+        use pyrographer_core::transport::testing::{ScriptedSerial, SerialStep};
+        use pyrographer_core::uboot::INTERRUPT;
+
+        let spl: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
+        let mut uboot = vec![0xd0, 0x0d, 0xfe, 0xed];
+        uboot.extend((0..1500u32).map(|i| (i * 13) as u8));
+
+        let mut steps = vec![SerialStep::Rx(b"(C)StarFive\r\nCCCCCCCCCCCC".to_vec())];
+        for (i, chunk) in splhdr::build(&spl).chunks(128).enumerate() {
+            let seq = (i + 1) as u8;
+            steps.push(SerialStep::ExpectTx(xmodem::block(
+                BlockSize::Small,
+                seq,
+                chunk,
+            )));
+            steps.push(SerialStep::Rx(vec![xmodem::ACK]));
+        }
+        steps.push(SerialStep::ExpectTx(vec![xmodem::EOT]));
+        steps.push(SerialStep::Rx(vec![xmodem::ACK]));
+        steps.push(SerialStep::Rx(b"Trying to boot from UART\r\nC".to_vec()));
+        steps.push(SerialStep::ExpectTx(xmodem::ymodem_header(
+            "u-boot.itb",
+            uboot.len() as u64,
+        )));
+        steps.push(SerialStep::Rx(vec![xmodem::ACK]));
+        steps.push(SerialStep::Timeout);
+        steps.push(SerialStep::Rx(vec![xmodem::CRC_REQUEST]));
+        for (i, chunk) in uboot.chunks(1024).enumerate() {
+            let seq = (i + 1) as u8;
+            steps.push(SerialStep::ExpectTx(xmodem::block(
+                BlockSize::Large,
+                seq,
+                chunk,
+            )));
+            steps.push(SerialStep::Rx(vec![xmodem::ACK]));
+        }
+        steps.push(SerialStep::ExpectTx(vec![xmodem::EOT]));
+        steps.push(SerialStep::Rx(vec![
+            xmodem::ACK,
+            xmodem::ACK,
+            xmodem::CRC_REQUEST,
+        ]));
+        steps.push(SerialStep::ExpectTx(xmodem::ymodem_end()));
+        steps.push(SerialStep::Rx(vec![xmodem::ACK]));
+        steps.push(SerialStep::Rx(
+            b"\r\nU-Boot 2026.10\r\nHit any key to stop autoboot:  2 ".to_vec(),
+        ));
+        steps.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
+        steps.push(SerialStep::Rx(b"\x08\x08\x08 0 \r\n=> ".to_vec()));
+
+        let mut log = WireLog::over(Some(Vec::new()));
+        {
+            let mut tap = |event: Wire<'_>| log.record(event);
+            let mut serial = Wiretap::new(ScriptedSerial::new(steps.clone()), &mut tap);
+            pollster::block_on(starfive::uart_boot(
+                &mut serial,
+                &UartBootRequest {
+                    spl: &spl,
+                    uboot: &uboot,
+                },
+                "=> ",
+                &mut |_| {},
+                &mut |_| {},
+                &mut |_| {},
+                &Cancel::new(),
+            ))
+            .expect("the RAM boot follows the script");
+            serial.into_inner().assert_drained();
+        }
+        let log = String::from_utf8(log.finish().expect("a log")).expect("text");
+
+        let carried = |pick: fn(&SerialStep) -> Option<&Vec<u8>>| -> Vec<u8> {
+            steps.iter().filter_map(pick).flatten().copied().collect()
+        };
+        let sent = carried(|step| match step {
+            SerialStep::ExpectTx(bytes) => Some(bytes),
+            _ => None,
+        });
+        let received = carried(|step| match step {
+            SerialStep::Rx(bytes) => Some(bytes),
+            _ => None,
+        });
+        assert_eq!(logged(&log, '>'), sent, "every byte written, in order");
+        assert_eq!(logged(&log, '<'), received, "every byte read, in order");
     }
 
     /// Core's hints name an action, because the window shows them too. Keyed on

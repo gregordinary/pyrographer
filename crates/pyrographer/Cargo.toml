@@ -16,3 +16,9 @@ pico-args.workspace = true
 # Drives the async verbs on the calling thread. The CLI wants no runtime beyond
 # a `block_on`, and pollster is exactly that.
 pollster.workspace = true
+
+[dev-dependencies]
+# The scripted serial line, so a test can drive a StarFive RAM boot through the
+# wire log `--wire-log` writes, with no board. It is a dev-dependency alone, as
+# in the GUI, so the shipped binary never carries the feature.
+pyrographer-core = { workspace = true, features = ["testing"] }

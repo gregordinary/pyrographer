@@ -100,7 +100,7 @@ use crate::codec::console::{Console, Match, Pattern, text};
 use crate::codec::crc::crc32;
 use crate::codec::splhdr::{self, Origin};
 use crate::console::{self, ConsoleSink, Patience};
-use crate::modem::{self, Receiver};
+use crate::modem::{self, ModemSink, Receiver};
 use crate::progress::{Cancel, ProgressSink};
 use crate::transport::Serial;
 use crate::{Error, Result};
@@ -484,6 +484,7 @@ pub async fn recover<S: Serial>(
     request: &RecoveryRequest<'_>,
     confirmed: ConfirmedRecovery,
     progress: ProgressSink<'_>,
+    events: ModemSink<'_>,
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
 ) -> Result<()> {
@@ -504,6 +505,7 @@ pub async fn recover<S: Serial>(
     let mut session = Session {
         serial,
         console: Console::new(),
+        events,
         sink,
         cancel,
     };
@@ -533,6 +535,7 @@ struct Session<'a, S> {
     serial: &'a mut S,
     /// Everything the board has printed, and how far the driver has read it.
     console: Console,
+    events: ModemSink<'a>,
     sink: ConsoleSink<'a>,
     cancel: &'a Cancel,
 }
@@ -601,6 +604,7 @@ impl<S: Serial> Session<'_, S> {
             &mut self.console,
             agent,
             progress,
+            &mut *self.events,
             &mut *self.sink,
             self.cancel,
         )
@@ -680,6 +684,7 @@ impl<S: Serial> Session<'_, S> {
             image,
             Receiver::RecoveryAgent,
             progress,
+            &mut *self.events,
             &mut *self.sink,
             self.cancel,
         )
@@ -732,6 +737,7 @@ pub(crate) async fn send_to_rom<S: Serial>(
     console: &mut Console,
     image: &[u8],
     progress: ProgressSink<'_>,
+    events: ModemSink<'_>,
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
 ) -> Result<()> {
@@ -759,6 +765,7 @@ pub(crate) async fn send_to_rom<S: Serial>(
         image,
         Receiver::BootRom,
         progress,
+        events,
         sink,
         cancel,
     )
@@ -955,6 +962,7 @@ mod tests {
             request,
             plan.confirm(),
             &mut |_| {},
+            &mut |_| {},
             &mut |bytes| said.extend_from_slice(bytes),
             &Cancel::new(),
         ));
@@ -998,6 +1006,110 @@ mod tests {
         let said = text(&said);
         assert!(said.contains("updata first section"), "{said}");
         assert!(said.contains("END OF SECONDBOOT"), "{said}");
+    }
+
+    /// **The wire log and the events match the conversation byte for byte.** The
+    /// same recovery runs over a tapped line. Everything the tap saw written is
+    /// every byte the script expected, in order, and everything it saw read is
+    /// every byte the script supplied. The events count the blocks the script
+    /// acknowledged, three files' worth, each sent once and accepted once.
+    #[test]
+    fn a_tapped_recovery_logs_exactly_what_the_script_carried() {
+        use crate::codec::wire::Wire;
+        use crate::modem::{Frame, ModemEvent};
+        use crate::transport::Wiretap;
+
+        let agent = agent();
+        let spl = spl();
+        let uboot = uboot();
+        let request = RecoveryRequest {
+            agent: &agent,
+            spl: Some(&spl),
+            uboot: Some(&uboot),
+        };
+        let mut steps = agent_at_menu(&agent);
+        steps.extend(choose(b'0'));
+        steps.extend(acked(&splhdr::build(&spl)));
+        steps.extend(verdict(b"updata success"));
+        steps.extend(choose(b'2'));
+        steps.extend(acked(&uboot));
+        steps.extend(verdict(b"updata success"));
+        steps.extend(halt());
+
+        let carried = |pick: fn(&SerialStep) -> Option<&Vec<u8>>| -> Vec<u8> {
+            steps.iter().filter_map(pick).flatten().copied().collect()
+        };
+        let expected_sent = carried(|step| match step {
+            SerialStep::ExpectTx(bytes) => Some(bytes),
+            _ => None,
+        });
+        let expected_received = carried(|step| match step {
+            SerialStep::Rx(bytes) => Some(bytes),
+            _ => None,
+        });
+
+        let plan = plan_recover(&request).expect("a plan");
+        let (mut sent, mut received, mut events) = (Vec::new(), Vec::new(), Vec::new());
+        let mut log = |wire: Wire<'_>| match wire {
+            Wire::Sent(bytes) => sent.extend_from_slice(bytes),
+            Wire::Received(bytes) => received.extend_from_slice(bytes),
+            Wire::Rate(_) => panic!("a recovery does not change the rate"),
+        };
+        let mut line = Wiretap::new(ScriptedSerial::new(steps.clone()), &mut log);
+        pollster::block_on(recover(
+            &mut line,
+            &request,
+            plan.confirm(),
+            &mut |_| {},
+            &mut |event| events.push(event),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("the recovery follows the script");
+        line.into_inner().assert_drained();
+
+        assert_eq!(sent, expected_sent, "every byte written, in order");
+        assert_eq!(received, expected_received, "every byte read, in order");
+
+        let blocks = [agent.len(), splhdr::build(&spl).len(), uboot.len()]
+            .iter()
+            .map(|len| len.div_ceil(128))
+            .sum::<usize>();
+        let first_sends = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    ModemEvent::Sent {
+                        frame: Frame::Block { .. },
+                        resend: 0
+                    }
+                )
+            })
+            .count();
+        let accepted = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    ModemEvent::Accepted {
+                        frame: Frame::Block { .. }
+                    }
+                )
+            })
+            .count();
+        let eots = events
+            .iter()
+            .filter(|event| matches!(event, ModemEvent::Accepted { frame: Frame::Eot }))
+            .count();
+        assert_eq!(first_sends, blocks);
+        assert_eq!(accepted, blocks);
+        assert_eq!(eots, 3, "one EOT per file");
+        assert_eq!(
+            events.len(),
+            2 * (blocks + 3),
+            "nothing but sends and accepts"
+        );
     }
 
     /// The plan for that recovery: the SPL under entry 0 at 0x0 with its backup at
@@ -1249,6 +1361,7 @@ mod tests {
                 }
             },
             &mut |_| {},
+            &mut |_| {},
             &Cancel::new(),
         ))
         .expect("a recovery");
@@ -1415,6 +1528,7 @@ mod tests {
                 uboot: Some(&other),
             },
             confirmed,
+            &mut |_| {},
             &mut |_| {},
             &mut |_| {},
             &Cancel::new(),

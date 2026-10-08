@@ -21,6 +21,8 @@
 //!
 //! [`Wake`]: crate::platform::Wake
 
+use std::collections::VecDeque;
+
 use pyrographer_core::Error;
 use pyrographer_core::agent::{FlashAgent, FlashInfo, ReadBack};
 use pyrographer_core::bootstrap::ingenic::IngenicLoader;
@@ -35,6 +37,7 @@ use pyrographer_core::fill::FillReport;
 use pyrographer_core::firmware;
 use pyrographer_core::image::ImageReader;
 use pyrographer_core::layout::Layout;
+use pyrographer_core::modem::ModemEvent;
 use pyrographer_core::partition::{PartitionTable, TableFormat};
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::recovery::{self, ConfirmedRecovery};
@@ -1469,7 +1472,9 @@ impl StarfiveTask {
 /// back either, because it drives a serial line the port owns rather than a
 /// [`FlashAgent`]. It publishes the current transfer's progress, and the text the
 /// board printed between transfers, because the recovery agent prints its writes
-/// as they happen and a long flash write that showed nothing would look hung.
+/// as they happen and a long flash write that showed nothing would look hung. It
+/// also publishes the transfer's events, block by block, because a progress bar
+/// cannot tell a clean transfer from one that resent every block.
 #[derive(Default)]
 struct RecoveryPublished {
     /// The most recent progress event.
@@ -1478,6 +1483,10 @@ struct RecoveryPublished {
     transcript: Vec<u8>,
     /// How many bytes have come off the line in all. See [`ConsolePublished`].
     seen: u64,
+    /// The end of the transfer's events, one line each, as core words them.
+    transfer: VecDeque<String>,
+    /// How many events there have been in all, which says when the lines changed.
+    events: u64,
     /// Set exactly once, when the job ends, however it ends.
     ended: Option<Result<Report, Error>>,
 }
@@ -1492,7 +1501,23 @@ impl RecoveryPublished {
             self.transcript.drain(..over);
         }
     }
+
+    /// Take one of the transfer's events, keeping the tail.
+    fn note(&mut self, event: ModemEvent) {
+        self.transfer.push_back(event.to_string());
+        self.events = self.events.saturating_add(1);
+        if self.transfer.len() > TRANSFER_TAIL {
+            self.transfer.pop_front();
+        }
+    }
 }
+
+/// How many of a transfer's events a running job keeps.
+///
+/// A clean block is two events, so a 1 MiB U-Boot sent in 128-byte blocks is some
+/// sixteen thousand. A window shows the end, where a resend or a burst of `NAK`s
+/// that matters is the latest thing that happened.
+const TRANSFER_TAIL: usize = 200;
 
 /// A StarFive job in flight, from the frame loop's side.
 ///
@@ -1540,6 +1565,19 @@ impl RecoveryJob {
     /// [`ConsoleJob::bytes_seen`].
     pub fn bytes_seen(&self) -> u64 {
         lock(&self.shared).seen
+    }
+
+    /// The end of the transfer's events, one line each.
+    pub fn transfer(&self) -> String {
+        let published = lock(&self.shared);
+        let lines: Vec<&str> = published.transfer.iter().map(String::as_str).collect();
+        lines.join("\n")
+    }
+
+    /// How many events the transfer has reported in all, which changes whenever
+    /// [`transfer`](Self::transfer) does.
+    pub fn events_seen(&self) -> u64 {
+        lock(&self.shared).events
     }
 
     /// Take the job's ending, if it has ended.
@@ -1627,6 +1665,10 @@ impl<S: Serial> RecoveryWork<S> {
                 lock(&shared).push(bytes);
                 guard.wake();
             };
+            let mut events = |event: ModemEvent| {
+                lock(&shared).note(event);
+                guard.wake();
+            };
             match task {
                 StarfiveTask::Recover { request, confirmed } => {
                     let request = request.as_request();
@@ -1635,6 +1677,7 @@ impl<S: Serial> RecoveryWork<S> {
                         &request,
                         confirmed,
                         &mut progress,
+                        &mut events,
                         &mut transcript,
                         &cancel,
                     )
@@ -1646,6 +1689,7 @@ impl<S: Serial> RecoveryWork<S> {
                     &boot.as_request(),
                     &boot.prompt,
                     &mut progress,
+                    &mut events,
                     &mut transcript,
                     &cancel,
                 )
