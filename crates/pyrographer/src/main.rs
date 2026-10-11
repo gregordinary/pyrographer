@@ -42,6 +42,8 @@ use pyrographer_core::verbs::{
 };
 use pyrographer_core::{Error, Result, verbs};
 
+mod android;
+
 const HELP: &str = "\
 pyrographer - flashing and recovery for embedded devices
 
@@ -99,6 +101,12 @@ COMMANDS:
                                   rockusb or mass-storage gadget, boot from somewhere
                                   else for one boot, or type one command (see UBOOT
                                   OPTIONS)
+    fastboot info                 Read every variable an Android device in
+                                  fastboot lists, and lay out its partitions
+    fastboot getvar <name>        Read one fastboot variable
+    fastboot reboot [<target>]    Reboot an Android device from fastboot to its
+                                  system, the bootloader, fastbootd or recovery
+                                  (see FASTBOOT OPTIONS)
     help                          Show this help
 
 OPTIONS:
@@ -344,6 +352,19 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
     appears. Ctrl-C stops a countdown and closes a boot menu without running an
     entry. On a board already at a prompt it only produces another prompt.
 
+FASTBOOT OPTIONS (an Android device in fastboot):
+    --device <bus>:<address>      Which device, as `list` prints it. Needed only
+                                  when more than one is in fastboot.
+    --wire-log <file>             Write every command and reply to <file>, stamped,
+                                  in hex and ASCII
+
+    reboot takes system (the default), bootloader, fastboot or recovery. fastboot
+    is fastbootd, the fastboot in Android's userspace. A bootloader that does not
+    know a target refuses it, and says so.
+
+    An Android device has no flash agent: fastboot reads no partition back. The
+    block verbs refuse a phone, and the fastboot commands drive it.
+
 USBBOOT OPTIONS (Ingenic XBurst boot ROM -> DFU):
     --stage1 <file>               The DRAM-init stage (the SPL), uploaded first
     --stage1-addr <hex>           Where stage1 loads and runs, e.g. 0x80000000
@@ -362,9 +383,10 @@ as for recover. uboot completes the RAM-boot that db or uartboot starts. db load
 a U-Boot into DRAM over USB, and uartboot over the serial port. Either way the
 board then answers on its serial port rather than on the bus.
 
-Every device-bound command except db and usbboot needs a device in loader mode.
-db needs one in maskrom, and usbboot one in an Ingenic boot ROM. Each of the two
-brings a board to a usable mode.
+Every device-bound command except db, usbboot and fastboot needs a device in
+loader mode. db needs one in maskrom, and usbboot one in an Ingenic boot ROM. Each
+of the two brings a board to a usable mode. fastboot needs an Android device in
+fastboot.
 
 clone needs both boards named, even when only two are connected. That choice
 decides which board is overwritten, so clone does not infer it.
@@ -537,6 +559,7 @@ fn run() -> Run {
         Some("uartboot") => cmd_uartboot(args),
         Some("console") => cmd_console(args),
         Some("uboot") => cmd_uboot(args),
+        Some("fastboot") => android::cmd_fastboot(args),
         Some("help") => {
             println!("{HELP}");
             Ok(())
@@ -3974,13 +3997,14 @@ impl<W: Write> WireLog<W> {
 
 /// Run `session` over `line`, tapped for the wire log `path` names.
 ///
-/// Every serial command goes through here, so each takes `--wire-log` the same
-/// way. The log is created once the port is open, so a port another program holds
-/// leaves no empty log behind.
-fn tapped<T>(
-    line: SerialTransport,
+/// Every serial command and every Android command goes through here, so each takes
+/// `--wire-log` the same way. `line` is a serial port or a USB device. The log is
+/// created once the line is open, so a port another program holds leaves no empty
+/// log behind.
+fn tapped<L, T>(
+    line: L,
     path: Option<&str>,
-    session: impl FnOnce(&mut Wiretap<'_, SerialTransport>) -> std::result::Result<T, CliError>,
+    session: impl FnOnce(&mut Wiretap<'_, L>) -> std::result::Result<T, CliError>,
 ) -> std::result::Result<T, CliError> {
     let mut log = WireLog::create(path)?;
     let outcome = {

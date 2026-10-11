@@ -60,6 +60,11 @@
 //! protocols come from different authors, and each module says what its facts rest
 //! on.
 //!
+//! # Android
+//!
+//! [`fastboot`] is the fastboot wire: command packets, the five reply prefixes, and
+//! the variables a device lists for `getvar:all`.
+//!
 //! # Console
 //!
 //! [`console`] is the accumulator and byte-oriented matcher a serial console is read
@@ -84,6 +89,7 @@ pub mod console;
 pub mod crc;
 pub mod dfu;
 pub mod dfu_alt;
+pub mod fastboot;
 pub mod gpt;
 pub mod idb;
 pub mod ingenic_boot;

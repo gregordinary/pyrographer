@@ -47,15 +47,9 @@ use crate::{Error, Result};
 /// has already stopped answering, so it errs long.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long one bulk transfer can take before it is abandoned.
-///
-/// This bounds a single transfer, not an operation. A dump is thousands of
-/// transfers, and each gets the whole deadline. A 16 KiB chunk crosses a USB-2
-/// gadget in milliseconds, but the CSW that ends a write waits for the flash to
-/// finish programming. The deadline is therefore generous on purpose. It is high
-/// enough that no healthy device reaches it, and low enough that a wedged device
-/// fails within seconds. It is not measured against hardware. **\[WEAK\]**
-const BULK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one bulk write can take before it is abandoned: the seam's
+/// [`BULK_DEADLINE`](super::BULK_DEADLINE), which says why it is what it is.
+const BULK_TIMEOUT: Duration = super::BULK_DEADLINE;
 
 /// The `bmRequestType` type field: bits 5 and 6.
 ///
@@ -602,7 +596,7 @@ impl Transport for UsbTransport {
         Ok(())
     }
 
-    async fn read_bulk(&mut self, len: usize) -> Result<Vec<u8>> {
+    async fn read_bulk_within(&mut self, len: usize, deadline: Duration) -> Result<Vec<u8>> {
         if len == 0 {
             return Ok(Vec::new());
         }
@@ -619,13 +613,13 @@ impl Transport for UsbTransport {
 
         let completion = bulk
             .bulk_in
-            .transfer_blocking(Buffer::new(requested), BULK_TIMEOUT);
+            .transfer_blocking(Buffer::new(requested), deadline);
 
         if let Err(err) = completion.status {
             if err == TransferError::Stall {
                 let _ = bulk.bulk_in.clear_halt().wait();
             }
-            return Err(transfer_error(err, "bulk IN", BULK_TIMEOUT));
+            return Err(transfer_error(err, "bulk IN", deadline));
         }
 
         // Rounding the request up is what lets a device put more on the wire than

@@ -82,6 +82,24 @@ use crate::Result;
 /// The value is not measured against a board. **\[WEAK\]**
 pub const READ_DEADLINE: Duration = Duration::from_secs(1);
 
+/// How long a bulk transfer waits before the host gives up on it, unless the
+/// caller names another deadline.
+///
+/// It bounds a single transfer, not an operation. A dump is thousands of
+/// transfers, and each gets the whole deadline. A 16 KiB chunk crosses a USB-2
+/// gadget in milliseconds, but the CSW that ends a rockusb write waits for the
+/// flash to finish programming.
+///
+/// The deadline is therefore generous on purpose. It is high enough that no healthy
+/// device reaches it on an ordinary transfer, and low enough that a wedged device
+/// fails within seconds. Both USB transports read this one constant. It is not
+/// measured against hardware. **\[WEAK\]**
+///
+/// A reply that a device sends only once slow work is done waits longer, through
+/// [`Transport::read_bulk_within`]. A fastboot `flash:` answers once the partition
+/// is written.
+pub const BULK_DEADLINE: Duration = Duration::from_secs(10);
+
 /// The default baud rate for a serial line.
 ///
 /// It is the JH7110 recovery UART's rate. A board's console runs at whatever rate
@@ -144,13 +162,32 @@ pub trait Transport {
     /// Write `data` to the bulk OUT endpoint.
     async fn write_bulk(&mut self, data: &[u8]) -> Result<()>;
 
-    /// Read up to `len` bytes from the bulk IN endpoint.
+    /// Read up to `len` bytes from the bulk IN endpoint, waiting up to
+    /// [`BULK_DEADLINE`].
     ///
     /// The device ends a transfer early by sending a short packet. A reply shorter
     /// than `len` is therefore normal, and the caller checks the length it got. A
     /// reply longer than `len` means the device and the host are desynchronized.
     /// An implementation reports it as an error rather than trimming the surplus.
-    async fn read_bulk(&mut self, len: usize) -> Result<Vec<u8>>;
+    ///
+    /// It is [`read_bulk_within`](Self::read_bulk_within) at the seam's one
+    /// deadline.
+    async fn read_bulk(&mut self, len: usize) -> Result<Vec<u8>> {
+        self.read_bulk_within(len, BULK_DEADLINE).await
+    }
+
+    /// Read up to `len` bytes from the bulk IN endpoint, waiting up to `deadline`.
+    ///
+    /// It is [`read_bulk`](Self::read_bulk) with a deadline the caller names. It
+    /// exists for a reply a device sends only once slow work is done. A fastboot
+    /// `flash:` answers once the partition is written, and an unlock answers once
+    /// a person has confirmed it on the phone. Both can take minutes.
+    ///
+    /// The wait is one transfer, not a retry of a shorter one. A browser cannot
+    /// take back a transfer it has stopped waiting for. In a tab, a reply that
+    /// arrives after a timed-out read is lost to the abandoned transfer. A longer
+    /// wait has to be asked for up front.
+    async fn read_bulk_within(&mut self, len: usize, deadline: Duration) -> Result<Vec<u8>>;
 
     /// Select an alt-setting on an interface, so the next transfer addresses
     /// what that alt-setting names.
@@ -179,6 +216,34 @@ pub trait Transport {
         })
         .await?;
         Ok(())
+    }
+}
+
+/// A borrowed device is a device.
+///
+/// A driver that owns its transport by value, such as
+/// [`Fastboot`](crate::fastboot::Fastboot), can then run over a transport another
+/// layer holds and keeps. A front-end's wire log holds the tapped transport this
+/// way, and hands the driver a borrow of it.
+impl<T: Transport + ?Sized> Transport for &mut T {
+    async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>> {
+        (**self).control(req).await
+    }
+
+    async fn write_bulk(&mut self, data: &[u8]) -> Result<()> {
+        (**self).write_bulk(data).await
+    }
+
+    async fn read_bulk(&mut self, len: usize) -> Result<Vec<u8>> {
+        (**self).read_bulk(len).await
+    }
+
+    async fn read_bulk_within(&mut self, len: usize, deadline: Duration) -> Result<Vec<u8>> {
+        (**self).read_bulk_within(len, deadline).await
+    }
+
+    async fn select_alt_setting(&mut self, interface: u16, alt: u8) -> Result<()> {
+        (**self).select_alt_setting(interface, alt).await
     }
 }
 
@@ -566,7 +631,7 @@ pub mod testing {
             }
         }
 
-        async fn read_bulk(&mut self, len: usize) -> Result<Vec<u8>> {
+        async fn read_bulk_within(&mut self, len: usize, deadline: Duration) -> Result<Vec<u8>> {
             match self.next_step() {
                 Step::Reply(bytes) => {
                     // The real transport reports a device that answers with more
@@ -583,9 +648,11 @@ pub mod testing {
                     }
                     Ok(bytes)
                 }
+                // The deadline the read was given, so a test can pin how long a
+                // driver chose to wait for a slow reply.
                 Step::Timeout => Err(Error::Timeout {
                     what: "bulk IN",
-                    waited: std::time::Duration::from_secs(10),
+                    waited: deadline,
                 }),
                 Step::Disconnect => Err(Error::Disconnected),
                 other => panic!("the host read when the script expected {other:?}"),

@@ -204,6 +204,19 @@ pub enum Error {
         detail: String,
     },
 
+    /// The device refused a command, and said why.
+    ///
+    /// The conversation is intact: the device read the command and answered it
+    /// with a refusal. A fastboot `FAIL` is one, carrying the bootloader's own
+    /// words. It is therefore not a [`Protocol`](Error::Protocol) error, and the
+    /// device takes the next command as it would have.
+    DeviceRefused {
+        /// The command the device refused, as it was sent.
+        command: String,
+        /// The device's reason, in its own words. Empty when it gave none.
+        reason: String,
+    },
+
     /// The device has a partition table, and it has no partition by that name.
     NoSuchPartition {
         /// The name that was asked for.
@@ -437,6 +450,12 @@ impl fmt::Display for Error {
                 bytes_for_reading(expected),
                 bytes_for_reading(found)
             ),
+            Error::DeviceRefused { command, reason } if reason.is_empty() => {
+                write!(f, "the device refused `{command}` and gave no reason")
+            }
+            Error::DeviceRefused { command, reason } => {
+                write!(f, "the device refused `{command}`: {reason}")
+            }
             Error::AgentWriteFailed { stage, said } => write!(
                 f,
                 "the recovery agent reported that writing the {stage} failed. It said: {said}"

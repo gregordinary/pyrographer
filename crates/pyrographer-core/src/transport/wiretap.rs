@@ -88,8 +88,8 @@ impl<T: Transport> Transport for Wiretap<'_, T> {
         Ok(())
     }
 
-    async fn read_bulk(&mut self, len: usize) -> Result<Vec<u8>> {
-        let bytes = self.line.read_bulk(len).await?;
+    async fn read_bulk_within(&mut self, len: usize, deadline: Duration) -> Result<Vec<u8>> {
+        let bytes = self.line.read_bulk_within(len, deadline).await?;
         (self.sink)(Wire::Received(&bytes));
         Ok(bytes)
     }

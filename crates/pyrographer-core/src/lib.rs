@@ -1,10 +1,10 @@
 //! The library behind pyrographer, a flashing and recovery toolkit for embedded
 //! devices such as single-board computers and IP cameras.
 //!
-//! It supports Rockchip and Ingenic XBurst devices over USB, and StarFive JH7110
-//! recovery and a MediaTek MT7986 RAM boot over a serial line. On Linux, it also
-//! supports block devices the host operating system shares, such as an SD card in a
-//! reader.
+//! It supports Rockchip and Ingenic XBurst devices and Android devices in fastboot
+//! over USB. Over a serial line, it supports StarFive JH7110 recovery and a MediaTek
+//! MT7986 RAM boot. On Linux, it also supports block devices the host operating system
+//! shares, such as an SD card in a reader.
 //!
 //! # Structure
 //!
@@ -28,6 +28,9 @@
 //! prompt through it. That prompt is where a bootstrap that RAM-boots U-Boot hands
 //! off. The Rockchip maskrom bootstrap does so over USB, and the StarFive and
 //! MediaTek ones over the serial line.
+//!
+//! [`fastboot`] drives an Android bootloader over USB. It reads no partition back,
+//! so it has no `FlashAgent` either.
 //!
 //! Core never prints and never reads a clock, so every front-end uses it unchanged,
 //! and so does a test harness. A long operation emits [`progress`] events and takes
@@ -83,6 +86,7 @@ pub mod codec;
 pub mod console;
 pub mod discovery;
 pub mod error;
+pub mod fastboot;
 pub mod fill;
 pub mod firmware;
 pub mod image;

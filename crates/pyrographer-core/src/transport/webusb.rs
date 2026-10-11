@@ -73,12 +73,9 @@ use crate::{Error, Result};
 /// would abort the browser "Upload loader" flow at byte 0 with a spurious timeout.
 const CONTROL_DEADLINE: Duration = Duration::from_secs(10);
 
-/// How long the host waits for one bulk transfer.
-///
-/// It is ten seconds, as in the native transport. A bulk transfer moves up to
-/// 16 KiB, and no working device takes close to this long to move it. The number
-/// is not a budget. It marks the point at which a device has stopped answering.
-const BULK_DEADLINE: Duration = Duration::from_secs(10);
+/// How long the host waits for one bulk write: the seam's
+/// [`BULK_DEADLINE`](super::BULK_DEADLINE), which the native transport reads too.
+const BULK_DEADLINE: Duration = super::BULK_DEADLINE;
 
 /// The DFU interface class (application-specific), from the DFU 1.1 spec.
 const DFU_INTERFACE_CLASS: u8 = 0xFE;
@@ -768,7 +765,7 @@ impl Transport for WebUsbTransport {
         Ok(())
     }
 
-    async fn read_bulk(&mut self, len: usize) -> Result<Vec<u8>> {
+    async fn read_bulk_within(&mut self, len: usize, deadline: Duration) -> Result<Vec<u8>> {
         let bulk_in = self.bulk_in.ok_or_else(no_bulk_pipe)?;
         let wanted = u32::try_from(len).map_err(|_| {
             Error::InvalidRequest(format!(
@@ -778,7 +775,7 @@ impl Transport for WebUsbTransport {
 
         let result: UsbInTransferResult = raced(
             self.device.transfer_in(bulk_in, wanted),
-            BULK_DEADLINE,
+            deadline,
             "bulk IN",
         )
         .await?;
