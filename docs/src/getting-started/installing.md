@@ -96,6 +96,28 @@ not.
 
 If a board will not open, pyrographer prints the rule for that board's vendor.
 
+### Android devices on Linux
+
+Each phone maker uses its own vendor ID, so a phone is granted by the interface it presents
+rather than by its vendor ID. Add these lines to the same file:
+
+```text
+# Android fastboot and ADB, on any vendor ID
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4203:*", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:ff4201:*", MODE="0660", TAG+="uaccess"
+```
+
+The rules are `[UNVERIFIED]` against a phone. A distribution's `android-udev-rules` package grants
+the same access by vendor ID.
+
+A running `adb` server holds every ADB interface on the machine. Stop it with `adb kill-server`
+before pyrographer opens a phone that is serving ADB.
+
+### Android devices on Windows
+
+Windows needs the WinUSB driver on a phone's fastboot or ADB interface. Google's USB driver
+installs it `[COMMUNITY]`.
+
 ### Serial ports on Linux
 
 A USB-serial adapter's node, such as `/dev/ttyUSB0`, belongs to the `dialout` group. On some

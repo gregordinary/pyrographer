@@ -195,6 +195,23 @@ reachable as named alt-settings.
 
 This flow is `[UNVERIFIED]` against hardware.
 
+## An Android device
+
+A phone in fastboot has no *Open*, because it has no flash agent. Select it, and a panel under it
+offers what fastboot can do:
+
+- *Variables* reads every variable the bootloader lists, and shows them under the panel. They
+  say what the device is, whether it is unlocked, its slots, and its partitions. The last part is
+  the list as the device sent it.
+- *System*, *Bootloader*, *fastbootd* and *Recovery* under **Reboot** reboot the device to that
+  target. A bootloader that does not know a target refuses it, and the window shows its reason.
+
+Each action opens the phone, runs, and lets it go, so the window holds no interface between
+actions. A phone that reboots leaves the bus. The window forgets it and scans the bus again, and
+the phone appears in its new mode when it comes back.
+
+Every Android action is `[UNVERIFIED]` against a phone.
+
 ## Reading a board
 
 The **Read** part of the panel under an open board holds five buttons. Each one queries the board

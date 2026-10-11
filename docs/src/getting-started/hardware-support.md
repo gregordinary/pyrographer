@@ -49,6 +49,17 @@ Through rkbin's SPL loader, the H96 Max M9 answers every read past its first 32 
 fill. [The 32 MiB read wall](../boards/rk3576.md#the-32-mib-read-wall) says how to read the rest.
 The NanoPi R6S reads to the last sector of its eMMC.
 
+## Android
+
+No phone has answered yet. Every Android command is `[UNVERIFIED]`, and pinned against a scripted
+device. The bench phones are a Nexus 5 and a OnePlus 5T.
+
+| Command | On hardware |
+|---|---|
+| `list`, for a phone | `[UNVERIFIED]` |
+| `fastboot info`, `fastboot getvar` | `[UNVERIFIED]` |
+| `fastboot reboot` | `[UNVERIFIED]` |
+
 ## Mainline U-Boot on a Rockchip board
 
 These results come from
