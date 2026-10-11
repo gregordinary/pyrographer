@@ -36,7 +36,7 @@ use serial2::SerialPort;
 use std::io;
 use std::time::Duration;
 
-use super::{DEFAULT_BAUD, READ_DEADLINE, Serial};
+use super::{DEFAULT_BAUD, READ_DEADLINE, Serial, Signal};
 use crate::{Error, Result};
 
 /// The longest a single write takes before it is abandoned.
@@ -206,6 +206,15 @@ const EIO: i32 = 5;
 
 impl Serial for SerialTransport {
     async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
+        // A read into no room is answered as the browser transport answers it, with
+        // a timeout, so that a zero below only ever means the end of the line. No
+        // caller asks for one.
+        if buf.is_empty() {
+            return Err(Error::Timeout {
+                what: "serial read",
+                waited: deadline,
+            });
+        }
         if deadline != self.read_deadline {
             self.port
                 .set_read_timeout(deadline)
@@ -248,6 +257,26 @@ impl Serial for SerialTransport {
         self.port
             .set_configuration(&settings)
             .map_err(|e| rate_error(e, baud))
+    }
+
+    async fn set_signal(&mut self, signal: Signal, asserted: bool) -> Result<()> {
+        let set = match signal {
+            Signal::Dtr => self.port.set_dtr(asserted),
+            Signal::Rts => self.port.set_rts(asserted),
+        };
+        set.map_err(|e| io_error(e, "setting a control line", WRITE_TIMEOUT))
+    }
+
+    /// The hold blocks the thread, as a read with a deadline does. Under `pollster`
+    /// on a job's own thread, that costs nothing.
+    async fn send_break(&mut self, hold: Duration) -> Result<()> {
+        self.port
+            .set_break(true)
+            .map_err(|e| io_error(e, "starting a break", WRITE_TIMEOUT))?;
+        std::thread::sleep(hold);
+        self.port
+            .set_break(false)
+            .map_err(|e| io_error(e, "ending a break", WRITE_TIMEOUT))
     }
 }
 

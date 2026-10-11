@@ -962,6 +962,18 @@ mod tests {
         async fn set_baud(&mut self, _baud: u32) -> Result<()> {
             Ok(())
         }
+
+        async fn set_signal(
+            &mut self,
+            _signal: crate::transport::Signal,
+            _asserted: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn send_break(&mut self, _hold: std::time::Duration) -> Result<()> {
+            Ok(())
+        }
     }
 
     /// **Until the prompt appears, nothing but Ctrl-C goes out.** No carriage

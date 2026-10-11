@@ -1,8 +1,8 @@
 //! The wire log: what crossed a serial line or a USB bulk pipe, in both
 //! directions, as text a person reads.
 //!
-//! [`Wiretap`](crate::transport::Wiretap) reports each read, each write and each
-//! change of rate as a [`Wire`]. This codec renders one into lines of hex and
+//! [`Wiretap`](crate::transport::Wiretap) reports each read, each write, each
+//! change of rate, each control line set and each break as a [`Wire`]. This codec renders one into lines of hex and
 //! ASCII, the way a terminal program's hex mode and log file show a line. It is
 //! sans-I/O, so scripted bytes pin the layout, and it compiles to `wasm32`
 //! unchanged.
@@ -23,10 +23,12 @@
 //! |---|---|
 //! | `>` | Written by the host, toward the board |
 //! | `<` | Read by the host, from the board |
-//! | `=` | The host changed the line's rate |
+//! | `=` | The host changed the line: its rate, a control line, or a break |
 
 use std::fmt::Write as _;
 use std::time::Duration;
+
+use crate::transport::Signal;
 
 /// How many bytes one line of the log shows.
 pub const BYTES_PER_LINE: usize = 16;
@@ -43,6 +45,10 @@ pub enum Wire<'a> {
     Received(&'a [u8]),
     /// The host changed the line's rate to this many baud.
     Rate(u32),
+    /// The host raised a control line, or dropped it.
+    Signal(Signal, bool),
+    /// The host held the line in break for this long.
+    Break(Duration),
 }
 
 /// Render one event as log lines, each ending in a line feed.
@@ -61,6 +67,13 @@ pub fn render(at: Option<Duration>, event: &Wire<'_>) -> String {
         Wire::Sent(bytes) => ('>', *bytes),
         Wire::Received(bytes) => ('<', *bytes),
         Wire::Rate(baud) => return format!("{stamp} = rate {baud}\n"),
+        Wire::Signal(signal, asserted) => {
+            let state = if *asserted { "raised" } else { "dropped" };
+            return format!("{stamp} = {signal} {state}\n");
+        }
+        Wire::Break(hold) => {
+            return format!("{stamp} = break held {} ms\n", hold.as_millis());
+        }
     };
 
     let mut out = String::new();
@@ -147,6 +160,27 @@ mod tests {
         assert_eq!(
             render(None, &Wire::Rate(921_600)),
             "             = rate 921600\n"
+        );
+    }
+
+    /// A control line and a break are each a line of their own, as a change of
+    /// rate is.
+    #[test]
+    fn a_control_line_and_a_break_read_as_what_the_host_did() {
+        assert_eq!(
+            render(None, &Wire::Signal(Signal::Rts, true)),
+            "             = RTS raised\n"
+        );
+        assert_eq!(
+            render(None, &Wire::Signal(Signal::Dtr, false)),
+            "             = DTR dropped\n"
+        );
+        assert_eq!(
+            render(
+                Some(Duration::from_secs(1)),
+                &Wire::Break(Duration::from_millis(250))
+            ),
+            "    1.000000 = break held 250 ms\n"
         );
     }
 

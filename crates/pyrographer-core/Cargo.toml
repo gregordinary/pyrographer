@@ -67,6 +67,8 @@ web-sys = { workspace = true, features = [
     "ReadableStreamReadResult",
     "Serial",
     "SerialOptions",
+    # The two control lines and the break, which a terminal drives by hand.
+    "SerialOutputSignals",
     "SerialPort",
     "WritableStream",
     "WritableStreamDefaultWriter",

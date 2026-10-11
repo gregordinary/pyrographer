@@ -305,6 +305,28 @@ pub struct DfuOpen<T> {
     pub alts: Vec<crate::codec::dfu_alt::AltSetting>,
 }
 
+/// One of the two control lines a host drives on a serial port.
+///
+/// A port has two output lines beside its data. A terminal program raises and drops
+/// them by hand, and some boards are wired to them. Most ESP32 and Arduino-style
+/// boards reset when DTR and RTS move. **\[COMMUNITY\]**
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signal {
+    /// Data Terminal Ready.
+    Dtr,
+    /// Request To Send.
+    Rts,
+}
+
+impl std::fmt::Display for Signal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Signal::Dtr => "DTR",
+            Signal::Rts => "RTS",
+        })
+    }
+}
+
 /// A raw byte stream to a device over a serial line.
 ///
 /// This is the second transport seam, alongside [`Transport`]. It is async for
@@ -316,6 +338,9 @@ pub struct DfuOpen<T> {
 /// theirs partway through a session. The framing an XMODEM transfer needs is
 /// implemented by the [`codec::xmodem`](crate::codec::xmodem) block layout and the
 /// [`recovery`](crate::recovery) sender that drives it over this seam.
+///
+/// It also drives the line's two control lines and its break, which a person at a
+/// terminal reaches for. No driver in core sends either on its own.
 pub trait Serial {
     /// Read up to `buf.len()` bytes, returning how many arrived within
     /// [`READ_DEADLINE`].
@@ -363,6 +388,20 @@ pub trait Serial {
     /// Bytes the far end sends while the rate changes are not promised to arrive,
     /// so a caller switches while the line is quiet.
     async fn set_baud(&mut self, baud: u32) -> Result<()>;
+
+    /// Raise or drop one of the line's control lines.
+    ///
+    /// Neither line can be read back, so the caller keeps what it last set. Opening
+    /// a port on Linux and macOS raises both. **\[COMMUNITY\]**
+    async fn set_signal(&mut self, signal: Signal, asserted: bool) -> Result<()>;
+
+    /// Hold the line in break for `hold`, then release it.
+    ///
+    /// A break is the data line held low for longer than a character takes. Some
+    /// consoles read it as a request: a Linux console takes it as the start of a
+    /// SysRq key. The hold is the transport's to time, because a browser's timer is
+    /// a promise.
+    async fn send_break(&mut self, hold: Duration) -> Result<()>;
 }
 
 /// A borrowed line is a line.
@@ -387,6 +426,14 @@ impl<S: Serial + ?Sized> Serial for &mut S {
     async fn set_baud(&mut self, baud: u32) -> Result<()> {
         (**self).set_baud(baud).await
     }
+
+    async fn set_signal(&mut self, signal: Signal, asserted: bool) -> Result<()> {
+        (**self).set_signal(signal, asserted).await
+    }
+
+    async fn send_break(&mut self, hold: Duration) -> Result<()> {
+        (**self).send_break(hold).await
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]
@@ -400,7 +447,7 @@ pub mod testing {
     //! desynchronized. The GUI is another crate, so a `cfg(test)` module is not
     //! visible to it.
 
-    use super::{Control, Serial, Transport};
+    use super::{Control, Serial, Signal, Transport};
     use crate::{Error, Result};
     use std::collections::VecDeque;
     use std::time::Duration;
@@ -699,6 +746,10 @@ pub mod testing {
         /// the far end's answer at the old rate, and before the first byte at the
         /// new one. A switch made early, late, or to another rate fails the test.
         SetBaud(u32),
+        /// The host is expected to set this control line to this state.
+        Signal(Signal, bool),
+        /// The host is expected to hold the line in break for this long.
+        Break(Duration),
     }
 
     /// A [`Serial`] that asserts what is written to it and replays scripted bytes
@@ -802,6 +853,39 @@ pub mod testing {
                 None => panic!(
                     "the code under test changed the baud rate past the end of the serial script"
                 ),
+            }
+        }
+
+        async fn set_signal(&mut self, signal: Signal, asserted: bool) -> Result<()> {
+            match self.steps.pop_front() {
+                Some(SerialStep::Signal(expected, state)) => {
+                    assert_eq!(
+                        (signal, asserted),
+                        (expected, state),
+                        "the host set a control line the script did not expect"
+                    );
+                    Ok(())
+                }
+                Some(other) => panic!("the host set {signal} when the script expected {other:?}"),
+                None => {
+                    panic!("the code under test set {signal} past the end of the serial script")
+                }
+            }
+        }
+
+        async fn send_break(&mut self, hold: Duration) -> Result<()> {
+            match self.steps.pop_front() {
+                Some(SerialStep::Break(expected)) => {
+                    assert_eq!(
+                        hold, expected,
+                        "the host held a break the script did not expect"
+                    );
+                    Ok(())
+                }
+                Some(other) => panic!("the host sent a break when the script expected {other:?}"),
+                None => {
+                    panic!("the code under test sent a break past the end of the serial script")
+                }
             }
         }
     }

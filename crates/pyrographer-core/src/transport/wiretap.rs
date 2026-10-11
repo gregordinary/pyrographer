@@ -1,7 +1,8 @@
 //! A serial line or a USB device that reports every byte crossing it.
 //!
-//! [`Wiretap`] wraps any [`Serial`] and reports each read, each write and each
-//! change of rate to a sink, as a [`Wire`]. It wraps any [`Transport`] too, and
+//! [`Wiretap`] wraps any [`Serial`] and reports to a sink what the host did with
+//! it, as a [`Wire`]. That is each read and write, each change of rate, each
+//! control line it set, and each break. It wraps any [`Transport`] too, and
 //! reports each bulk read and bulk write. A front-end stamps each event and writes
 //! it out with [`codec::wire::render`](crate::codec::wire::render), and that is the
 //! wire log. It is how a protocol is watched from the outside: what pyrographer
@@ -12,7 +13,7 @@
 
 use std::time::Duration;
 
-use super::{Control, Serial, Transport};
+use super::{Control, Serial, Signal, Transport};
 use crate::Result;
 use crate::codec::wire::Wire;
 
@@ -26,8 +27,8 @@ pub type WireSink<'a> = &'a mut dyn FnMut(Wire<'_>);
 ///
 /// A write is reported once it has gone out, so a failed write is not logged as
 /// sent. A read is reported with the bytes it brought, and a read that timed out
-/// brought none and is not reported. A change of rate is reported once it has
-/// taken effect.
+/// brought none and is not reported. A change of rate, a control line and a break
+/// are each reported once they have taken effect.
 ///
 /// Over a [`Transport`], the bulk pipe is what is reported. Control transfers and
 /// the selection of an alt-setting pass through to the device unreported. A
@@ -75,6 +76,18 @@ impl<S: Serial> Serial for Wiretap<'_, S> {
         (self.sink)(Wire::Rate(baud));
         Ok(())
     }
+
+    async fn set_signal(&mut self, signal: Signal, asserted: bool) -> Result<()> {
+        self.line.set_signal(signal, asserted).await?;
+        (self.sink)(Wire::Signal(signal, asserted));
+        Ok(())
+    }
+
+    async fn send_break(&mut self, hold: Duration) -> Result<()> {
+        self.line.send_break(hold).await?;
+        (self.sink)(Wire::Break(hold));
+        Ok(())
+    }
 }
 
 impl<T: Transport> Transport for Wiretap<'_, T> {
@@ -112,6 +125,20 @@ mod tests {
         Sent(Vec<u8>),
         Received(Vec<u8>),
         Rate(u32),
+        Signal(Signal, bool),
+        Break(Duration),
+    }
+
+    impl From<Wire<'_>> for Seen {
+        fn from(wire: Wire<'_>) -> Self {
+            match wire {
+                Wire::Sent(bytes) => Seen::Sent(bytes.to_vec()),
+                Wire::Received(bytes) => Seen::Received(bytes.to_vec()),
+                Wire::Rate(baud) => Seen::Rate(baud),
+                Wire::Signal(signal, asserted) => Seen::Signal(signal, asserted),
+                Wire::Break(hold) => Seen::Break(hold),
+            }
+        }
     }
 
     /// The tap records exactly what the exchange carried, in both directions and
@@ -124,15 +151,11 @@ mod tests {
             SerialStep::Timeout,
             SerialStep::SetBaud(921_600),
             SerialStep::ExpectTx(b"loady\r".to_vec()),
+            SerialStep::Signal(Signal::Dtr, false),
+            SerialStep::Break(Duration::from_millis(250)),
         ]);
         let mut seen = Vec::new();
-        let mut sink = |wire: Wire<'_>| {
-            seen.push(match wire {
-                Wire::Sent(bytes) => Seen::Sent(bytes.to_vec()),
-                Wire::Received(bytes) => Seen::Received(bytes.to_vec()),
-                Wire::Rate(baud) => Seen::Rate(baud),
-            })
-        };
+        let mut sink = |wire: Wire<'_>| seen.push(Seen::from(wire));
         let mut tap = Wiretap::new(line, &mut sink);
         pollster::block_on(async {
             tap.write_all(b"\x03").await?;
@@ -143,7 +166,9 @@ mod tests {
             tap.read(&mut rest).await?;
             assert!(tap.read(&mut rest).await.is_err(), "the timeout");
             tap.set_baud(921_600).await?;
-            tap.write_all(b"loady\r").await
+            tap.write_all(b"loady\r").await?;
+            tap.set_signal(Signal::Dtr, false).await?;
+            tap.send_break(Duration::from_millis(250)).await
         })
         .expect("the exchange follows the script");
         tap.into_inner().assert_drained();
@@ -156,6 +181,8 @@ mod tests {
                 Seen::Received(b"PT>\r\n=> ".to_vec()),
                 Seen::Rate(921_600),
                 Seen::Sent(b"loady\r".to_vec()),
+                Seen::Signal(Signal::Dtr, false),
+                Seen::Break(Duration::from_millis(250)),
             ]
         );
     }
@@ -177,13 +204,7 @@ mod tests {
             },
         ]);
         let mut seen = Vec::new();
-        let mut sink = |wire: Wire<'_>| {
-            seen.push(match wire {
-                Wire::Sent(bytes) => Seen::Sent(bytes.to_vec()),
-                Wire::Received(bytes) => Seen::Received(bytes.to_vec()),
-                Wire::Rate(baud) => Seen::Rate(baud),
-            })
-        };
+        let mut sink = |wire: Wire<'_>| seen.push(Seen::from(wire));
         let mut tap = Wiretap::new(device, &mut sink);
         pollster::block_on(async {
             tap.write_bulk(b"getvar:product").await?;

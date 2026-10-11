@@ -125,12 +125,12 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     FlowControlType, ParityType, ReadableStreamDefaultReader, ReadableStreamReadResult,
-    SerialOptions, SerialPort, WritableStreamDefaultWriter,
+    SerialOptions, SerialOutputSignals, SerialPort, WritableStreamDefaultWriter,
 };
 
-use super::Serial;
 use super::chunk::ChunkBuffer;
 use super::web::{after, await_js, describe, timed_out};
+use super::{Serial, Signal};
 use crate::{Error, Result};
 
 /// How long one write waits to be accepted before it is abandoned.
@@ -436,9 +436,9 @@ fn stream_error(error: &JsValue, what: &str) -> Error {
 impl Serial for WebSerialTransport {
     async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
         // A zero-length read is answered the way the native transport answers
-        // one -- serial2 reports it as a timeout -- rather than with a silent
-        // `Ok(0)` a driver in a read loop would spin on. No caller asks for one;
-        // what matters is that both implementations of the seam behave alike.
+        // one, with a timeout, rather than with a silent `Ok(0)` a driver in a
+        // read loop would spin on. No caller asks for one; what matters is that
+        // both implementations of the seam behave alike.
         if buf.is_empty() {
             return Err(Error::Timeout {
                 what: "serial read",
@@ -583,6 +583,43 @@ impl Serial for WebSerialTransport {
         self.reader = reader;
         self.writer = writer;
         Ok(())
+    }
+
+    async fn set_signal(&mut self, signal: Signal, asserted: bool) -> Result<()> {
+        let signals = SerialOutputSignals::new();
+        match signal {
+            Signal::Dtr => signals.set_data_terminal_ready(asserted),
+            Signal::Rts => signals.set_request_to_send(asserted),
+        }
+        self.signals(&signals, "setting a control line").await
+    }
+
+    /// The timer is armed before the break starts, so the one fallible step here
+    /// cannot leave the line held in break.
+    async fn send_break(&mut self, hold: Duration) -> Result<()> {
+        let timer = after(hold)?;
+        let on = SerialOutputSignals::new();
+        on.set_break(true);
+        self.signals(&on, "starting a break").await?;
+        // The timer resolves rather than rejects once it is armed, so its value
+        // carries nothing here.
+        let _ = JsFuture::from(timer).await;
+        let off = SerialOutputSignals::new();
+        off.set_break(false);
+        self.signals(&off, "ending a break").await
+    }
+}
+
+impl WebSerialTransport {
+    /// Set the output signals `signals` names, and leave the others as they are.
+    ///
+    /// A lost device rejects with a `NetworkError`, which [`stream_error`] reads as
+    /// [`Disconnected`](Error::Disconnected), as it does for a read or a write.
+    async fn signals(&self, signals: &SerialOutputSignals, what: &str) -> Result<()> {
+        JsFuture::from(self.port.set_signals_with_signals(signals))
+            .await
+            .map(|_| ())
+            .map_err(|e| stream_error(&e, what))
     }
 }
 

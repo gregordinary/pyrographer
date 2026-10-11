@@ -1056,7 +1056,7 @@ mod tests {
         let mut log = |wire: Wire<'_>| match wire {
             Wire::Sent(bytes) => sent.extend_from_slice(bytes),
             Wire::Received(bytes) => received.extend_from_slice(bytes),
-            Wire::Rate(_) => panic!("a recovery does not change the rate"),
+            other => panic!("a recovery only sends and receives: {other:?}"),
         };
         let mut line = Wiretap::new(ScriptedSerial::new(steps.clone()), &mut log);
         pollster::block_on(recover(
