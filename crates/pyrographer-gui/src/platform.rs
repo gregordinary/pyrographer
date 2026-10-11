@@ -35,6 +35,8 @@
 //! - [`open`]
 //! - [`open_serial_at`]
 //! - [`port_name`]
+//! - [`reopen_serial`], which opens a terminal's lost port again where the build
+//!   can, and [`clock`], which stamps a terminal's lines
 //! - A pair of picked files (`PickedImage` and `PickedSink`)
 //!
 //! The web half compiles, and is **\[UNVERIFIED\]** in a real browser. The code
@@ -375,11 +377,12 @@ mod native {
     //! Acquiring a device, and picking a file, on a desktop.
 
     use super::{BoxedReadAt, BoxedReader, BoxedWriter, Handle, PickedBlob, PortHandle};
+    use crate::state::{Clock, Reopen};
     use pyrographer_core::agent::{DfuAgent, FlashAgent, RockusbAgent};
     use pyrographer_core::codec::rkboot::{self, LoaderImage};
     use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
     use pyrographer_core::image::{SyncReader, SyncWriter};
-    use pyrographer_core::transport::{SerialTransport, UsbTransport};
+    use pyrographer_core::transport::{PortName, SerialTransport, UsbTransport};
     use pyrographer_core::{Error, Result, verbs};
     use std::fs::File;
     use std::io::{BufReader, BufWriter};
@@ -546,6 +549,32 @@ mod native {
     /// builds answer the same question.
     pub fn port_name(port: &PortHandle) -> String {
         port.clone()
+    }
+
+    /// How a terminal opens its port again once the port is lost.
+    ///
+    /// Natively the port is opened again by its stable name, the
+    /// `/dev/serial/by-id/` link udev keeps for a USB-serial adapter, which follows
+    /// the adapter to whatever node it comes back as. A port with no such name is
+    /// opened again by its path.
+    pub fn reopen_serial(port: &PortHandle, baud: u32) -> Option<Reopen<SerialTransport>> {
+        let lasting =
+            pyrographer_core::transport::stable_name(port).unwrap_or_else(|| port.clone());
+        Some(Box::new(move |cancel, waiting| {
+            SerialTransport::reopen(&lasting, baud, cancel, waiting)
+        }))
+    }
+
+    /// The serial ports this machine lists, each with its stable name where it has
+    /// one. It needs no privilege and opens nothing.
+    pub fn serial_ports() -> Result<Vec<PortName>> {
+        pyrographer_core::transport::serial_ports()
+    }
+
+    /// The clock a terminal stamps its lines by, in seconds from now.
+    pub fn clock() -> Clock {
+        let start = std::time::Instant::now();
+        Box::new(move || start.elapsed().as_secs_f64())
     }
 
     /// A loader somebody picked, parsed and ready to upload.
@@ -804,8 +833,8 @@ pub mod blocks {
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_image, ask_for_loader,
-    ask_for_sink, handle_of, list, open, open_android, open_bootrom, open_maskrom, open_serial_at,
-    port_name, same_board,
+    ask_for_sink, clock, handle_of, list, open, open_android, open_bootrom, open_maskrom,
+    open_serial_at, port_name, reopen_serial, same_board, serial_ports,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -1139,6 +1168,25 @@ mod web {
         js_sys::Object::is(one.as_ref(), other.as_ref())
     }
 
+    /// How a terminal opens its port again once the port is lost: in a tab, it
+    /// does not.
+    ///
+    /// A page cannot open a port by name, and whether Web Serial hands back the
+    /// same `SerialPort` object when an adapter returns is **\[UNVERIFIED\]**. A
+    /// lost port ends the session, and the person chooses the port again.
+    pub fn reopen_serial(
+        _port: &PortHandle,
+        _baud: u32,
+    ) -> Option<crate::state::Reopen<WebSerialTransport>> {
+        None
+    }
+
+    /// The clock a terminal stamps its lines by, in seconds, from the page's own
+    /// clock. `Instant::now()` panics in a tab.
+    pub fn clock() -> crate::state::Clock {
+        Box::new(|| js_sys::Date::now() / 1000.0)
+    }
+
     /// An image somebody picked: a `Blob`, read a window at a time.
     ///
     /// This is the second seam. It holds the file rather than a reader, so it can
@@ -1376,8 +1424,9 @@ mod web {
 #[cfg(target_arch = "wasm32")]
 pub use web::{
     PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_board, ask_for_image,
-    ask_for_loader, ask_for_port, ask_for_sink, handle_of, list_permitted, open, open_android,
-    open_bootrom, open_maskrom, open_serial_at, port_name, same_board, same_port,
+    ask_for_loader, ask_for_port, ask_for_sink, clock, handle_of, list_permitted, open,
+    open_android, open_bootrom, open_maskrom, open_serial_at, port_name, reopen_serial, same_board,
+    same_port,
 };
 
 #[cfg(test)]

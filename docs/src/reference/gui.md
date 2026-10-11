@@ -550,6 +550,10 @@ The serial console drives a bootloader prompt over a serial line. Its section is
 line does not announce what is connected, so the **Serial console** section starts closed. The
 serial console is `[UNVERIFIED]` against hardware.
 
+Beside each port field, *Ports* lists the serial ports this machine has. A USB-serial adapter is
+listed with the name udev gives it under `/dev/serial/by-id/`, which says which adapter it is.
+Choosing a port fills the field, and you can still type a path. The list is read when you open it.
+
 ### Watching the console
 
 *Watch the console...* reads what the board prints and sends nothing to it. Enter the text that
@@ -563,6 +567,40 @@ were watching for.
 Patterns match as bytes, so a trailing space is part of the pattern. For a byte you cannot type,
 use an escape from the set [Watching a serial console](cli/serial.md#watching-a-serial-console)
 lists.
+
+### The terminal
+
+*Open a terminal* hands the board's console to you, on the port and at the rate the section names.
+The terminal opens as a pane below the **Serial console** section. You can close that section to
+bring the terminal up the page. A running terminal also appears on the job strip, so you can close
+it from the other tab.
+
+The screen shows what the board prints, drawn as a terminal draws it. A boot menu reads as its
+menu, with its selected entry in reverse. *Hex* shows every byte each way instead, as
+[the wire log](cli/serial.md#seeing-the-wire) lays it out. *Timestamps* starts each line with the
+time it arrived. Turn on *A lone CR starts a line* for a device that ends its lines with a carriage
+return alone.
+
+**The terminal is ungated, and says so in the caution color.** The board receives whatever you
+type or send, `saveenv` included. The pane's rows are these:
+
+- *Type* sends a line, then what Enter sends: CR, unless you choose LF or CR LF.
+- *Keys* sends a key a line cannot type: Enter, Ctrl-C, Esc, Tab and the four arrows. The arrows
+  and Enter drive a boot menu, and Ctrl-C closes one without running an entry.
+- *Line* raises and drops DTR and RTS, and sends a break. A port with no control lines refuses
+  them, and the terminal stays open.
+- *Rate* changes the line's rate, for a far end that changes its own.
+- *File* and *Send by* send a file to a receiver you typed at the prompt, such as U-Boot's
+  `loadx` (XMODEM) or `loady` (YMODEM). Nothing is sent until the receiver asks for the file.
+  *Stop sending* stops the transfer and leaves the terminal open.
+- *Save* writes the transcript, or the wire log, to a file you choose.
+
+When the port goes away, for example when its adapter is unplugged, the terminal waits for it to
+come back and carries on. It waits under the adapter's `/dev/serial/by-id/` name, so an adapter
+that comes back under another node is still found. In the web flasher, a lost port ends the
+terminal, and you choose the port again.
+
+The terminal has run against mainline U-Boot in QEMU. It is `[UNVERIFIED]` against hardware.
 
 ### Driving a U-Boot prompt
 

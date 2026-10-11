@@ -38,8 +38,10 @@ use pyrographer_core::fastboot::{SlotChoice, UnlockVia};
 // session. Only the acquisition differs, and it differs in `platform`: natively a
 // port is a path somebody types, and in a tab it is an object a gesture-bound
 // chooser hands back.
-use crate::state::{ConsoleLine, ConsoleTask};
+use crate::state::{ConsoleLine, ConsoleTask, Enter, NamedKey, Reopen};
 use pyrographer_core::console;
+use pyrographer_core::terminal::Protocol;
+use pyrographer_core::transport::Signal;
 use pyrographer_core::uboot::{Gadget, GadgetDevice};
 
 /// How this build asks somebody to confirm a write.
@@ -358,6 +360,59 @@ impl Default for ConsoleForm {
     }
 }
 
+/// What has been chosen in the terminal's pane.
+///
+/// The terminal shares the console form's port and rate, because it is a third
+/// thing to do with the same port. What is here is the pane's own: what is typed,
+/// how the screen is drawn, and the file a person means to send.
+pub struct TerminalForm {
+    /// The line being typed.
+    pub input: String,
+    /// What Enter sends.
+    pub enter: Enter,
+    /// Whether the transcript shows every byte in hex, as the wire log lays it out,
+    /// in place of the text.
+    pub hex: bool,
+    /// Whether each line starts with the time it arrived.
+    pub stamps: bool,
+    /// Whether a lone carriage return starts a new line, for a far end that ends
+    /// its lines that way.
+    pub cr_new_line: bool,
+    /// The rate a person means to change the line to.
+    pub rate: u32,
+    /// How the file goes.
+    pub protocol: Protocol,
+    /// The file to send, read whole when it was picked.
+    pub file: Option<PickedBlob>,
+    /// What the last save wrote to, to say it worked.
+    pub saved: Option<String>,
+}
+
+impl Default for TerminalForm {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            enter: Enter::Cr,
+            hex: false,
+            stamps: false,
+            cr_new_line: false,
+            rate: pyrographer_core::transport::DEFAULT_BAUD,
+            protocol: Protocol::Ymodem,
+            file: None,
+            saved: None,
+        }
+    }
+}
+
+/// What a terminal's save writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saved {
+    /// The screen, as text.
+    Transcript,
+    /// The wire log: every byte each way, in hex and ASCII.
+    WireLog,
+}
+
 /// Which of a recovery's three files a pick is for.
 ///
 /// What has been picked into the board's firmware section.
@@ -570,6 +625,15 @@ pub enum PendingSerial {
         /// What the session does.
         task: ConsoleTask,
     },
+    /// A terminal.
+    Terminal {
+        /// What the pane calls the port.
+        port: String,
+        /// The rate it opens at.
+        baud: u32,
+        /// How it is opened again once it is lost, where the build can.
+        reopen: Option<Reopen<SerialWire>>,
+    },
 }
 
 impl PendingSerial {
@@ -584,6 +648,7 @@ impl PendingSerial {
                 | crate::state::RomTask::MediatekRamBoot(_),
             ) => "opening the port for a RAM boot",
             PendingSerial::Console { .. } => "opening the port for a console session",
+            PendingSerial::Terminal { .. } => "opening the port for a terminal",
         }
     }
 }
@@ -617,6 +682,12 @@ pub struct App {
     /// What has been typed into the serial console form, in the same flow as
     /// [`recover`](Self::recover).
     pub console: ConsoleForm,
+    /// What has been chosen in the terminal's pane. See [`TerminalForm`].
+    pub terminal: TerminalForm,
+    /// The serial ports this machine listed when somebody last asked, for the port
+    /// rows' lists. Native only: a browser lists no ports for a page.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub serial_ports: Result<Vec<pyrographer_core::transport::PortName>>,
     /// The stages, addresses, and settle time typed into the Ingenic boot-ROM
     /// bootstrap form.
     pub ingenic: IngenicForm,
@@ -700,6 +771,13 @@ pub struct App {
 
     /// Which recovery file the `picking_recovery_file` dialog is filling.
     picking_recovery_which: RecoveryFileKind,
+
+    /// The file a terminal is to send, being picked.
+    picking_terminal_file: Option<Slot<Picked<PickedBlob>>>,
+
+    /// A terminal's transcript or wire log being saved. The answer is the name it
+    /// was saved under, or `None` for a dialog somebody closed.
+    saving_terminal: Option<Slot<Result<Option<String>>>>,
 
     /// A serial port being opened, and the work waiting on the far side of it.
     ///
@@ -817,6 +895,9 @@ impl App {
             author: AuthorForm::default(),
             recover: RecoverForm::default(),
             console: ConsoleForm::default(),
+            terminal: TerminalForm::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            serial_ports: Ok(Vec::new()),
             ingenic: IngenicForm::default(),
             maskrom: MaskromForm::default(),
             android: AndroidForm::default(),
@@ -839,6 +920,8 @@ impl App {
             picking_maskrom_which: MaskromStageKind::Code471,
             picking_recovery_file: None,
             picking_recovery_which: RecoveryFileKind::Agent,
+            picking_terminal_file: None,
+            saving_terminal: None,
             opening_serial: None,
             pending_serial: None,
             #[cfg(target_arch = "wasm32")]
@@ -945,6 +1028,8 @@ impl App {
             // a dialog is off-frame whichever form asked for it.
             || self.picking_recovery_file.is_some()
             || self.ingenic_picking.is_some()
+            || self.picking_terminal_file.is_some()
+            || self.saving_terminal.is_some()
     }
 
     /// Report a failure where the next frame will show it.
@@ -974,6 +1059,8 @@ impl App {
         self.collect_bootstrap(now);
         self.collect_recovery_file();
         self.collect_serial(now);
+        self.collect_terminal_file();
+        self.collect_terminal_saved();
 
         self.collect_ingenic_stage();
         self.collect_ingenic_bootstrap(now);
@@ -2171,6 +2258,26 @@ impl App {
                     None => false,
                 }
             }
+            PendingSerial::Terminal { port, baud, reopen } => {
+                let clock = platform::clock();
+                match self
+                    .session
+                    .start_terminal(serial, port, baud, reopen, clock, now, wake)
+                {
+                    Some(work) => {
+                        self.terminal.rate = baud;
+                        self.terminal.saved = None;
+                        if self.terminal.cr_new_line
+                            && let Some(job) = &self.session.console.terminal
+                        {
+                            job.set_cr_new_line(true);
+                        }
+                        platform::spawn(move || work.run());
+                        true
+                    }
+                    None => false,
+                }
+            }
         };
         if !started {
             self.failed(Error::InvalidRequest(
@@ -2362,10 +2469,15 @@ impl App {
         );
     }
 
-    /// Whether a console session is running, or its port is still being opened.
+    /// Whether a console session or a terminal is running, or its port is still
+    /// being opened. Either holds the console form's port.
     pub fn is_console_busy(&self) -> bool {
         self.session.console.job.is_some()
-            || matches!(self.pending_serial, Some(PendingSerial::Console { .. }))
+            || self.session.console.is_terminal_running()
+            || matches!(
+                self.pending_serial,
+                Some(PendingSerial::Console { .. } | PendingSerial::Terminal { .. })
+            )
     }
 
     /// The serial line the console form names, as a session runs over it.
@@ -2514,6 +2626,193 @@ impl App {
                 task: ConsoleTask::Boot(confirmed),
             },
         );
+    }
+}
+
+/// The terminal's acts: opening it, what its buttons ask for, and saving what it
+/// shows.
+///
+/// They are cross-platform. The port is reached through the same one path every
+/// serial job takes, and only a lost port's reopening differs between the builds.
+impl App {
+    /// Open a terminal on the console form's port, at its rate.
+    ///
+    /// The open runs on a task, as every serial open does, and the terminal starts
+    /// once it answers.
+    pub fn open_terminal(&mut self, _now: f64) {
+        if self.is_console_busy() || self.is_opening_port() {
+            return;
+        }
+        let port = match self.port_handle(PortField::Console) {
+            Ok(port) => port,
+            Err(error) => return self.failed(error),
+        };
+        let name = platform::port_name(&port);
+        let baud = self.console.baud;
+        let reopen = platform::reopen_serial(&port, baud);
+        self.open_port(
+            port,
+            baud,
+            PendingSerial::Terminal {
+                port: name,
+                baud,
+                reopen,
+            },
+        );
+    }
+
+    /// Close the terminal's pane, ending its session if it is still running.
+    pub fn close_terminal(&mut self) {
+        self.session.close_terminal();
+    }
+
+    /// Send what is typed, and what Enter sends, then clear the line.
+    pub fn terminal_send_line(&mut self) {
+        if let Some(job) = &self.session.console.terminal {
+            job.send_line(&self.terminal.input, self.terminal.enter);
+            self.terminal.input.clear();
+        }
+    }
+
+    /// Send a key an input line cannot type.
+    pub fn terminal_key(&mut self, key: NamedKey) {
+        if let Some(job) = &self.session.console.terminal {
+            job.send_key(key, self.terminal.enter);
+        }
+    }
+
+    /// Raise or drop a control line.
+    pub fn terminal_signal(&mut self, signal: Signal, asserted: bool) {
+        if let Some(job) = &self.session.console.terminal {
+            job.set_signal(signal, asserted);
+        }
+    }
+
+    /// Hold the line in break.
+    pub fn terminal_break(&mut self) {
+        if let Some(job) = &self.session.console.terminal {
+            job.send_break();
+        }
+    }
+
+    /// Change the line's rate to the one the pane names.
+    pub fn terminal_rate(&mut self) {
+        if let Some(job) = &self.session.console.terminal {
+            job.set_rate(self.terminal.rate);
+        }
+    }
+
+    /// Choose whether a lone carriage return starts a new line.
+    pub fn terminal_cr_new_line(&mut self, on: bool) {
+        self.terminal.cr_new_line = on;
+        if let Some(job) = &self.session.console.terminal {
+            job.set_cr_new_line(on);
+        }
+    }
+
+    /// Pick the file the terminal sends. It is read whole, as the senders take it.
+    pub fn pick_terminal_file(&mut self) {
+        if self.is_picking() {
+            return;
+        }
+        let slot: Slot<Picked<PickedBlob>> = share(None);
+        self.picking_terminal_file = Some(slot.clone());
+        let wake = self.wake();
+        platform::spawn_answering(
+            "picking a file to send",
+            &slot,
+            wake,
+            platform::ask_for_blob,
+        );
+    }
+
+    /// The file a terminal is to send, once somebody picked it.
+    fn collect_terminal_file(&mut self) {
+        let Some(picked) = self
+            .picking_terminal_file
+            .as_ref()
+            .and_then(|slot| lock(slot).take())
+        else {
+            return;
+        };
+        self.picking_terminal_file = None;
+        match picked {
+            Ok(Some(blob)) => self.terminal.file = Some(blob),
+            Ok(None) => {}
+            Err(error) => self.failed(error),
+        }
+    }
+
+    /// Send the picked file, once its receiver asks for it.
+    pub fn terminal_send_file(&mut self) {
+        let (Some(job), Some(file)) = (&self.session.console.terminal, &self.terminal.file) else {
+            return;
+        };
+        if let Err(error) = job.send_file(
+            file.name.clone(),
+            file.bytes.clone(),
+            self.terminal.protocol,
+        ) {
+            self.failed(error);
+        }
+    }
+
+    /// Stop the file being sent. The terminal stays open.
+    pub fn terminal_stop_file(&mut self) {
+        if let Some(job) = &self.session.console.terminal {
+            job.stop_file();
+        }
+    }
+
+    /// Save the screen's text, or the wire log, to a file somebody chooses.
+    ///
+    /// What is saved is what the terminal holds at the press, taken before the file
+    /// dialog opens, so lines that arrive while somebody chooses are not in it.
+    pub fn save_terminal(&mut self, what: Saved) {
+        if self.is_picking() {
+            return;
+        }
+        let Some(job) = &self.session.console.terminal else {
+            return;
+        };
+        let (text, suggested) = match what {
+            Saved::Transcript => (job.transcript(self.terminal.stamps), "terminal.txt"),
+            Saved::WireLog => (job.wire_log(), "terminal-wire.log"),
+        };
+        let slot: Slot<Result<Option<String>>> = share(None);
+        self.saving_terminal = Some(slot.clone());
+        let wake = self.wake();
+        platform::spawn_answering("saving the terminal", &slot, wake, move || async move {
+            let Some(mut sink) = platform::ask_for_sink(suggested.to_string()).await? else {
+                return Ok(None);
+            };
+            sink.writer.write_all(text.as_bytes()).await?;
+            sink.writer.flush().await?;
+            Ok(Some(sink.name))
+        });
+    }
+
+    /// What a save came to.
+    fn collect_terminal_saved(&mut self) {
+        let Some(saved) = self
+            .saving_terminal
+            .as_ref()
+            .and_then(|slot| lock(slot).take())
+        else {
+            return;
+        };
+        self.saving_terminal = None;
+        match saved {
+            Ok(Some(name)) => self.terminal.saved = Some(name),
+            Ok(None) => {}
+            Err(error) => self.failed(error),
+        }
+    }
+
+    /// List this machine's serial ports again, for the port rows' lists.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn list_serial_ports(&mut self) {
+        self.serial_ports = platform::serial_ports();
     }
 }
 

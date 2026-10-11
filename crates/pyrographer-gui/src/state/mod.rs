@@ -17,8 +17,12 @@
 
 mod android;
 mod job;
+mod terminal;
 
 pub use android::{AndroidJob, AndroidReport, AndroidTask, AndroidWork};
+pub use terminal::{
+    Clock, Enter, NamedKey, Reopen, Stage, Status, TerminalJob, TerminalWork, Transfer, WIRE_LINES,
+};
 
 pub use job::{
     Aim, BootstrapJob, BootstrapWork, ConsoleJob, ConsoleReport, ConsoleTask, ConsoleWork, Ended,
@@ -806,13 +810,25 @@ pub struct Console {
     /// What the last finished session said, kept on screen after its job is gone.
     /// A console's answer is its transcript, so it outlives the job that read it.
     pub transcript: String,
+    /// The terminal, running or ended. An ended one is kept until it is closed, so
+    /// what the board said stays on screen.
+    pub terminal: Option<TerminalJob>,
 }
 
 impl Console {
-    /// Whether the console flow has anything in it: a plan waiting, a session
-    /// running, or a transcript worth keeping on screen.
+    /// Whether the console section has anything in it that must stay on screen: a
+    /// plan waiting, a session running, or a transcript worth keeping.
+    ///
+    /// A terminal is not in that list. Its pane is drawn below the section rather
+    /// than inside it, so the section can be shut while a terminal runs, which
+    /// brings the terminal up the page.
     pub fn is_active(&self) -> bool {
         self.pending.is_some() || self.job.is_some() || !self.transcript.is_empty()
+    }
+
+    /// Whether a terminal is running, and holds the port.
+    pub fn is_terminal_running(&self) -> bool {
+        self.terminal.as_ref().is_some_and(TerminalJob::is_running)
     }
 
     /// Throw away the transcript the last session left.
@@ -971,6 +987,7 @@ impl<T: Transport> Session<T> {
             || self.android.is_some()
             || self.recovery.job.is_some()
             || self.console.job.is_some()
+            || self.console.is_terminal_running()
     }
 
     /// Whether to scan the bus at this frame.
@@ -1385,6 +1402,37 @@ impl<T: Transport> Session<T> {
             ConsoleWork::new(serial, line.prompt.clone(), line.reads, task, now, wake);
         self.console.job = Some(job);
         Some(work)
+    }
+
+    /// Start a terminal over an opened serial port.
+    ///
+    /// `None` when a console session or another terminal holds the port, and the
+    /// transport it was handed is then dropped, closing the port. An ended terminal
+    /// still on screen is replaced, and its screen with it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_terminal<S: Serial + 'static>(
+        &mut self,
+        serial: S,
+        port: String,
+        baud: u32,
+        reopen: Option<Reopen<S>>,
+        clock: Clock,
+        now: f64,
+        wake: Wake,
+    ) -> Option<TerminalWork<S>> {
+        if self.console.job.is_some() || self.console.is_terminal_running() {
+            return None;
+        }
+        let (work, job) = TerminalWork::new(serial, port, baud, reopen, clock, now, wake);
+        self.console.terminal = Some(job);
+        Some(work)
+    }
+
+    /// Close the terminal's pane, stopping its session if it is still running.
+    pub fn close_terminal(&mut self) {
+        if let Some(job) = self.console.terminal.take() {
+            job.cancel();
+        }
     }
 
     /// Take back a finished console session, if it has finished.

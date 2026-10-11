@@ -42,8 +42,12 @@ use pyrographer_core::adb::PackageDevices;
 use pyrographer_core::codec::fastboot::Variables;
 use pyrographer_core::fastboot::{self, RebootTarget, UnlockVia};
 
-use crate::app::{PortField, RecoveryFileKind, SerialRom};
+use crate::app::{PortField, RecoveryFileKind, Saved, SerialRom};
+use crate::state::{Enter, NamedKey, Stage, TerminalJob};
+use pyrographer_core::codec::screen::Span;
 use pyrographer_core::codec::splhdr::Origin;
+use pyrographer_core::terminal::Protocol;
+use pyrographer_core::transport::Signal;
 
 use crate::app::{IngenicStageKind, MaskromStageKind};
 
@@ -798,6 +802,14 @@ fn job_strip(app: &mut App, ui: &mut egui::Ui) {
                     job.cancel();
                 });
             }
+            if let Some(job) = &app.session.console.terminal
+                && job.is_running()
+            {
+                let label = format!("Terminal on {}", job.port);
+                running_row(ui, Tab::Serial, &label, None, job.is_canceling(), || {
+                    job.cancel();
+                });
+            }
 
             ui.add_space(2.0);
         });
@@ -973,6 +985,13 @@ fn serial_tab(app: &mut App, ui: &mut egui::Ui) {
     // dangerous one stops being read.
     if app.session.console.pending.is_some() {
         boot_plan(app, ui);
+        ui.add_space(8.0);
+    }
+
+    // The terminal, running or ended. An ended one keeps what the board said on
+    // screen until it is closed.
+    if app.session.console.terminal.is_some() {
+        terminal_pane(app, ui);
         ui.add_space(8.0);
     }
 
@@ -4123,20 +4142,70 @@ fn recovery_entry(app: &mut App, ui: &mut egui::Ui) {
 /// therefore a button that opens a chooser, and a line saying what came back.
 /// Everything after this row (the target, the files, the plan and the transcript)
 /// is drawn the same in both builds.
+///
+/// Beside the field is the list of ports this machine has, each with the stable
+/// name udev gives a USB-serial adapter where it has one. Choosing one fills the
+/// field with its path, and typing a path stays. The list is read when it is
+/// opened, never polled.
 #[cfg(not(target_arch = "wasm32"))]
 fn port_field(app: &mut App, ui: &mut egui::Ui, column: Column, which: PortField, name: &str) {
+    let mut chosen: Option<String> = None;
+    let mut relist = false;
     let port = match which {
         PortField::Recovery => &mut app.recover.port,
         PortField::Console => &mut app.console.port,
     };
+    let ports = &app.serial_ports;
     column.field(ui, "Port", |ui| {
-        ui.add(
-            egui::TextEdit::singleline(port)
-                .hint_text("/dev/ttyUSB0")
-                .desired_width(FIELD_WIDTH),
-        )
-        .named(name)
+        let field = ui
+            .add(
+                egui::TextEdit::singleline(port)
+                    .hint_text("/dev/ttyUSB0")
+                    .desired_width(FIELD_WIDTH),
+            )
+            .named(name);
+        let menu = ui.menu_button("Ports", |ui| match ports {
+            Ok(listed) if listed.is_empty() => {
+                ui.weak("This machine lists no serial ports.");
+            }
+            Ok(listed) => {
+                for listed in listed {
+                    let label = match &listed.by_id {
+                        Some(by_id) => format!(
+                            "{}  {}",
+                            listed.path,
+                            by_id.rsplit('/').next().unwrap_or(by_id)
+                        ),
+                        None => listed.path.clone(),
+                    };
+                    if ui.button(label).clicked() {
+                        chosen = Some(listed.path.clone());
+                        ui.close();
+                    }
+                }
+            }
+            Err(error) => {
+                ui.weak(error.to_string());
+            }
+        });
+        relist = menu
+            .response
+            .named(match which {
+                PortField::Recovery => "Ports on this machine, for the BootROM's port",
+                PortField::Console => "Ports on this machine, for the console's port",
+            })
+            .clicked();
+        field
     });
+    if let Some(path) = chosen {
+        match which {
+            PortField::Recovery => app.recover.port = path,
+            PortField::Console => app.console.port = path,
+        }
+    }
+    if relist {
+        app.list_serial_ports();
+    }
 }
 
 /// The port row, in a tab: a chooser and what it gave back.
@@ -4636,8 +4705,9 @@ fn console_section(app: &mut App, ui: &mut egui::Ui) {
     prose(
         ui,
         "A bootloader prompt is the last stage before an operating system. pyrographer can watch \
-         what a board prints, start a gadget so its flash appears on USB, or change where it \
-         boots from for one boot. pyrographer does not drive a login prompt.",
+         what a board prints, hand its console to you as a terminal, start a gadget so its flash \
+         appears on USB, or change where it boots from for one boot. pyrographer does not drive a \
+         login prompt.",
     );
 
     let busy = app.is_console_busy();
@@ -4685,7 +4755,34 @@ fn console_section(app: &mut App, ui: &mut egui::Ui) {
         );
 
     console_watch(app, ui, column, busy);
+    console_terminal(app, ui, column, busy);
     console_uboot(app, ui, column, busy);
+}
+
+/// The terminal's part of the console section: the button that opens one.
+///
+/// The terminal itself is a pane of its own below the section, because it stays on
+/// screen for as long as a person keeps it open.
+fn console_terminal(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
+    ui.add_space(6.0);
+    heading(ui, "Terminal", Level::Part);
+    prose(
+        ui,
+        "Type at the board's console yourself, as a terminal program does. What the board prints \
+         is drawn as a terminal draws it, so a boot menu reads as its menu.",
+    );
+    let has_port = !app.console.port.trim().is_empty();
+    let open = column.under(ui, |ui| {
+        ui.add_enabled(!busy && has_port, egui::Button::new("Open a terminal"))
+            .explain_disabled(
+                "Name the port first. A terminal, a watch and a U-Boot action each hold the port, \
+                 so one runs at a time.",
+            )
+    });
+    if open.clicked() {
+        let now = app.now();
+        app.open_terminal(now);
+    }
 }
 
 /// The passive watch: the cheapest thing here, and the one that covers the most
@@ -5027,6 +5124,460 @@ fn transcript_box(ui: &mut egui::Ui, transcript: &str) {
         .show(ui, |ui| {
             ui.monospace(transcript);
         });
+}
+
+/// What a terminal's buttons ask for, gathered while the pane is drawn and done
+/// after. The pane is drawn from a borrow of the terminal, and each act needs the
+/// whole app.
+enum TerminalAct {
+    Close,
+    SendLine,
+    Key(NamedKey),
+    Signal(Signal, bool),
+    Break,
+    Rate,
+    CrNewLine(bool),
+    Clear,
+    PickFile,
+    ForgetFile,
+    SendFile,
+    StopFile,
+    Save(Saved),
+}
+
+/// Every label the terminal pane's column holds.
+const TERMINAL_LABELS: [&str; 8] = [
+    "View", "Type", "Keys", "Line", "Rate", "File", "Send by", "Save",
+];
+
+/// How tall the terminal's screen is, in points: about twenty lines.
+const TERMINAL_HEIGHT: f32 = 320.0;
+
+/// The terminal: what the board says, and what a person sends it.
+///
+/// The screen is the session's [`Screen`](pyrographer_core::codec::screen::Screen),
+/// so a boot menu reads as its menu with the selected entry in reverse, or the wire
+/// log in hex. Only the rows in view are laid out, because a session can hold ten
+/// thousand lines and is redrawn as fast as the board prints.
+///
+/// **It is ungated**, and says so in the words the U-Boot command row uses.
+fn terminal_pane(app: &mut App, ui: &mut egui::Ui) {
+    let Some(job) = &app.session.console.terminal else {
+        return;
+    };
+    let status = job.status();
+    let running = job.is_running();
+    let ending = job.ending();
+    let port = job.port.clone();
+    let quiet = job.bytes_seen() == 0;
+    // A request made while the port is gone would wait for it, and go out to the
+    // board when it came back, long after it was asked for.
+    let live = running && status.lost.is_none();
+    let picking = app.is_picking();
+    let mut acts: Vec<TerminalAct> = Vec::new();
+
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            heading(ui, format!("Terminal on {port}"), Level::Part);
+            if ui
+                .button("Close")
+                .named(format!("Close the terminal on {port}"))
+                .clicked()
+            {
+                acts.push(TerminalAct::Close);
+            }
+        });
+        match (&ending, &status.lost) {
+            (Some(Ok(())), _) => {
+                ui.weak("Closed.");
+            }
+            (Some(Err(why)), _) => {
+                prose(ui, format!("The terminal stopped: {why}"));
+            }
+            (None, Some(why)) => {
+                prose(
+                    ui,
+                    format!(
+                        "The port is gone. pyrographer is waiting for it to come back, and \
+                         carries on when it does. {why}"
+                    ),
+                );
+            }
+            (None, None) => {
+                ui.weak(format!("Open at {} baud.", status.baud));
+            }
+        }
+
+        let column = Column::fit(ui, &TERMINAL_LABELS);
+        column.row(ui, "View", |ui| {
+            ui.radio_value(&mut app.terminal.hex, false, "Text");
+            ui.radio_value(&mut app.terminal.hex, true, "Hex");
+            ui.checkbox(&mut app.terminal.stamps, "Timestamps");
+            let mut cr = app.terminal.cr_new_line;
+            if ui
+                .checkbox(&mut cr, "A lone CR starts a line")
+                .explain(
+                    "For a far end that ends its lines with a carriage return alone. Without \
+                     this, each line is drawn over the one before.",
+                )
+                .changed()
+            {
+                acts.push(TerminalAct::CrNewLine(cr));
+            }
+            if ui
+                .button("Clear")
+                .named("Clear the terminal's screen")
+                .clicked()
+            {
+                acts.push(TerminalAct::Clear);
+            }
+        });
+
+        if running && quiet && !app.terminal.hex {
+            ui.weak("No output yet. If the board is off, power it on.");
+        }
+        terminal_screen(job, app.terminal.hex, app.terminal.stamps, ui);
+
+        let typed = column.field(ui, "Type", |ui| {
+            let field = ui.add_enabled(
+                live,
+                egui::TextEdit::singleline(&mut app.terminal.input)
+                    .hint_text("printenv")
+                    .desired_width(FIELD_WIDTH * 1.5),
+            );
+            if ui
+                .add_enabled(live, egui::Button::new("Send"))
+                .named("Send the typed line")
+                .clicked()
+            {
+                acts.push(TerminalAct::SendLine);
+            }
+            egui::ComboBox::from_id_salt("terminal enter")
+                .selected_text(format!("Enter sends {}", app.terminal.enter.name()))
+                .show_ui(ui, |ui| {
+                    for enter in Enter::ALL {
+                        ui.selectable_value(&mut app.terminal.enter, enter, enter.name());
+                    }
+                })
+                .response
+                .named("What Enter sends")
+                .explain("CR is what U-Boot and StarFive's recovery agent read.");
+            field
+        });
+        if typed.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) && live {
+            acts.push(TerminalAct::SendLine);
+            typed.request_focus();
+        }
+
+        column.row(ui, "Keys", |ui| {
+            for key in NamedKey::ALL {
+                if ui
+                    .add_enabled(live, egui::Button::new(key.label()))
+                    .named(format!("Send {} to the board", key.label()))
+                    .clicked()
+                {
+                    acts.push(TerminalAct::Key(key));
+                }
+            }
+        });
+
+        column.row(ui, "Line", |ui| {
+            for (signal, state) in [(Signal::Dtr, status.dtr), (Signal::Rts, status.rts)] {
+                ui.label(signal.to_string());
+                if ui
+                    .add_enabled(live, egui::Button::new("Raise"))
+                    .named(format!("Raise {signal}"))
+                    .clicked()
+                {
+                    acts.push(TerminalAct::Signal(signal, true));
+                }
+                if ui
+                    .add_enabled(live, egui::Button::new("Drop"))
+                    .named(format!("Drop {signal}"))
+                    .clicked()
+                {
+                    acts.push(TerminalAct::Signal(signal, false));
+                }
+                ui.weak(match state {
+                    None => "as opened",
+                    Some(true) => "raised",
+                    Some(false) => "dropped",
+                });
+            }
+            if ui
+                .add_enabled(live, egui::Button::new("Send break"))
+                .explain("Holds the line in break for 250 ms.")
+                .clicked()
+            {
+                acts.push(TerminalAct::Break);
+            }
+        });
+        column.under(ui, |ui| {
+            prose(
+                ui,
+                "Opening a port on Linux and macOS raises DTR and RTS, and a board wired for \
+                 auto-reset, as most ESP32 and Arduino-style boards are, resets when they move.",
+            );
+        });
+
+        column.field(ui, "Rate", |ui| {
+            let field = ui.add_enabled(
+                live,
+                egui::DragValue::new(&mut app.terminal.rate)
+                    .speed(100.0)
+                    .range(300..=4_000_000),
+            );
+            if ui
+                .add_enabled(
+                    live && app.terminal.rate != status.baud,
+                    egui::Button::new("Set rate"),
+                )
+                .explain_disabled("The line already runs at this rate.")
+                .clicked()
+            {
+                acts.push(TerminalAct::Rate);
+            }
+            field
+        });
+
+        let chosen = app
+            .terminal
+            .file
+            .as_ref()
+            .map(|file| (file.name.clone(), file.bytes.len() as u64));
+        let pressed = file_row(
+            ui,
+            column,
+            "File",
+            "the file the terminal sends",
+            chosen,
+            picking,
+            "for a receiver typed at the prompt, such as U-Boot's loadx or loady",
+        );
+        if pressed.choose {
+            acts.push(TerminalAct::PickFile);
+        }
+        if pressed.forget {
+            acts.push(TerminalAct::ForgetFile);
+        }
+
+        column.field(ui, "Send by", |ui| {
+            let protocol = egui::ComboBox::from_id_salt("terminal protocol")
+                .selected_text(app.terminal.protocol.to_string())
+                .show_ui(ui, |ui| {
+                    for protocol in [Protocol::Xmodem, Protocol::Ymodem] {
+                        ui.selectable_value(
+                            &mut app.terminal.protocol,
+                            protocol,
+                            protocol.to_string(),
+                        );
+                    }
+                })
+                .response
+                .explain("loadx receives by XMODEM, and loady by YMODEM.");
+            match &status.transfer {
+                None => {
+                    if ui
+                        .add_enabled(
+                            live && app.terminal.file.is_some(),
+                            egui::Button::new("Send file"),
+                        )
+                        .explain_disabled("Choose a file first, with the terminal open.")
+                        .clicked()
+                    {
+                        acts.push(TerminalAct::SendFile);
+                    }
+                }
+                Some(transfer) => {
+                    if ui
+                        .button("Stop sending")
+                        .named(format!("Stop sending {}", transfer.name))
+                        .clicked()
+                    {
+                        acts.push(TerminalAct::StopFile);
+                    }
+                }
+            }
+            protocol
+        });
+        if let Some(transfer) = &status.transfer {
+            column.under(ui, |ui| match transfer.stage {
+                Stage::Queued => {
+                    ui.weak(format!(
+                        "{} goes once the requests before it are done.",
+                        transfer.name
+                    ));
+                }
+                Stage::Waiting => {
+                    prose(
+                        ui,
+                        format!(
+                            "Waiting for the receiver to ask for {} by {}. Type U-Boot's {} at \
+                             the prompt first, if you have not.",
+                            transfer.name,
+                            transfer.protocol,
+                            match transfer.protocol {
+                                Protocol::Xmodem => "loadx",
+                                Protocol::Ymodem => "loady",
+                            }
+                        ),
+                    );
+                }
+                Stage::Sending(progress) => {
+                    let (done, total) = match progress {
+                        Some(Progress::Advanced {
+                            done_bytes,
+                            total_bytes,
+                        }) => (done_bytes, total_bytes),
+                        Some(Progress::Started { total_bytes }) => (0, total_bytes),
+                        Some(Progress::Finished { done_bytes }) => (done_bytes, done_bytes),
+                        None => (0, 0),
+                    };
+                    let fraction = if total == 0 {
+                        0.0
+                    } else {
+                        done as f32 / total as f32
+                    };
+                    ui.add(egui::ProgressBar::new(fraction).text(format!(
+                        "{} of {}",
+                        human_bytes(done),
+                        human_bytes(total)
+                    )));
+                }
+            });
+        }
+        if !status.steps.is_empty() {
+            column.under(ui, |ui| {
+                ui.weak("The transfer, step by step:");
+                transcript_box(ui, &status.steps.join("\n"));
+            });
+        }
+
+        column.row(ui, "Save", |ui| {
+            if ui
+                .add_enabled(!picking, egui::Button::new("Save transcript..."))
+                .explain("Saves the text on the screen, with the timestamps if they are shown.")
+                .clicked()
+            {
+                acts.push(TerminalAct::Save(Saved::Transcript));
+            }
+            if ui
+                .add_enabled(!picking, egui::Button::new("Save wire log..."))
+                .explain("Saves every byte each way, in hex and ASCII, with the time it crossed.")
+                .clicked()
+            {
+                acts.push(TerminalAct::Save(Saved::WireLog));
+            }
+            if let Some(name) = &app.terminal.saved {
+                ui.weak(format!("Saved as {name}."));
+            }
+        });
+
+        // What the person's last requests came to, newest last.
+        if !status.notes.is_empty() {
+            column.under(ui, |ui| {
+                for note in status.notes.iter().rev().take(3).rev() {
+                    ui.weak(note);
+                }
+            });
+        }
+
+        column.under(ui, |ui| {
+            guard(
+                ui,
+                "This is ungated. The board receives whatever you type or send, saveenv \
+                 included, with no plan and no confirmation.",
+            );
+        });
+    });
+
+    for act in acts {
+        match act {
+            TerminalAct::Close => app.close_terminal(),
+            TerminalAct::SendLine => app.terminal_send_line(),
+            TerminalAct::Key(key) => app.terminal_key(key),
+            TerminalAct::Signal(signal, asserted) => app.terminal_signal(signal, asserted),
+            TerminalAct::Break => app.terminal_break(),
+            TerminalAct::Rate => app.terminal_rate(),
+            TerminalAct::CrNewLine(on) => app.terminal_cr_new_line(on),
+            TerminalAct::Clear => {
+                if let Some(job) = &app.session.console.terminal {
+                    job.clear();
+                }
+            }
+            TerminalAct::PickFile => app.pick_terminal_file(),
+            TerminalAct::ForgetFile => app.terminal.file = None,
+            TerminalAct::SendFile => app.terminal_send_file(),
+            TerminalAct::StopFile => app.terminal_stop_file(),
+            TerminalAct::Save(what) => app.save_terminal(what),
+        }
+    }
+}
+
+/// The terminal's screen: the text through the screen codec, or the wire log.
+///
+/// Only the rows in view are laid out. A line does not wrap, as a terminal's line
+/// does not, and the area scrolls sideways for a long one. It follows the end
+/// while it is scrolled to the end.
+fn terminal_screen(job: &TerminalJob, hex: bool, stamps: bool, ui: &mut egui::Ui) {
+    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+    let rows = if hex {
+        job.wire_count()
+    } else {
+        job.line_count()
+    };
+    // The rows sit as close as a terminal's do. The page's spacing between
+    // controls would double the screen's height and halve what it shows.
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::both()
+            .id_salt("terminal screen")
+            .max_height(TERMINAL_HEIGHT)
+            .auto_shrink([false, true])
+            .stick_to_bottom(true)
+            .show_rows(ui, row_height, rows, |ui, range| {
+                if hex {
+                    for line in job.wire_lines(range) {
+                        ui.add(egui::Label::new(egui::RichText::new(line).monospace()).extend());
+                    }
+                } else {
+                    for (stamp, spans) in job.lines(range, stamps) {
+                        let laid = terminal_line(ui, &stamp, &spans);
+                        ui.add(egui::Label::new(laid).extend());
+                    }
+                }
+            });
+    });
+}
+
+/// One line of the terminal's screen, laid out: its time in the weak color, then
+/// its runs, with a run in reverse video drawn in the text color's own reverse.
+fn terminal_line(ui: &egui::Ui, stamp: &str, spans: &[Span]) -> egui::text::LayoutJob {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let text = ui.visuals().text_color();
+    let ground = ui.visuals().panel_fill;
+    let mut laid = egui::text::LayoutJob::default();
+    if !stamp.is_empty() {
+        laid.append(
+            stamp,
+            0.0,
+            egui::TextFormat::simple(font.clone(), ui.visuals().weak_text_color()),
+        );
+    }
+    for span in spans {
+        let format = if span.reverse {
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: ground,
+                background: text,
+                ..Default::default()
+            }
+        } else {
+            egui::TextFormat::simple(font.clone(), text)
+        };
+        laid.append(&span.text, 0.0, format);
+    }
+    laid
 }
 
 /// What the last job produced, or what went wrong.
@@ -7343,6 +7894,104 @@ mod tests {
         App::new(egui::Context::default())
     }
 
+    /// Give `app` a running terminal on `/dev/ttyUSB0`, whose screen holds a boot
+    /// log and OpenWrt's BPI-R3 boot menu, drawn with its control sequences.
+    ///
+    /// No session runs, so the terminal stays running for as long as the test
+    /// holds it, with every control live.
+    fn with_a_terminal(app: &mut App) {
+        let work = app
+            .session
+            .start_terminal(
+                pyrographer_core::transport::testing::ScriptedSerial::new(vec![]),
+                "/dev/ttyUSB0".to_string(),
+                115_200,
+                None,
+                Box::new(|| 0.0),
+                0.0,
+                Box::new(|| {}),
+            )
+            .expect("nothing holds the port");
+        drop(work);
+        let job = app.session.console.terminal.as_ref().unwrap();
+        job.received_for_test(
+            b"U-Boot 2025.10\r\n\x1b[2J\x1b[2;3H( ( ( OpenWrt ) ) )\x1b[4;7H\x1b[7m1. Run default boot \
+              command.\x1b[0m\x1b[5;7H  2. Boot system via TFTP.\x1b[7;3HHit any key to stop \
+              autoboot: 3 ",
+        );
+    }
+
+    /// A terminal draws what the board said as a terminal would: a boot menu as its
+    /// menu, its selected entry in reverse, and no escape code on the screen. It
+    /// says it is ungated, and the job strip names it.
+    #[test]
+    fn a_terminal_draws_a_boot_menu_as_its_menu_and_says_it_is_ungated() {
+        let mut app = an_app();
+        with_a_terminal(&mut app);
+        let words = words_on(&mut app, Tab::Serial);
+        assert!(words.contains("Terminal on /dev/ttyUSB0"), "{words}");
+        assert!(words.contains("( ( ( OpenWrt ) ) )"), "{words}");
+        assert!(words.contains("1. Run default boot command."), "{words}");
+        assert!(
+            !words.contains('\u{1b}'),
+            "an escape code reached the screen"
+        );
+        assert!(words.contains("This is ungated."), "{words}");
+
+        // The selected entry is laid out on a background of its own.
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 4000.0),
+            )),
+            ..Default::default()
+        };
+        let mut first = ctx.run_ui(input.clone(), |ui| draw(&mut app, ui));
+        first.textures_delta.clear();
+        let mut output = ctx.run_ui(input, |ui| draw(&mut app, ui));
+        output.textures_delta.clear();
+        fn reversed(shape: &egui::Shape, found: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    for section in &text.galley.job.sections {
+                        if section.format.background != egui::Color32::TRANSPARENT {
+                            let range = section.byte_range.start.0..section.byte_range.end.0;
+                            found.push(text.galley.job.text[range].to_string());
+                        }
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        reversed(shape, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            reversed(&clipped.shape, &mut found);
+        }
+        assert_eq!(found, ["1. Run default boot command."]);
+    }
+
+    /// The console section offers a terminal on the port it names, and the job strip
+    /// carries a running one, so it can be closed from the other tab.
+    #[test]
+    fn a_running_terminal_is_offered_and_shown_on_the_job_strip() {
+        let mut app = an_app();
+        app.show_console = true;
+        let words = words_on(&mut app, Tab::Serial);
+        assert!(words.contains("Open a terminal"), "{words}");
+
+        with_a_terminal(&mut app);
+        let words = words_on(&mut app, Tab::Flash);
+        assert!(words.contains("Terminal on /dev/ttyUSB0"), "{words}");
+        assert!(words.contains("(Serial)"), "{words}");
+    }
+
     /// A disk, as a listing would report one: not the running system, not
     /// mounted, and therefore openable.
     fn a_disk(node: &str, bytes: u64) -> BlockDevice {
@@ -9175,6 +9824,7 @@ mod tests {
         app.show_recovery = true;
         app.show_console = true;
         app.console.show_uboot = true;
+        with_a_terminal(&mut app);
         app.author.show = true;
         app.show_table_tools = true;
         app.show_firmware_tools = true;
@@ -9418,20 +10068,29 @@ mod tests {
         app.author.show = true;
         app.show_table_tools = true;
         app.show_firmware_tools = true;
+        with_a_terminal(&mut app);
 
-        let targets = aimed_at(&tree(|ui| draw(&mut app, ui)));
-        assert!(
-            targets.len() > 20,
-            "the surface under test should be a dense one, not an empty screen: {} targets",
-            targets.len()
-        );
+        // Each tab, because a person meets one at a time and a tab draws only its
+        // own controls.
+        for tab in Tab::ALL {
+            app.tab = tab;
+            let targets = aimed_at(&tree(|ui| draw(&mut app, ui)));
+            assert!(
+                targets.len() > 20,
+                "the surface under test should be a dense one, not an empty screen: {} targets \
+                 on {}",
+                targets.len(),
+                tab.name()
+            );
 
-        let failures = crowded_targets(&targets);
-        assert!(
-            failures.is_empty(),
-            "targets under 24 px must keep their spacing exception:\n  {}",
-            failures.join("\n  ")
-        );
+            let failures = crowded_targets(&targets);
+            assert!(
+                failures.is_empty(),
+                "targets under 24 px must keep their spacing exception, on {}:\n  {}",
+                tab.name(),
+                failures.join("\n  ")
+            );
+        }
     }
 
     /// The criterion, proven against a layout built to fail it.
@@ -9733,6 +10392,7 @@ mod tests {
         app.session.disks.show = true;
         app.show_recovery = true;
         app.show_console = true;
+        with_a_terminal(&mut app);
 
         let drawn: Vec<String> = {
             let tree = tree(|ui| draw(&mut app, ui));
@@ -10046,6 +10706,7 @@ mod tests {
         serial.show_recovery = true;
         serial.show_console = true;
         serial.console.show_uboot = true;
+        with_a_terminal(&mut serial);
         serial.session.console.pending = Some(crate::state::BootPending {
             plan: pyrographer_core::uboot::BootPlan {
                 current: Some("mmc1 usb0".to_string()),

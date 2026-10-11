@@ -564,5 +564,5 @@ command for the same port.
 
 It is `[UNVERIFIED]` against hardware.
 
-The window has the same console flow, as [The serial console](../gui.md#the-serial-console)
-describes.
+The window has the same console flow, and a terminal of its own, as
+[The serial console](../gui.md#the-serial-console) describes.
