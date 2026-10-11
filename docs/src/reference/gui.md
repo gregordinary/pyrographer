@@ -53,7 +53,8 @@ headings, so a screen reader can move from one to the next.
 
 ## Choosing a board
 
-The list shows every Rockchip and Ingenic board in a boot or recovery mode. While no job is
+The list shows every Rockchip and Ingenic board in a boot or recovery mode, and every Android
+device in fastboot or ADB. While no job is
 running, the window rescans the bus, so a board you plug in appears. Boards pyrographer cannot
 drive are listed too. Each row shows the board's mode:
 
@@ -64,6 +65,8 @@ drive are listed too. Each row shows the board's mode:
 | `mass storage` | The board re-enumerated as a USB mass-storage device, and the host operating system owns it as a disk. Open it from [Disks](#disks). |
 | `boot ROM` | An Ingenic device is running its USB boot ROM, which has no flash commands. [Bootstrap it](#bootstrapping-an-ingenic-board) to DFU first. |
 | `DFU` | An Ingenic device is running a DFU-capable U-Boot. Its flash is reachable as named alt-settings. |
+| `fastboot` | An Android device's bootloader, or fastbootd, is serving fastboot. It writes named partitions and reads none back, so it offers no *Open*. |
+| `ADB` | An Android device is serving ADB: a running phone, a recovery, or recovery's sideload. It reaches no flash, so it offers no *Open*. |
 
 If the list is empty, it says so. If you have not opened **Disks** yet, it also points you there. A
 card reader is listed under **Disks**, not in the board list.

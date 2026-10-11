@@ -1,17 +1,18 @@
-//! A serial line that reports every byte crossing it.
+//! A serial line or a USB device that reports every byte crossing it.
 //!
 //! [`Wiretap`] wraps any [`Serial`] and reports each read, each write and each
-//! change of rate to a sink, as a [`Wire`]. A front-end stamps each event and
-//! writes it out with [`codec::wire::render`](crate::codec::wire::render), and that
-//! is the wire log. It is how a protocol is watched from the outside: what
-//! pyrographer sent, and what came back, in order.
+//! change of rate to a sink, as a [`Wire`]. It wraps any [`Transport`] too, and
+//! reports each bulk read and bulk write. A front-end stamps each event and writes
+//! it out with [`codec::wire::render`](crate::codec::wire::render), and that is the
+//! wire log. It is how a protocol is watched from the outside: what pyrographer
+//! sent, and what came back, in order.
 //!
-//! The adapter is portable, so the browser's line can be tapped as the native one
-//! is, and so can a scripted line in a test.
+//! The adapter is portable. The browser's line and device can be tapped as the
+//! native ones are, and so can a scripted one in a test.
 
 use std::time::Duration;
 
-use super::Serial;
+use super::{Control, Serial, Transport};
 use crate::Result;
 use crate::codec::wire::Wire;
 
@@ -21,12 +22,18 @@ use crate::codec::wire::Wire;
 /// [`ProgressSink`](crate::progress::ProgressSink).
 pub type WireSink<'a> = &'a mut dyn FnMut(Wire<'_>);
 
-/// A serial line that reports every byte crossing it.
+/// A serial line or a USB device that reports every byte crossing it.
 ///
 /// A write is reported once it has gone out, so a failed write is not logged as
 /// sent. A read is reported with the bytes it brought, and a read that timed out
 /// brought none and is not reported. A change of rate is reported once it has
 /// taken effect.
+///
+/// Over a [`Transport`], the bulk pipe is what is reported. Control transfers and
+/// the selection of an alt-setting pass through to the device unreported. A
+/// [`Wire`] has no way to show a SETUP packet, and the protocols watched this way
+/// speak over the bulk pipe. A zero-length packet a transport adds to mark the end
+/// of a write is beneath this seam, and is not reported either.
 pub struct Wiretap<'a, S> {
     line: S,
     sink: WireSink<'a>,
@@ -70,10 +77,34 @@ impl<S: Serial> Serial for Wiretap<'_, S> {
     }
 }
 
+impl<T: Transport> Transport for Wiretap<'_, T> {
+    async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>> {
+        self.line.control(req).await
+    }
+
+    async fn write_bulk(&mut self, data: &[u8]) -> Result<()> {
+        self.line.write_bulk(data).await?;
+        (self.sink)(Wire::Sent(data));
+        Ok(())
+    }
+
+    async fn read_bulk(&mut self, len: usize) -> Result<Vec<u8>> {
+        let bytes = self.line.read_bulk(len).await?;
+        (self.sink)(Wire::Received(&bytes));
+        Ok(bytes)
+    }
+
+    // Forwarded rather than left to the default, because the browser's transport
+    // replaces the default request with a call of its own.
+    async fn select_alt_setting(&mut self, interface: u16, alt: u8) -> Result<()> {
+        self.line.select_alt_setting(interface, alt).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::testing::{ScriptedSerial, SerialStep};
+    use crate::transport::testing::{ScriptedSerial, ScriptedTransport, SerialStep, Step};
 
     /// What a tapped line reported, in order, as owned values.
     #[derive(Debug, PartialEq, Eq)]
@@ -125,6 +156,55 @@ mod tests {
                 Seen::Received(b"PT>\r\n=> ".to_vec()),
                 Seen::Rate(921_600),
                 Seen::Sent(b"loady\r".to_vec()),
+            ]
+        );
+    }
+
+    /// Over a USB device, the tap records the bulk pipe in both directions and in
+    /// order, and passes control transfers through unrecorded.
+    #[test]
+    fn the_tap_records_the_bulk_pipe_of_a_usb_device() {
+        let device = ScriptedTransport::new(vec![
+            Step::ExpectWrite(b"getvar:product".to_vec()),
+            Step::Reply(b"OKAYhammerhead".to_vec()),
+            Step::ExpectControlIn {
+                request_type: 0x80,
+                request: 0x06,
+                value: 0x0200,
+                index: 0,
+                length: 9,
+                reply: vec![9, 2, 0, 0, 1, 1, 0, 0x80, 0x32],
+            },
+        ]);
+        let mut seen = Vec::new();
+        let mut sink = |wire: Wire<'_>| {
+            seen.push(match wire {
+                Wire::Sent(bytes) => Seen::Sent(bytes.to_vec()),
+                Wire::Received(bytes) => Seen::Received(bytes.to_vec()),
+                Wire::Rate(baud) => Seen::Rate(baud),
+            })
+        };
+        let mut tap = Wiretap::new(device, &mut sink);
+        pollster::block_on(async {
+            tap.write_bulk(b"getvar:product").await?;
+            tap.read_bulk(256).await?;
+            tap.control(Control::In {
+                request_type: 0x80,
+                request: 0x06,
+                value: 0x0200,
+                index: 0,
+                length: 9,
+            })
+            .await
+        })
+        .expect("the exchange follows the script");
+        tap.into_inner().assert_drained();
+
+        assert_eq!(
+            seen,
+            vec![
+                Seen::Sent(b"getvar:product".to_vec()),
+                Seen::Received(b"OKAYhammerhead".to_vec()),
             ]
         );
     }

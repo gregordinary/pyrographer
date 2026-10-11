@@ -23,6 +23,11 @@ covers.
 descriptors the operating system has already cached. Discovery scans by vendor ID, so it finds
 any Rockchip SoC in device mode, including a part pyrographer has no entry for.
 
+An Android device is found by the interface it presents rather than by its vendor ID, because
+each phone maker uses its own. Its mode reads `fastboot` or `ADB`, whatever vendor ID it is on.
+That includes a Rockchip device booted into Android. Neither mode reads flash back, so the block
+verbs refuse an Android device.
+
 The mode column is a claim, read from the low bit of `bcdUSB`. An odd flag means a loader, and
 pyrographer trusts it. An even flag means either the BootROM or a loader that does not set the
 flag. The RK3576 SPL loader and the RK3588 usbplug loader both leave it even.

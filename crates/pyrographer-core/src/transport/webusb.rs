@@ -54,9 +54,10 @@ use web_sys::{
 };
 
 use super::web::{after, await_js, describe, timed_out};
-use super::{Control, DfuOpen, Transport};
+use super::{Control, DfuOpen, Transport, needs_zero_length_packet};
 use crate::codec::dfu;
 use crate::codec::dfu_alt::{self, AltSetting};
+use crate::discovery::{self, InterfaceClass, Mode};
 use crate::{Error, Result};
 
 /// How long the host waits for one control transfer.
@@ -111,6 +112,10 @@ pub struct WebUsbTransport {
     /// The endpoint number of the bulk OUT pipe, or `None` for a device without
     /// one.
     bulk_out: Option<u8>,
+    /// The bulk OUT endpoint's packet size, on an interface whose writes are
+    /// followed by a zero-length packet when they end on a full packet. Only an
+    /// ADB interface is opened with it, as [`needs_zero_length_packet`] explains.
+    delimit_writes: Option<usize>,
 }
 
 /// `navigator.usb`, or a refusal that says the browser has no WebUSB.
@@ -152,24 +157,28 @@ fn usb() -> Result<web_sys::Usb> {
 /// `Ok(None)` means the person closed the chooser without picking a device. That
 /// is a result, not a failure.
 ///
-/// The filter is by vendor ID, never by product ID. A product ID names an SoC
-/// family, and a table of them would go stale with every new part.
-/// [`crate::discovery::ROCKCHIP_VID`] explains the rule.
+/// A filter is a vendor ID or an interface's class triple, never a product ID. A
+/// product ID names an SoC family, and a table of them would go stale with every
+/// new part. [`crate::discovery::ROCKCHIP_VID`] explains the rule. A phone is on
+/// its maker's vendor ID, so it is filtered by the fastboot or ADB interface it
+/// presents.
 ///
-/// **One chooser carries every vendor's filter**, because a browser opens one
-/// chooser per user gesture. A person with an Ingenic board picks it without first
-/// naming its vendor. The native scan differs here. It makes a VID-filtered pass
-/// per vendor, so it knows a device's vendor by the pass that found it. In a
-/// browser the device arrives with no such record, and
-/// [`Vendor::from_vid`](crate::discovery::Vendor::from_vid) reads the vendor from
-/// the device itself.
+/// **One chooser carries every backend's filter**, because a browser opens one
+/// chooser per user gesture. A person with an Ingenic board or a phone picks it
+/// without first naming what it is. The device arrives with no record of which
+/// filter matched it, and [`discovery::classify`] reads the backend from the
+/// device itself.
 ///
-/// Pass [`USB_VENDOR_IDS`](crate::discovery::USB_VENDOR_IDS) to offer every board
-/// pyrographer has a backend for.
-pub async fn request_device(vendor_ids: &[u16]) -> Result<Option<UsbDevice>> {
+/// Pass [`USB_VENDOR_IDS`](crate::discovery::USB_VENDOR_IDS) and
+/// [`USB_INTERFACE_FILTERS`](crate::discovery::USB_INTERFACE_FILTERS) to offer
+/// every device pyrographer has a backend for.
+pub async fn request_device(
+    vendor_ids: &[u16],
+    interfaces: &[InterfaceClass],
+) -> Result<Option<UsbDevice>> {
     let usb = usb()?;
 
-    let filters: Vec<UsbDeviceFilter> = vendor_ids
+    let mut filters: Vec<UsbDeviceFilter> = vendor_ids
         .iter()
         .map(|vendor_id| {
             let filter = UsbDeviceFilter::new();
@@ -177,6 +186,13 @@ pub async fn request_device(vendor_ids: &[u16]) -> Result<Option<UsbDevice>> {
             filter
         })
         .collect();
+    filters.extend(interfaces.iter().map(|interface| {
+        let filter = UsbDeviceFilter::new();
+        filter.set_class_code(interface.class);
+        filter.set_subclass_code(interface.subclass);
+        filter.set_protocol_code(interface.protocol);
+        filter
+    }));
 
     let options = UsbDeviceRequestOptions::new(&filters);
     let picked = JsFuture::from(usb.request_device(&options)).await;
@@ -213,15 +229,17 @@ pub async fn request_device(vendor_ids: &[u16]) -> Result<Option<UsbDevice>> {
 /// reload. It lasts until the person revokes the grant in the browser's own site
 /// settings, the only place a grant can be revoked.
 ///
-/// The list is filtered by vendor ID, the rule [`request_device`] asks the chooser
-/// for and the native scan uses. [`crate::discovery::ROCKCHIP_VID`] explains why
-/// the filter never uses a product ID. The function takes the same set of IDs the
-/// chooser was opened with, so remembered devices and pickable devices pass the
-/// same filter.
+/// The list is filtered by vendor ID and by interface, the rule [`request_device`]
+/// asks the chooser for. [`crate::discovery::ROCKCHIP_VID`] explains why the filter
+/// never uses a product ID. The function takes the same filters the chooser was
+/// opened with, so remembered devices and pickable devices pass the same filter.
 ///
 /// **\[UNVERIFIED\]** against a browser. The specification says a grant persists
 /// across a reload, and that has not been observed here.
-pub async fn list_permitted(vendor_ids: &[u16]) -> Result<Vec<UsbDevice>> {
+pub async fn list_permitted(
+    vendor_ids: &[u16],
+    interfaces: &[InterfaceClass],
+) -> Result<Vec<UsbDevice>> {
     let usb = usb()?;
 
     let devices = JsFuture::from(usb.get_devices()).await.map_err(|e| {
@@ -233,7 +251,12 @@ pub async fn list_permitted(vendor_ids: &[u16]) -> Result<Vec<UsbDevice>> {
 
     Ok(devices
         .into_iter()
-        .filter(|device: &UsbDevice| vendor_ids.contains(&device.vendor_id()))
+        .filter(|device: &UsbDevice| {
+            vendor_ids.contains(&device.vendor_id())
+                || discovery::webusb_interfaces(device)
+                    .iter()
+                    .any(|presented| interfaces.contains(presented))
+        })
         .collect())
 }
 
@@ -263,7 +286,7 @@ impl WebUsbTransport {
             await_js(device.select_configuration(1), "selecting configuration 1").await?;
         }
 
-        let pair = bulk_pair(&device).ok_or_else(|| {
+        let pair = bulk_pair(&device, None).ok_or_else(|| {
             Error::Protocol(
                 "the device has no interface with a bulk IN and a bulk OUT endpoint, so it does \
                  not use a boot protocol pyrographer supports"
@@ -282,6 +305,59 @@ impl WebUsbTransport {
             device,
             bulk_in: Some(pair.bulk_in),
             bulk_out: Some(pair.bulk_out),
+            delimit_writes: None,
+        })
+    }
+
+    /// Open an Android device's fastboot or ADB interface, and claim its bulk pair.
+    ///
+    /// It is the browser's counterpart to `UsbTransport::open_android`. The
+    /// interface is the one [`Mode::interface`] names for `mode`, because a
+    /// running phone presents MTP before ADB. An ADB interface is opened so that a
+    /// write ending on a full packet is followed by a zero-length packet.
+    ///
+    /// The browser refuses an interface a running `adb` server holds, and the
+    /// refusal names `adb kill-server`. **\[UNVERIFIED\]** against a browser and a
+    /// phone.
+    pub async fn open_android(device: UsbDevice, mode: Mode) -> Result<Self> {
+        let wanted = mode.interface().ok_or_else(|| {
+            Error::InvalidRequest(format!(
+                "a device in {} mode presents no Android interface to open",
+                mode.name()
+            ))
+        })?;
+
+        await_js(device.open(), "opening the device").await?;
+
+        if device.configuration().is_none() {
+            await_js(device.select_configuration(1), "selecting configuration 1").await?;
+        }
+
+        let pair = bulk_pair(&device, Some(wanted)).ok_or_else(|| {
+            Error::Protocol(format!(
+                "the device has no {} interface with a bulk IN and a bulk OUT endpoint",
+                mode.name()
+            ))
+        })?;
+
+        await_js(
+            device.claim_interface(pair.interface),
+            "claiming the interface",
+        )
+        .await
+        .map_err(|error| match claim_error(error) {
+            Error::Busy(reason) if mode == Mode::Adb => Error::Busy(format!(
+                "{reason} A running adb server holds every ADB interface on this computer: stop \
+                 it with `adb kill-server` and try again."
+            )),
+            other => other,
+        })?;
+
+        Ok(Self {
+            device,
+            bulk_in: Some(pair.bulk_in),
+            bulk_out: Some(pair.bulk_out),
+            delimit_writes: (mode == Mode::Adb).then_some(pair.bulk_out_packet),
         })
     }
 
@@ -310,6 +386,7 @@ impl WebUsbTransport {
             device,
             bulk_in: None,
             bulk_out: None,
+            delimit_writes: None,
         })
     }
 
@@ -407,6 +484,7 @@ impl WebUsbTransport {
             device,
             bulk_in: None,
             bulk_out: None,
+            delimit_writes: None,
         };
         let raw = transport.configuration_descriptor().await?;
         let functional = dfu::functional_in_configuration(&raw, interface_number)?;
@@ -520,19 +598,34 @@ struct BulkPair {
     interface: u8,
     bulk_in: u8,
     bulk_out: u8,
+    /// The bulk OUT endpoint's packet size, which says when a write ends on a full
+    /// packet.
+    bulk_out_packet: usize,
 }
 
-/// Find the interface with a bulk IN and a bulk OUT endpoint.
+/// Find the interface with a bulk IN and a bulk OUT endpoint, of the `wanted`
+/// class triple when one is named.
 ///
 /// It makes the same search the native transport makes over nusb's descriptors,
 /// over the browser's objects instead. Mass Storage is not skipped here. The
 /// browser refuses to claim that class, and [`crate::discovery`] has already
-/// classified a device that presents it as out of pyrographer's reach.
-fn bulk_pair(device: &UsbDevice) -> Option<BulkPair> {
+/// classified a device that presents it as out of pyrographer's reach. A phone
+/// declares more than one pair, and `wanted` names the one to claim.
+fn bulk_pair(device: &UsbDevice, wanted: Option<InterfaceClass>) -> Option<BulkPair> {
     let configuration = device.configuration()?;
 
     for interface in configuration.interfaces().iter() {
         let alternate = interface.alternate();
+
+        if let Some(wanted) = wanted
+            && InterfaceClass::new(
+                alternate.interface_class(),
+                alternate.interface_subclass(),
+                alternate.interface_protocol(),
+            ) != wanted
+        {
+            continue;
+        }
 
         let mut bulk_in = None;
         let mut bulk_out = None;
@@ -542,17 +635,25 @@ fn bulk_pair(device: &UsbDevice) -> Option<BulkPair> {
                 continue;
             }
             match endpoint.direction() {
-                UsbDirection::In => bulk_in.get_or_insert(endpoint.endpoint_number()),
-                UsbDirection::Out => bulk_out.get_or_insert(endpoint.endpoint_number()),
+                UsbDirection::In => {
+                    bulk_in.get_or_insert(endpoint.endpoint_number());
+                }
+                UsbDirection::Out => {
+                    bulk_out.get_or_insert((
+                        endpoint.endpoint_number(),
+                        endpoint.packet_size() as usize,
+                    ));
+                }
                 _ => continue,
             };
         }
 
-        if let (Some(bulk_in), Some(bulk_out)) = (bulk_in, bulk_out) {
+        if let (Some(bulk_in), Some((bulk_out, bulk_out_packet))) = (bulk_in, bulk_out) {
             return Some(BulkPair {
                 interface: interface.interface_number(),
                 bulk_in,
                 bulk_out,
+                bulk_out_packet,
             });
         }
     }
@@ -640,6 +741,29 @@ impl Transport for WebUsbTransport {
                 "bulk OUT sent {written} of {} bytes",
                 data.len()
             )));
+        }
+
+        if let Some(packet) = self.delimit_writes
+            && needs_zero_length_packet(data.len(), packet)
+        {
+            let marker: UsbOutTransferResult = raced(
+                self.device
+                    .transfer_out_with_u8_slice(bulk_out, &[])
+                    .map_err(|e| {
+                        Error::Transport(format!(
+                            "the browser refused a zero-length bulk OUT: {}",
+                            describe(&e)
+                        ))
+                    })?,
+                BULK_DEADLINE,
+                "bulk OUT",
+            )
+            .await?;
+            let status = marker.status();
+            if matches!(status, UsbTransferStatus::Stall) {
+                clear_halt(&self.device, UsbDirection::Out, bulk_out).await;
+            }
+            check(status, "bulk OUT")?;
         }
         Ok(())
     }

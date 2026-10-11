@@ -379,9 +379,8 @@ mod native {
     /// This is the first seam. A browser cannot scan a bus. It is *given* a device
     /// by a chooser that only a user gesture can open. Discovery therefore differs
     /// in the seam itself, not only in the implementation. The shared part is the
-    /// pair of mode rules, `discovery::classify_rockchip` and
-    /// `discovery::classify_ingenic`, which both builds use to decide what a device
-    /// in hand is.
+    /// rule, `discovery::classify`, which both builds use to decide what a device in
+    /// hand is.
     pub fn list() -> Result<Vec<DeviceInfo>> {
         verbs::list()
     }
@@ -461,6 +460,11 @@ mod native {
                     needed: "DFU",
                 }),
             },
+            Vendor::Android => Err(Error::InvalidRequest(
+                verbs::flash_agent_refusal(device.mode)
+                    .unwrap_or("this Android device has no flash agent")
+                    .to_string(),
+            )),
         }
     }
 
@@ -788,10 +792,12 @@ mod web {
     use js_sys::Uint8Array;
     use pyrographer_core::agent::{DfuAgent, FlashAgent, RockusbAgent};
     use pyrographer_core::codec::rkboot::{self, LoaderImage};
-    use pyrographer_core::discovery::{self, DeviceInfo, Mode, USB_VENDOR_IDS, Vendor};
+    use pyrographer_core::discovery::{
+        self, DeviceInfo, Mode, USB_INTERFACE_FILTERS, USB_VENDOR_IDS, Vendor,
+    };
     use pyrographer_core::image::{BoxFuture, ImageReader, ImageWriter};
     use pyrographer_core::transport::{self, WebSerialTransport, WebUsbTransport};
-    use pyrographer_core::{Error, Result};
+    use pyrographer_core::{Error, Result, verbs};
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{
@@ -805,18 +811,19 @@ mod web {
     /// script. The page cannot pre-select a row in it, and cannot open it without
     /// a real user gesture. The write confirmation depends on that property.
     ///
-    /// What comes back is classified by the same rules the native scan uses,
-    /// `discovery::classify_rockchip` and `discovery::classify_ingenic`. Those
-    /// rules are the part of discovery the two builds share.
+    /// What comes back is classified by the rule the native scan uses,
+    /// `discovery::classify`. That rule is the part of discovery the two builds
+    /// share.
     ///
-    /// One chooser offers every vendor. Natively, discovery makes a VID-filtered
-    /// pass per vendor, and the pass that found a device gives its vendor. Here
-    /// each chooser needs a user gesture. A chooser per vendor would ask a person
-    /// which vendor their board is before they could pick it. The one chooser
-    /// carries every filter, and `describe_webusb` reads the vendor from the device
-    /// that comes back.
+    /// One chooser offers every backend: each vendor ID, and the fastboot and ADB
+    /// interfaces a phone is found by. Each chooser needs a user gesture, and a
+    /// chooser per backend would ask a person what their device is before they
+    /// could pick it. The one chooser carries every filter, and `describe_webusb`
+    /// reads the backend from the device that comes back.
     pub async fn ask_for_board() -> Result<Option<(Handle, DeviceInfo)>> {
-        let Some(device) = transport::request_device(&USB_VENDOR_IDS).await? else {
+        let Some(device) =
+            transport::request_device(&USB_VENDOR_IDS, &USB_INTERFACE_FILTERS).await?
+        else {
             return Ok(None);
         };
         let info = discovery::describe_webusb(&device)?;
@@ -840,7 +847,7 @@ mod web {
     /// a list the page drew itself is only a click, and a gate that accepted it
     /// would confirm nothing. See `App::repick`.
     pub async fn list_permitted() -> Result<Vec<DeviceInfo>> {
-        transport::list_permitted(&USB_VENDOR_IDS)
+        transport::list_permitted(&USB_VENDOR_IDS, &USB_INTERFACE_FILTERS)
             .await?
             .iter()
             .map(discovery::describe_webusb)
@@ -914,6 +921,11 @@ mod web {
                     needed: "DFU",
                 }),
             },
+            Vendor::Android => Err(Error::InvalidRequest(
+                verbs::flash_agent_refusal(info.mode)
+                    .unwrap_or("this Android device has no flash agent")
+                    .to_string(),
+            )),
         }
     }
 

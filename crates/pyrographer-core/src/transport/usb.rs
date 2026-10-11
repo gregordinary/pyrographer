@@ -31,10 +31,10 @@ use nusb::transfer::{
 use nusb::{Endpoint, Interface, MaybeFuture};
 use std::time::Duration;
 
-use super::{Control, DfuOpen, Transport};
+use super::{Control, DfuOpen, Transport, needs_zero_length_packet};
 use crate::codec::dfu;
 use crate::codec::dfu_alt::{self, AltSetting};
-use crate::discovery::DeviceInfo;
+use crate::discovery::{DeviceInfo, InterfaceClass, Mode};
 use crate::{Error, Result};
 
 /// How long a control transfer can take before it is abandoned.
@@ -103,6 +103,24 @@ pub struct UsbTransport {
 struct BulkPipes {
     bulk_in: Endpoint<Bulk, In>,
     bulk_out: Endpoint<Bulk, Out>,
+    /// Whether a write that ends on a full packet is followed by a zero-length
+    /// packet. Only an ADB interface is opened with it, as
+    /// [`needs_zero_length_packet`] explains.
+    delimit_writes: bool,
+}
+
+/// Find the device a [`DeviceInfo`] describes on the bus, and open it.
+fn open_device(info: &DeviceInfo) -> Result<nusb::Device> {
+    let device_info = nusb::list_devices()
+        .wait()
+        .map_err(|e| Error::Transport(format!("cannot list USB devices: {e}")))?
+        .find(|d| d.bus_id() == info.bus_id && d.device_address() == info.device_address)
+        .ok_or(Error::DeviceNotFound)?;
+
+    device_info
+        .open()
+        .wait()
+        .map_err(|e| open_error(e, info.vendor_id, info.product_id))
 }
 
 impl UsbTransport {
@@ -114,22 +132,13 @@ impl UsbTransport {
     /// that opens the device, so a missing udev rule surfaces here as
     /// [`Error::AccessDenied`]. The error carries a hint that says how to fix it.
     pub async fn open(info: &DeviceInfo) -> Result<Self> {
-        let device_info = nusb::list_devices()
-            .wait()
-            .map_err(|e| Error::Transport(format!("cannot list USB devices: {e}")))?
-            .find(|d| d.bus_id() == info.bus_id && d.device_address() == info.device_address)
-            .ok_or(Error::DeviceNotFound)?;
-
-        let device = device_info
-            .open()
-            .wait()
-            .map_err(|e| open_error(e, info.vendor_id, info.product_id))?;
+        let device = open_device(info)?;
 
         let config = device
             .active_configuration()
             .map_err(|e| Error::Transport(format!("cannot read the active configuration: {e}")))?;
 
-        let pair = bulk_interface(&config).ok_or_else(|| {
+        let pair = bulk_interface(&config, None).ok_or_else(|| {
             Error::Protocol(
                 "the device has no interface with a bulk IN and bulk OUT endpoint, so it does \
                  not use a boot protocol pyrographer supports"
@@ -145,6 +154,58 @@ impl UsbTransport {
             .wait()
             .map_err(|e| open_error(e, info.vendor_id, info.product_id))?;
 
+        Self::over_pair(interface, pair, false)
+    }
+
+    /// Open an Android device's fastboot or ADB interface, and claim its bulk pair.
+    ///
+    /// The interface is the one [`Mode::interface`] names for the device's mode. A
+    /// running phone presents MTP before ADB, so the first interface with a bulk
+    /// pair is not the one to claim. The class triple picks it.
+    ///
+    /// On an ADB interface, a write that ends on a full packet is followed by a
+    /// zero-length packet. ADB needs it to see where the write ends. A fastboot
+    /// interface is opened without it.
+    ///
+    /// A running `adb` server holds every ADB interface on the host. A claim it
+    /// holds fails busy, and the error says how to stop the server.
+    pub async fn open_android(info: &DeviceInfo) -> Result<Self> {
+        let wanted = info.mode.interface().ok_or_else(|| {
+            Error::InvalidRequest(format!(
+                "a device in {} mode presents no Android interface to open",
+                info.mode.name()
+            ))
+        })?;
+        let device = open_device(info)?;
+
+        let config = device
+            .active_configuration()
+            .map_err(|e| Error::Transport(format!("cannot read the active configuration: {e}")))?;
+
+        let pair = bulk_interface(&config, Some(wanted)).ok_or_else(|| {
+            Error::Protocol(format!(
+                "the device has no {} interface with a bulk IN and bulk OUT endpoint",
+                info.mode.name()
+            ))
+        })?;
+
+        let interface = device
+            .detach_and_claim_interface(pair.interface)
+            .wait()
+            .map_err(|e| match open_error(e, info.vendor_id, info.product_id) {
+                Error::Busy(reason) if info.mode == Mode::Adb => Error::Busy(format!(
+                    "{reason}. A running adb server holds every ADB interface on this computer: \
+                     stop it with `adb kill-server` and try again"
+                )),
+                other => other,
+            })?;
+
+        Self::over_pair(interface, pair, info.mode == Mode::Adb)
+    }
+
+    /// Finish an open over a claimed interface: select the pair's alternate
+    /// setting, and open its two endpoints.
+    fn over_pair(interface: Interface, pair: BulkPair, delimit_writes: bool) -> Result<Self> {
         // A claim leaves the interface on alternate setting 0, so a pair declared
         // on any other setting has to be selected or the endpoints below open
         // against a setting that does not carry them. It happens here, before
@@ -173,7 +234,11 @@ impl UsbTransport {
 
         Ok(Self {
             interface,
-            bulk: Some(BulkPipes { bulk_in, bulk_out }),
+            bulk: Some(BulkPipes {
+                bulk_in,
+                bulk_out,
+                delimit_writes,
+            }),
         })
     }
 
@@ -191,16 +256,7 @@ impl UsbTransport {
     /// endpoint-0 control uploaded the loader end to end at ~455 KiB/s. The
     /// `0x0472` jump then re-enumerated the board in loader mode.
     pub async fn open_maskrom(info: &DeviceInfo) -> Result<Self> {
-        let device_info = nusb::list_devices()
-            .wait()
-            .map_err(|e| Error::Transport(format!("cannot list USB devices: {e}")))?
-            .find(|d| d.bus_id() == info.bus_id && d.device_address() == info.device_address)
-            .ok_or(Error::DeviceNotFound)?;
-
-        let device = device_info
-            .open()
-            .wait()
-            .map_err(|e| open_error(e, info.vendor_id, info.product_id))?;
+        let device = open_device(info)?;
 
         let interface = device
             .detach_and_claim_interface(0)
@@ -237,16 +293,7 @@ impl UsbTransport {
     /// settles what an Ingenic U-Boot's descriptors say: the class it declares, and
     /// the strings it sets.
     pub async fn open_dfu(info: &DeviceInfo) -> Result<DfuOpen<Self>> {
-        let device_info = nusb::list_devices()
-            .wait()
-            .map_err(|e| Error::Transport(format!("cannot list USB devices: {e}")))?
-            .find(|d| d.bus_id() == info.bus_id && d.device_address() == info.device_address)
-            .ok_or(Error::DeviceNotFound)?;
-
-        let device = device_info
-            .open()
-            .wait()
-            .map_err(|e| open_error(e, info.vendor_id, info.product_id))?;
+        let device = open_device(info)?;
 
         let config = device
             .active_configuration()
@@ -387,14 +434,24 @@ struct BulkPair {
     bulk_out: u8,
 }
 
-/// Find the interface alternate setting that carries a bulk pipe pair.
+/// Find the interface alternate setting that carries a bulk pipe pair, on an
+/// interface of the `wanted` class triple when one is named.
 ///
 /// Rockchip's loader declares its pair on interface 0, alternate setting 0.
 /// Reading the pair from the descriptors rather than hard-coding it lets the same
 /// transport serve the other vendors. That includes a vendor that declares its
-/// pair on a non-zero alternate setting, which the caller then selects.
-fn bulk_interface(config: &nusb::descriptors::ConfigurationDescriptor) -> Option<BulkPair> {
+/// pair on a non-zero alternate setting, which the caller then selects. A phone
+/// declares more than one pair, and `wanted` names the one to claim.
+fn bulk_interface(
+    config: &nusb::descriptors::ConfigurationDescriptor,
+    wanted: Option<InterfaceClass>,
+) -> Option<BulkPair> {
     for alt in config.interface_alt_settings() {
+        if let Some(wanted) = wanted
+            && InterfaceClass::new(alt.class(), alt.subclass(), alt.protocol()) != wanted
+        {
+            continue;
+        }
         let mut bulk_in = None;
         let mut bulk_out = None;
         for endpoint in alt.endpoints() {
@@ -528,6 +585,20 @@ impl Transport for UsbTransport {
                 data.len()
             )));
         }
+
+        if bulk.delimit_writes
+            && needs_zero_length_packet(data.len(), bulk.bulk_out.max_packet_size())
+        {
+            let marker = bulk
+                .bulk_out
+                .transfer_blocking(Buffer::new(0), BULK_TIMEOUT);
+            if let Err(err) = marker.status {
+                if err == TransferError::Stall {
+                    let _ = bulk.bulk_out.clear_halt().wait();
+                }
+                return Err(transfer_error(err, "bulk OUT", BULK_TIMEOUT));
+            }
+        }
         Ok(())
     }
 
@@ -653,6 +724,31 @@ mod tests {
 
         let opened = pollster::block_on(UsbTransport::open_maskrom(&ghost));
         assert!(matches!(opened, Err(Error::DeviceNotFound)));
+
+        let phone = DeviceInfo {
+            vendor: crate::discovery::Vendor::Android,
+            mode: Mode::Adb,
+            ..ghost
+        };
+        let opened = pollster::block_on(UsbTransport::open_android(&phone));
+        assert!(matches!(opened, Err(Error::DeviceNotFound)));
+    }
+
+    /// A device in a mode with no Android interface is refused before the bus is
+    /// read, because there is no interface to look for.
+    #[test]
+    fn an_android_open_of_a_board_in_another_mode_is_refused() {
+        let board = DeviceInfo {
+            vendor: crate::discovery::Vendor::Rockchip,
+            vendor_id: 0x2207,
+            product_id: 0x350e,
+            bcd_usb: 0x0201,
+            mode: Mode::Loader,
+            bus_id: "no-such-bus".to_string(),
+            device_address: 0,
+        };
+        let opened = pollster::block_on(UsbTransport::open_android(&board));
+        assert!(matches!(opened, Err(Error::InvalidRequest(_))));
     }
 
     /// An endpoint descriptor, laid out as the USB specification does.
@@ -669,17 +765,34 @@ mod tests {
         ]
     }
 
-    /// An interface descriptor, with its endpoint descriptors after it.
+    /// An interface descriptor, with its endpoint descriptors after it, of the
+    /// vendor-specific class with no subclass or protocol.
     fn interface(number: u8, alt_setting: u8, endpoints: &[[u8; 7]]) -> Vec<u8> {
+        classed_interface(
+            number,
+            alt_setting,
+            InterfaceClass::new(0xff, 0, 0),
+            endpoints,
+        )
+    }
+
+    /// An interface descriptor of the given class triple, with its endpoint
+    /// descriptors after it.
+    fn classed_interface(
+        number: u8,
+        alt_setting: u8,
+        class: InterfaceClass,
+        endpoints: &[[u8; 7]],
+    ) -> Vec<u8> {
         let mut bytes = vec![
             9,                     // bLength
             0x04,                  // bDescriptorType: INTERFACE
             number,                // bInterfaceNumber
             alt_setting,           // bAlternateSetting
             endpoints.len() as u8, // bNumEndpoints
-            0xff,                  // bInterfaceClass: vendor specific
-            0,                     // bInterfaceSubClass
-            0,                     // bInterfaceProtocol
+            class.class,           // bInterfaceClass
+            class.subclass,        // bInterfaceSubClass
+            class.protocol,        // bInterfaceProtocol
             0,                     // iInterface
         ];
         for endpoint in endpoints {
@@ -718,7 +831,7 @@ mod tests {
             nusb::descriptors::ConfigurationDescriptor::new(&bytes).expect("a valid descriptor");
 
         assert_eq!(
-            bulk_interface(&descriptor),
+            bulk_interface(&descriptor, None),
             Some(BulkPair {
                 interface: 0,
                 alt_setting: 0,
@@ -742,7 +855,7 @@ mod tests {
             nusb::descriptors::ConfigurationDescriptor::new(&bytes).expect("a valid descriptor");
 
         assert_eq!(
-            bulk_interface(&descriptor),
+            bulk_interface(&descriptor, None),
             Some(BulkPair {
                 interface: 0,
                 alt_setting: 1,
@@ -759,6 +872,45 @@ mod tests {
         let descriptor =
             nusb::descriptors::ConfigurationDescriptor::new(&bytes).expect("a valid descriptor");
 
-        assert_eq!(bulk_interface(&descriptor), None);
+        assert_eq!(bulk_interface(&descriptor, None), None);
+    }
+
+    /// A running phone presents MTP first, with a bulk pair of its own, and ADB
+    /// after it. Asked for ADB, the search passes over MTP and finds ADB's pair,
+    /// where the first pair would have been MTP's.
+    #[test]
+    fn a_named_class_finds_its_own_pair_past_another_interfaces_pair() {
+        let mtp = InterfaceClass::new(0x06, 0x01, 0x01);
+        let bytes = config(&[
+            classed_interface(0, 0, mtp, &[endpoint(0x81, 0x02), endpoint(0x01, 0x02)]),
+            classed_interface(
+                1,
+                0,
+                crate::discovery::ADB_INTERFACE,
+                &[endpoint(0x82, 0x02), endpoint(0x02, 0x02)],
+            ),
+        ]);
+        let descriptor =
+            nusb::descriptors::ConfigurationDescriptor::new(&bytes).expect("a valid descriptor");
+
+        assert_eq!(
+            bulk_interface(&descriptor, None).map(|pair| pair.interface),
+            Some(0),
+            "unnamed, the first pair is MTP's"
+        );
+        assert_eq!(
+            bulk_interface(&descriptor, Some(crate::discovery::ADB_INTERFACE)),
+            Some(BulkPair {
+                interface: 1,
+                alt_setting: 0,
+                bulk_in: 0x82,
+                bulk_out: 0x02,
+            })
+        );
+        assert_eq!(
+            bulk_interface(&descriptor, Some(crate::discovery::FASTBOOT_INTERFACE)),
+            None,
+            "a phone in ADB presents no fastboot interface"
+        );
     }
 }

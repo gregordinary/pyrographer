@@ -116,14 +116,13 @@ fn cause(err: Error) -> String {
 /// It is the one verb that needs no device. It is native-only, because a browser
 /// cannot scan a bus, as [`crate::discovery`] explains.
 ///
-/// It scans each vendor in turn and concatenates the results. A Rockchip board and
-/// an Ingenic camera on the same host therefore both appear. Each carries the
+/// It reads the bus once and classifies every device with
+/// [`discovery::classify`]. A Rockchip board, an Ingenic camera and a phone in
+/// fastboot on the same host therefore all appear. Each carries the
 /// [`Vendor`](crate::discovery::Vendor) that its verbs dispatch on.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn list() -> Result<Vec<DeviceInfo>> {
-    let mut devices = discovery::list_rockchip()?;
-    devices.extend(discovery::list_ingenic()?);
-    Ok(devices)
+    discovery::list()
 }
 
 /// Report flash geometry from a connected device.
@@ -1090,6 +1089,31 @@ pub fn raw_lba_refusal<T: Transport>(agent: &FlashAgent<T>) -> Option<&'static s
         "this board has no device-wide LBA space. It reaches its flash only by named region \
          (its DFU alt-settings)",
     )
+}
+
+/// Why a device in this mode has no flash agent for the uniform verbs to drive, or
+/// `None` for a mode that can have one.
+///
+/// An Android device is one. Fastboot writes named partitions and reads none back,
+/// and ADB reaches no flash at all, so `info`, `dump`, `flash` and `verify` have
+/// nothing to open. The front-ends ask this before opening a device for those
+/// verbs, so a phone is turned away in the same words everywhere.
+pub fn flash_agent_refusal(mode: crate::discovery::Mode) -> Option<&'static str> {
+    match mode {
+        crate::discovery::Mode::Fastboot => Some(
+            "this Android device is in fastboot, which writes named partitions and reads none \
+             back, so it has no flash agent for the block verbs to drive",
+        ),
+        crate::discovery::Mode::Adb => Some(
+            "this Android device is serving ADB, which reaches no flash the block verbs could \
+             drive",
+        ),
+        crate::discovery::Mode::Maskrom
+        | crate::discovery::Mode::Loader
+        | crate::discovery::Mode::BootRom
+        | crate::discovery::Mode::Dfu
+        | crate::discovery::Mode::MassStorage => None,
+    }
 }
 
 /// The refusal a partition-table write meets on a device with no device-wide LBA

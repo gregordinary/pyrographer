@@ -1,5 +1,5 @@
-//! The wire log: what crossed a serial line, in both directions, as text a person
-//! reads.
+//! The wire log: what crossed a serial line or a USB bulk pipe, in both
+//! directions, as text a person reads.
 //!
 //! [`Wiretap`](crate::transport::Wiretap) reports each read, each write and each
 //! change of rate as a [`Wire`]. This codec renders one into lines of hex and
@@ -34,7 +34,7 @@ pub const BYTES_PER_LINE: usize = 16;
 /// The width of the stamp column, which holds seconds to the microsecond.
 const STAMP_WIDTH: usize = 12;
 
-/// Something that crossed a serial line.
+/// Something that crossed a serial line or a USB bulk pipe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wire<'a> {
     /// Bytes the host wrote.

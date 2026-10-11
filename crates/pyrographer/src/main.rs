@@ -4780,9 +4780,10 @@ fn is_returned_board(
 /// Open a device's flash agent, refusing only what cannot serve one.
 ///
 /// A Rockchip device goes to [`open_rockchip_loader`], and an Ingenic device to
-/// [`open_ingenic_dfu`]. For a Rockchip device, the mode in the descriptors is a
-/// claim, not a finding. The bcdUSB flag is odd
-/// on a loader that sets it. The RK3576 SPL loader does not set it, and runs
+/// [`open_ingenic_dfu`]. An Android device has no flash agent, and is refused in
+/// the words of [`verbs::flash_agent_refusal`]. For a Rockchip device, the mode in
+/// the descriptors is a claim, not a finding. The bcdUSB flag is odd on a loader
+/// that sets it. The RK3576 SPL loader does not set it, and runs
 /// rockusb behind the even flag of the maskrom it replaced.
 ///
 /// The open itself does not settle an even flag either. The RK3576 BootROM
@@ -4800,6 +4801,11 @@ async fn open_loader(device: &DeviceInfo) -> Result<FlashAgent<UsbTransport>> {
     match device.vendor {
         discovery::Vendor::Rockchip => open_rockchip_loader(device).await,
         discovery::Vendor::Ingenic => open_ingenic_dfu(device).await,
+        discovery::Vendor::Android => Err(Error::InvalidRequest(
+            verbs::flash_agent_refusal(device.mode)
+                .unwrap_or("this Android device has no flash agent")
+                .to_string(),
+        )),
     }
 }
 

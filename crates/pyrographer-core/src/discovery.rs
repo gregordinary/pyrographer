@@ -5,15 +5,19 @@
 //! open it. A missing udev rule is reported later, by the first verb that opens
 //! the device.
 //!
-//! [`list_rockchip`] is native-only. A browser cannot scan the bus, so the seam
-//! itself differs, not only its implementation. A page receives a device from a
-//! chooser that only a user gesture can open. It can also ask for the devices this
-//! origin has already been granted (`transport::list_permitted`). That list holds
-//! the devices a person has granted, not the devices that are plugged in.
+//! [`classify`] is the one rule both builds run. It reads a device's vendor ID,
+//! product ID, `bcdUSB` and interface classes. From those it names the backend
+//! that owns the device, and the mode the device is in.
+//!
+//! [`list`] is native-only. A browser cannot scan the bus, so the seam itself
+//! differs, not only its implementation. A page receives a device from a chooser
+//! that only a user gesture can open. It can also ask for the devices this origin
+//! has already been granted (`transport::list_permitted`). That list holds the
+//! devices a person has granted, not the devices that are plugged in.
 //!
 //! A page has only those two routes to a device. Either way, the device arrives as
-//! a `web_sys::UsbDevice`, and `describe_webusb` builds a [`DeviceInfo`] for it. The
-//! same [`Mode`] rule classifies it, and that rule is the part both builds share.
+//! a `web_sys::UsbDevice`, and `describe_webusb` builds a [`DeviceInfo`] for it with
+//! the same [`classify`] rule.
 
 use crate::{Error, Result};
 #[cfg(not(target_arch = "wasm32"))]
@@ -21,9 +25,10 @@ use nusb::MaybeFuture;
 
 /// Rockchip's USB vendor ID.
 ///
-/// Discovery scans by vendor ID, and never filters on product ID. The product ID
-/// identifies the SoC family, not the mode. A table of product IDs would need an
-/// entry for every new part. The vendor ID and the [`Mode`] convention need none.
+/// Discovery recognizes a Rockchip board by vendor ID, and never by product ID.
+/// The product ID identifies the SoC family, not the mode. A table of product IDs
+/// would need an entry for every new part. The vendor ID and the [`Mode`]
+/// convention need none.
 pub const ROCKCHIP_VID: u16 = 0x2207;
 
 /// Ingenic's USB vendor ID, used from the JZ4770 onward, covering every X-series
@@ -35,8 +40,8 @@ pub const INGENIC_VID: u16 = 0xa108;
 
 /// Ingenic's legacy USB vendor ID (JZ4740/4750/4760).
 ///
-/// None of pyrographer's designed-for parts use it. Discovery still scans it, so a
-/// legacy board is listed and named rather than silently absent. The same
+/// None of pyrographer's designed-for parts use it. Discovery still recognizes it,
+/// so a legacy board is listed and named rather than silently absent. The same
 /// [`classify_ingenic`] rule classifies it.
 pub const INGENIC_VID_LEGACY: u16 = 0x601a;
 
@@ -55,19 +60,61 @@ pub const INGENIC_DFU_PID: u16 = 0x4d44;
 /// this module.
 pub const CLASS_MASS_STORAGE: u8 = 0x08;
 
-/// Which vendor's backend owns a detected device.
+/// An interface's class, subclass and protocol: the triple a USB interface names
+/// its function with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InterfaceClass {
+    /// The `bInterfaceClass` field.
+    pub class: u8,
+    /// The `bInterfaceSubClass` field.
+    pub subclass: u8,
+    /// The `bInterfaceProtocol` field.
+    pub protocol: u8,
+}
+
+impl InterfaceClass {
+    /// The triple with these three fields.
+    pub const fn new(class: u8, subclass: u8, protocol: u8) -> Self {
+        Self {
+            class,
+            subclass,
+            protocol,
+        }
+    }
+}
+
+/// The interface an Android device's ADB daemon presents: vendor-specific class
+/// `0xff`, subclass `0x42`, protocol `0x01`. **\[DOC\]** AOSP `adb.h`.
 ///
-/// [`DeviceInfo`] carries it because a device's [`Mode`] and product ID are read
-/// from the same VID-filtered scan. The verbs need to know which bootstrap and
+/// A running phone presents it beside MTP, a recovery with ADB enabled presents
+/// it, and recovery's sideload daemon presents it. Which of those answered is in
+/// the daemon's connect banner, not in the descriptors.
+pub const ADB_INTERFACE: InterfaceClass = InterfaceClass::new(0xff, 0x42, 0x01);
+
+/// The interface a fastboot implementation presents: vendor-specific class `0xff`,
+/// subclass `0x42`, protocol `0x03`. **\[COMMUNITY\]** LineageOS's fastboot.js
+/// filters its chooser on it.
+///
+/// A bootloader and fastbootd, the fastboot that runs in Android's userspace,
+/// present the same interface. `getvar:is-userspace` tells them apart.
+pub const FASTBOOT_INTERFACE: InterfaceClass = InterfaceClass::new(0xff, 0x42, 0x03);
+
+/// Which backend owns a detected device.
+///
+/// [`DeviceInfo`] carries it because the verbs need to know which bootstrap and
 /// which [`FlashAgent`](crate::agent) a device needs before they open it.
-/// Discovery scans one vendor at a time, so this is set by construction, not
-/// guessed.
+/// [`classify`] sets it, from the same descriptors the [`Mode`] is read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Vendor {
     /// Rockchip (maskrom / rockusb loader over USB bulk).
     Rockchip,
     /// Ingenic (XBurst USB boot ROM, then DFU after bootstrap).
     Ingenic,
+    /// An Android device's fastboot or ADB, on any vendor ID. The phone's maker
+    /// names the vendor ID, and the interface names the protocol. This backend is
+    /// therefore recognized by [`ADB_INTERFACE`] or [`FASTBOOT_INTERFACE`], not by
+    /// a vendor ID.
+    Android,
 }
 
 impl Vendor {
@@ -76,24 +123,21 @@ impl Vendor {
         match self {
             Vendor::Rockchip => "Rockchip",
             Vendor::Ingenic => "Ingenic",
+            Vendor::Android => "Android",
         }
     }
 
-    /// Which backend owns a vendor ID, or `None` for one no backend claims.
+    /// Which backend owns a vendor ID, or `None` for one no backend claims by
+    /// vendor ID.
     ///
-    /// The web build depends on this function, and the native scan does not use
-    /// it. Natively, discovery runs one VID-filtered pass per vendor, so a device's
-    /// vendor is the vendor of the pass that found it.
+    /// [`Vendor::Android`] is never the answer, because an Android device is
+    /// recognized by its interface. [`classify`] asks the interfaces first, and
+    /// this function only for a device that presents neither Android interface.
     ///
-    /// A browser returns one device, from a chooser opened with every vendor's
-    /// filter at once. Only the vendor ID on the device says which vendor it
-    /// belongs to. This function therefore does on the web what a separate pass
-    /// does natively.
-    ///
-    /// `None` is a device on neither vendor's ID. The chooser filters by vendor, so
-    /// such a device is not expected. `describe_webusb` reports it as an error
-    /// rather than defaulting to a vendor. A default of Rockchip would send rockusb
-    /// commands to a device that does not implement them.
+    /// `None` is a device on no claimed vendor ID. [`classify`] reports it as no
+    /// device of pyrographer's, rather than defaulting to a vendor. A default of
+    /// Rockchip would send rockusb commands to a device that does not implement
+    /// them.
     pub fn from_vid(vendor_id: u16) -> Option<Self> {
         match vendor_id {
             ROCKCHIP_VID => Some(Vendor::Rockchip),
@@ -103,21 +147,27 @@ impl Vendor {
     }
 }
 
-/// Every vendor ID pyrographer's USB backends answer for.
+/// Every vendor ID pyrographer's USB backends answer for by vendor ID.
 ///
-/// It is the web chooser's complete filter list. A page cannot scan a bus. Where
-/// the native build makes one VID-filtered pass per vendor, the browser opens one
-/// chooser carrying every filter. This constant holds that set in one place, so the
-/// chooser and [`Vendor::from_vid`] agree about which devices are pyrographer's.
+/// It is half the web chooser's filter list, and [`USB_INTERFACE_FILTERS`] is the
+/// other half. A page cannot scan a bus, so the browser opens one chooser carrying
+/// every filter. This constant holds the vendor half in one place, so the chooser
+/// and [`Vendor::from_vid`] agree about which devices are pyrographer's.
 pub const USB_VENDOR_IDS: [u16; 3] = [ROCKCHIP_VID, INGENIC_VID, INGENIC_VID_LEGACY];
+
+/// Every interface pyrographer's USB backends answer for by interface.
+///
+/// It is the other half of the web chooser's filter list. An Android device is on
+/// its maker's vendor ID, so the chooser finds it by the interface it presents.
+pub const USB_INTERFACE_FILTERS: [InterfaceClass; 2] = [FASTBOOT_INTERFACE, ADB_INTERFACE];
 
 /// The boot or recovery mode a detected device is in.
 ///
-/// Each vendor has its own variants. `Maskrom` and `Loader` are Rockchip states,
-/// and `BootRom` and `Dfu` are Ingenic ones. The descriptors give no basis for
-/// naming one vendor's states with another vendor's names.
-/// [`MassStorage`](Mode::MassStorage) is the one mode any vendor's device can
-/// enter, and it means the same thing for all of them.
+/// Each backend has its own variants. `Maskrom` and `Loader` are Rockchip states,
+/// `BootRom` and `Dfu` are Ingenic ones, and `Fastboot` and `Adb` are Android's.
+/// The descriptors give no basis for naming one backend's states with another's
+/// names. [`MassStorage`](Mode::MassStorage) is the one mode any vendor's device
+/// can enter, and it means the same thing for all of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Rockchip maskrom: the BootROM is running. DRAM is uninitialized and
@@ -136,6 +186,12 @@ pub enum Mode {
     /// protocol. Its flash is reachable through the operating system's own block
     /// layer. On Linux, the [`block`](crate::block) backend opens it as a disk.
     MassStorage,
+    /// Android fastboot: a bootloader or fastbootd is serving
+    /// [`FASTBOOT_INTERFACE`]. It writes named partitions and reads none back.
+    Fastboot,
+    /// Android ADB: a running phone, a recovery, or recovery's sideload daemon is
+    /// serving [`ADB_INTERFACE`]. The daemon's banner says which.
+    Adb,
 }
 
 impl Mode {
@@ -147,6 +203,18 @@ impl Mode {
             Mode::BootRom => "boot ROM",
             Mode::Dfu => "DFU",
             Mode::MassStorage => "mass storage",
+            Mode::Fastboot => "fastboot",
+            Mode::Adb => "ADB",
+        }
+    }
+
+    /// The interface a device in this mode is driven through, for a mode that is
+    /// recognized by its interface, and `None` for every other mode.
+    pub fn interface(self) -> Option<InterfaceClass> {
+        match self {
+            Mode::Fastboot => Some(FASTBOOT_INTERFACE),
+            Mode::Adb => Some(ADB_INTERFACE),
+            Mode::Maskrom | Mode::Loader | Mode::BootRom | Mode::Dfu | Mode::MassStorage => None,
         }
     }
 }
@@ -154,9 +222,8 @@ impl Mode {
 /// A USB device detected in a boot or recovery state.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
-    /// Which vendor's backend owns this device. Natively, it is set from the
-    /// VID-filtered scan that found the device. In a browser,
-    /// [`Vendor::from_vid`] reads it from the device's vendor ID.
+    /// Which backend owns this device, as [`classify`] read it from the device's
+    /// descriptors.
     pub vendor: Vendor,
     /// USB vendor ID.
     pub vendor_id: u16,
@@ -195,62 +262,96 @@ pub struct DeviceInfo {
     pub device: web_sys::UsbDevice,
 }
 
-/// List connected Rockchip devices in a boot or recovery state.
+/// Name the backend that owns a device, and the mode it is in, from its
+/// descriptors. `None` is a device no backend of pyrographer's claims.
+///
+/// It is the rule both builds share. The native [`list`] runs it over every device
+/// on the bus. The web build runs it over the one device a chooser returned.
+///
+/// The interfaces are asked first. A device presenting [`FASTBOOT_INTERFACE`] or
+/// [`ADB_INTERFACE`] is Android, whatever its vendor ID says. Only a device with
+/// neither interface is classified by vendor ID.
+///
+/// A Rockchip device booted into Android answers ADB on [`ROCKCHIP_VID`], and a
+/// U-Boot fastboot gadget can be built with any vendor's ID. Read by its vendor ID,
+/// either one would be a maskrom or a loader by the parity of its `bcdUSB`. A
+/// rockusb command would then go to an ADB daemon.
+pub fn classify(
+    vendor_id: u16,
+    product_id: u16,
+    bcd_usb: u16,
+    interfaces: &[InterfaceClass],
+) -> Option<(Vendor, Mode)> {
+    if let Some(mode) = classify_android(interfaces) {
+        return Some((Vendor::Android, mode));
+    }
+    let mass_storage = interfaces
+        .iter()
+        .any(|interface| interface.class == CLASS_MASS_STORAGE);
+    match Vendor::from_vid(vendor_id)? {
+        Vendor::Rockchip => Some((Vendor::Rockchip, classify_rockchip(bcd_usb, mass_storage))),
+        Vendor::Ingenic => Some((Vendor::Ingenic, classify_ingenic(product_id, mass_storage))),
+        Vendor::Android => None,
+    }
+}
+
+/// Classify a device by the Android interfaces it presents, or `None` for a device
+/// that presents neither.
+///
+/// Fastboot is checked first. A device presenting both is a fastboot
+/// implementation with ADB beside it, and fastboot is the protocol its bootloader
+/// is waiting in.
+pub fn classify_android(interfaces: &[InterfaceClass]) -> Option<Mode> {
+    if interfaces.contains(&FASTBOOT_INTERFACE) {
+        Some(Mode::Fastboot)
+    } else if interfaces.contains(&ADB_INTERFACE) {
+        Some(Mode::Adb)
+    } else {
+        None
+    }
+}
+
+/// List every connected device a backend of pyrographer's claims, in its boot or
+/// recovery state.
+///
+/// It reads the bus once and runs [`classify`] over each device. A device no
+/// backend claims is left out.
 ///
 /// Native only. It blocks while the operating system lists its devices. A browser
 /// has no such list and cannot block, as the module documentation explains.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn list_rockchip() -> Result<Vec<DeviceInfo>> {
+pub fn list() -> Result<Vec<DeviceInfo>> {
     let devices = nusb::list_devices()
         .wait()
         .map_err(|e| Error::Transport(format!("cannot list USB devices: {e}")))?;
 
     Ok(devices
-        .filter(|dev| dev.vendor_id() == ROCKCHIP_VID)
-        .map(|dev| {
-            let mass_storage = dev
+        .filter_map(|dev| {
+            let interfaces: Vec<InterfaceClass> = dev
                 .interfaces()
-                .any(|interface| interface.class() == CLASS_MASS_STORAGE);
-            DeviceInfo {
-                vendor: Vendor::Rockchip,
+                .map(|interface| {
+                    InterfaceClass::new(
+                        interface.class(),
+                        interface.subclass(),
+                        interface.protocol(),
+                    )
+                })
+                .collect();
+            let (vendor, mode) = classify(
+                dev.vendor_id(),
+                dev.product_id(),
+                dev.usb_version(),
+                &interfaces,
+            )?;
+            Some(DeviceInfo {
+                vendor,
                 vendor_id: dev.vendor_id(),
                 product_id: dev.product_id(),
                 bcd_usb: dev.usb_version(),
-                mode: classify_rockchip(dev.usb_version(), mass_storage),
+                mode,
                 bus_id: dev.bus_id().to_string(),
                 device_address: dev.device_address(),
-            }
-        })
-        .collect())
-}
-
-/// List connected Ingenic devices in a boot or DFU state.
-///
-/// Native only, for the same reason [`list_rockchip`] is: a browser cannot scan
-/// the bus. It scans both the current [`INGENIC_VID`] and the legacy
-/// [`INGENIC_VID_LEGACY`], so an older part is listed and named. It classifies
-/// each device with [`classify_ingenic`].
-#[cfg(not(target_arch = "wasm32"))]
-pub fn list_ingenic() -> Result<Vec<DeviceInfo>> {
-    let devices = nusb::list_devices()
-        .wait()
-        .map_err(|e| Error::Transport(format!("cannot list USB devices: {e}")))?;
-
-    Ok(devices
-        .filter(|dev| dev.vendor_id() == INGENIC_VID || dev.vendor_id() == INGENIC_VID_LEGACY)
-        .map(|dev| {
-            let mass_storage = dev
-                .interfaces()
-                .any(|interface| interface.class() == CLASS_MASS_STORAGE);
-            DeviceInfo {
-                vendor: Vendor::Ingenic,
-                vendor_id: dev.vendor_id(),
-                product_id: dev.product_id(),
-                bcd_usb: dev.usb_version(),
-                mode: classify_ingenic(dev.product_id(), mass_storage),
-                bus_id: dev.bus_id().to_string(),
-                device_address: dev.device_address(),
-            }
+            })
         })
         .collect())
 }
@@ -272,11 +373,10 @@ pub fn list_ingenic() -> Result<Vec<DeviceInfo>> {
 ///
 /// A device that re-enumerated as mass storage is neither. Its low bit would
 /// classify it as one of two modes it is not in, so the interface class is checked
-/// first.
+/// first. [`classify`] has already set aside a device presenting an Android
+/// interface, for the same reason.
 ///
-/// The scan is native-only, but this rule is not. The web build classifies its
-/// picked device with it, from the descriptors WebUSB reports. The rule therefore
-/// takes two plain arguments, which either build can supply.
+/// The rule takes two plain arguments, which either build can supply.
 pub fn classify_rockchip(bcd_usb: u16, mass_storage: bool) -> Mode {
     if mass_storage {
         Mode::MassStorage
@@ -295,7 +395,7 @@ pub fn classify_rockchip(bcd_usb: u16, mass_storage: bool) -> Mode {
 /// family (`c309` on T-series, `1000` on X1000, ...), but is never `0x4d44`.
 ///
 /// The rule is therefore one known PID for DFU, and "any other PID on the vendor's
-/// VID is the boot ROM". It needs no per-SoC PID table. The Rockchip scan also
+/// VID is the boot ROM". It needs no per-SoC PID table. The Rockchip rule also
 /// avoids a product-ID table. There the product ID is ignored, and here one fixed
 /// PID decides the mode.
 ///
@@ -304,9 +404,8 @@ pub fn classify_rockchip(bcd_usb: u16, mass_storage: bool) -> Mode {
 /// belongs to the operating system's block layer, not to a boot protocol. Its PID
 /// would otherwise read as a boot ROM.
 ///
-/// Like the Rockchip rule, this takes plain arguments rather than a device. The web
-/// build therefore classifies a picked device from WebUSB's descriptors with the
-/// same logic.
+/// Like the Rockchip rule, this takes plain arguments rather than a device, so
+/// either build can supply them.
 pub fn classify_ingenic(product_id: u16, mass_storage: bool) -> Mode {
     if mass_storage {
         Mode::MassStorage
@@ -334,21 +433,54 @@ pub fn bcd_usb(major: u8, minor: u8, subminor: u8) -> u16 {
     (u16::from(major) << 8) | (u16::from(minor) << 4) | u16::from(subminor)
 }
 
+/// Every interface class a device the browser returned declares, across every
+/// alternate setting of every configuration the browser reports.
+///
+/// A device class of Mass Storage, declared on the device rather than an
+/// interface, is counted as an interface of that class. A device that has not been
+/// opened can report no configuration to read interfaces from, and the device
+/// descriptor is then all there is.
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn webusb_interfaces(device: &web_sys::UsbDevice) -> Vec<InterfaceClass> {
+    let mut interfaces = Vec::new();
+    if device.device_class() == CLASS_MASS_STORAGE {
+        interfaces.push(InterfaceClass::new(CLASS_MASS_STORAGE, 0, 0));
+    }
+
+    let mut configurations: Vec<web_sys::UsbConfiguration> =
+        device.configurations().iter().collect();
+    if configurations.is_empty()
+        && let Some(configuration) = device.configuration()
+    {
+        configurations.push(configuration);
+    }
+
+    for configuration in configurations {
+        for interface in configuration.interfaces().iter() {
+            for alternate in interface.alternates().iter() {
+                interfaces.push(InterfaceClass::new(
+                    alternate.interface_class(),
+                    alternate.interface_subclass(),
+                    alternate.interface_protocol(),
+                ));
+            }
+        }
+    }
+    interfaces
+}
+
 /// Describe a device the browser returned.
 ///
 /// It is the web implementation of the discovery seam. A page cannot scan a bus,
 /// so no scan precedes this call. A page receives one device, from a chooser only a
 /// user gesture can open. This function describes that single device and lists
 /// nothing else. It produces the same [`DeviceInfo`] the native scan produces,
-/// classified by the [`classify_rockchip`] and [`classify_ingenic`] rules both
-/// builds share.
+/// classified by the [`classify`] rule both builds share.
 ///
-/// [`Vendor::from_vid`] reads the vendor, and so the rule to apply, from the
-/// device. No per-vendor pass has established it, because one chooser carries every
-/// vendor's filter and returns one device. A vendor ID no backend claims is an
-/// [`Error`] naming it, not a default, so the function returns a [`Result`]. The
-/// two vendors encode the mode in different fields. A misread vendor would give a
-/// misread mode, and then a rockusb command sent to an Ingenic boot ROM.
+/// A device no backend claims is an [`Error`] naming its vendor ID, not a default,
+/// so the function returns a [`Result`]. The backends encode the mode in different
+/// fields. A misread backend would give a misread mode, and then a rockusb command
+/// sent to an Ingenic boot ROM or an ADB daemon.
 ///
 /// Two fields are left empty rather than invented. WebUSB reports no bus and no
 /// address, because it returns a device object, not a place.
@@ -362,40 +494,25 @@ pub fn bcd_usb(major: u8, minor: u8, subminor: u8) -> u16 {
 /// which is odd, and so a loader.
 #[cfg(target_arch = "wasm32")]
 pub fn describe_webusb(device: &web_sys::UsbDevice) -> Result<DeviceInfo> {
-    let vendor = Vendor::from_vid(device.vendor_id()).ok_or_else(|| {
-        Error::InvalidRequest(format!(
-            "the browser returned a device on vendor ID {:04x}, which is not one pyrographer \
-             has a backend for",
-            device.vendor_id()
-        ))
-    })?;
-
     let bcd_usb = bcd_usb(
         device.usb_version_major(),
         device.usb_version_minor(),
         device.usb_version_subminor(),
     );
 
-    // A device that has not been opened has no configuration to read interfaces
-    // from, so the class comes from the device descriptor when that is all there
-    // is. Neither is authoritative on its own -- a composite device declares its
-    // class per interface -- so both are consulted, and either one saying Mass
-    // Storage is enough.
-    let mass_storage = device.device_class() == CLASS_MASS_STORAGE
-        || device.configuration().is_some_and(|configuration| {
-            configuration
-                .interfaces()
-                .iter()
-                .any(|interface| interface.alternate().interface_class() == CLASS_MASS_STORAGE)
-        });
-
-    // Each vendor's mode lives in a different field -- Rockchip's in the low bit
-    // of `bcdUSB`, Ingenic's in the product ID -- so the vendor decides which
-    // rule reads it, and both rules are the ones the native scan runs.
-    let mode = match vendor {
-        Vendor::Rockchip => classify_rockchip(bcd_usb, mass_storage),
-        Vendor::Ingenic => classify_ingenic(device.product_id(), mass_storage),
-    };
+    let (vendor, mode) = classify(
+        device.vendor_id(),
+        device.product_id(),
+        bcd_usb,
+        &webusb_interfaces(device),
+    )
+    .ok_or_else(|| {
+        Error::InvalidRequest(format!(
+            "the browser returned a device on vendor ID {:04x} with no fastboot or ADB \
+             interface, which is not one pyrographer has a backend for",
+            device.vendor_id()
+        ))
+    })?;
 
     Ok(DeviceInfo {
         vendor,
@@ -505,5 +622,138 @@ mod tests {
         assert!(USB_VENDOR_IDS.contains(&ROCKCHIP_VID));
         assert!(USB_VENDOR_IDS.contains(&INGENIC_VID));
         assert!(USB_VENDOR_IDS.contains(&INGENIC_VID_LEGACY));
+    }
+
+    /// Every interface the chooser filters on classifies as Android, so a device
+    /// the chooser hands back for its interface is one [`classify`] claims.
+    #[test]
+    fn every_interface_the_web_chooser_filters_on_has_a_backend() {
+        for interface in USB_INTERFACE_FILTERS {
+            assert_eq!(
+                classify(0x1234, 0x5678, 0x0200, &[interface]).map(|(vendor, _)| vendor),
+                Some(Vendor::Android),
+                "the chooser offers {interface:?}, which no backend claims"
+            );
+        }
+    }
+
+    /// The protocol byte is what separates ADB from fastboot. Both share the class
+    /// and subclass.
+    #[test]
+    fn the_protocol_byte_names_adb_or_fastboot() {
+        assert_eq!(classify_android(&[ADB_INTERFACE]), Some(Mode::Adb));
+        assert_eq!(
+            classify_android(&[FASTBOOT_INTERFACE]),
+            Some(Mode::Fastboot)
+        );
+        // The same class and subclass with another protocol is neither.
+        assert_eq!(
+            classify_android(&[InterfaceClass::new(0xff, 0x42, 0x02)]),
+            None
+        );
+        assert_eq!(classify_android(&[]), None);
+    }
+
+    /// A running phone presents MTP first and ADB after it. The ADB interface is
+    /// found wherever it sits.
+    #[test]
+    fn a_phone_presenting_mtp_before_adb_is_an_adb_device() {
+        let mtp = InterfaceClass::new(0x06, 0x01, 0x01);
+        assert_eq!(
+            classify(0x18d1, 0x4ee2, 0x0200, &[mtp, ADB_INTERFACE]),
+            Some((Vendor::Android, Mode::Adb))
+        );
+    }
+
+    /// A device presenting both protocols is waiting in fastboot.
+    #[test]
+    fn fastboot_outranks_adb_on_a_device_presenting_both() {
+        assert_eq!(
+            classify_android(&[ADB_INTERFACE, FASTBOOT_INTERFACE]),
+            Some(Mode::Fastboot)
+        );
+    }
+
+    /// A Rockchip device booted into Android answers ADB on Rockchip's vendor ID,
+    /// and a U-Boot fastboot gadget can be built with it. By the `bcdUSB` parity
+    /// alone, either one would read as maskrom or loader, and a verb would send a
+    /// rockusb command to an ADB daemon. The interface is asked first.
+    #[test]
+    fn an_android_interface_on_rockchips_vendor_id_is_android_not_rockusb() {
+        assert_eq!(
+            classify(ROCKCHIP_VID, 0x0006, 0x0200, &[ADB_INTERFACE]),
+            Some((Vendor::Android, Mode::Adb))
+        );
+        assert_eq!(
+            classify(ROCKCHIP_VID, 0x0006, 0x0201, &[FASTBOOT_INTERFACE]),
+            Some((Vendor::Android, Mode::Fastboot))
+        );
+        // The rockusb interface on the same vendor ID is still Rockchip's.
+        let rockusb = InterfaceClass::new(0xff, 0x06, 0x05);
+        assert_eq!(
+            classify(ROCKCHIP_VID, 0x350e, 0x0201, &[rockusb]),
+            Some((Vendor::Rockchip, Mode::Loader))
+        );
+        assert_eq!(
+            classify(ROCKCHIP_VID, 0x350e, 0x0200, &[rockusb]),
+            Some((Vendor::Rockchip, Mode::Maskrom))
+        );
+    }
+
+    /// An Ingenic boot ROM and DFU gadget classify as before, and an Android
+    /// interface on Ingenic's vendor ID is Android's.
+    #[test]
+    fn ingenic_devices_classify_by_product_id_unless_they_present_android() {
+        let dfu = InterfaceClass::new(0xfe, 0x01, 0x02);
+        assert_eq!(
+            classify(INGENIC_VID, INGENIC_DFU_PID, 0x0200, &[dfu]),
+            Some((Vendor::Ingenic, Mode::Dfu))
+        );
+        assert_eq!(
+            classify(INGENIC_VID, 0xc309, 0x0200, &[]),
+            Some((Vendor::Ingenic, Mode::BootRom))
+        );
+        assert_eq!(
+            classify(INGENIC_VID, 0xc309, 0x0200, &[FASTBOOT_INTERFACE]),
+            Some((Vendor::Android, Mode::Fastboot))
+        );
+    }
+
+    /// Mass storage is read from the interfaces, as each vendor's rule needs it.
+    #[test]
+    fn a_mass_storage_interface_is_mass_storage_on_either_vendor() {
+        let storage = InterfaceClass::new(CLASS_MASS_STORAGE, 0x06, 0x50);
+        assert_eq!(
+            classify(ROCKCHIP_VID, 0x350e, 0x0201, &[storage]),
+            Some((Vendor::Rockchip, Mode::MassStorage))
+        );
+        assert_eq!(
+            classify(INGENIC_VID, INGENIC_DFU_PID, 0x0200, &[storage]),
+            Some((Vendor::Ingenic, Mode::MassStorage))
+        );
+    }
+
+    /// A device on no claimed vendor ID, presenting no Android interface, is
+    /// nobody's.
+    #[test]
+    fn a_device_no_backend_claims_is_not_classified() {
+        let serial_adapter = InterfaceClass::new(0xff, 0xff, 0xff);
+        assert_eq!(classify(0x0403, 0x6001, 0x0200, &[serial_adapter]), None);
+    }
+
+    /// Only the Android modes name an interface to open.
+    #[test]
+    fn only_the_android_modes_name_an_interface() {
+        assert_eq!(Mode::Fastboot.interface(), Some(FASTBOOT_INTERFACE));
+        assert_eq!(Mode::Adb.interface(), Some(ADB_INTERFACE));
+        for mode in [
+            Mode::Maskrom,
+            Mode::Loader,
+            Mode::BootRom,
+            Mode::Dfu,
+            Mode::MassStorage,
+        ] {
+            assert_eq!(mode.interface(), None);
+        }
     }
 }

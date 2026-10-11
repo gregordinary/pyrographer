@@ -189,6 +189,21 @@ const SET_INTERFACE_REQUEST_TYPE: u8 = 0x01;
 /// The `bRequest` of a standard `SET_INTERFACE`.
 const SET_INTERFACE_REQUEST: u8 = 0x0b;
 
+/// Whether a bulk write of `len` bytes needs a zero-length packet after it, so the
+/// device can see where the write ends.
+///
+/// A USB device knows a transfer has ended when a packet arrives shorter than the
+/// endpoint's maximum packet size. A write whose length is a whole multiple of that
+/// size ends on a full packet, and only a zero-length packet after it marks the
+/// end. ADB needs the mark **\[DOC\]**: AOSP's Linux host adds one (`zero_mask` in
+/// `client/usb_linux.cpp`), and so does Tango in a browser **\[COMMUNITY\]**. The
+/// transports add it on an interface opened for ADB. Fastboot's data phase carries
+/// its own length, and its devices ignore a zero-length packet **\[DOC\]**, so a
+/// fastboot interface is opened without one.
+pub(crate) fn needs_zero_length_packet(len: usize, max_packet_size: usize) -> bool {
+    len != 0 && max_packet_size != 0 && len.is_multiple_of(max_packet_size)
+}
+
 /// A DFU gadget opened for the flash path: the claimed transport, and what only
 /// the descriptors carry.
 ///
@@ -778,5 +793,23 @@ mod tests {
             line.read(&mut buf).await?;
             line.set_baud(460_800).await
         });
+    }
+
+    /// A write that ends on a full packet needs the zero-length packet that marks
+    /// its end, and a write that ends on a short packet has its mark already.
+    #[test]
+    fn only_a_write_ending_on_a_full_packet_needs_a_zero_length_packet() {
+        use super::needs_zero_length_packet;
+        // A 64 KiB sideload block on a high-speed endpoint ends on a full packet.
+        assert!(needs_zero_length_packet(65_536, 512));
+        assert!(needs_zero_length_packet(512, 512));
+        assert!(needs_zero_length_packet(1024, 1024));
+        // An ADB header, 24 bytes, ends short.
+        assert!(!needs_zero_length_packet(24, 512));
+        assert!(!needs_zero_length_packet(513, 512));
+        // Nothing written needs no mark, and an endpoint that reports no packet
+        // size is asked for none rather than divided by zero.
+        assert!(!needs_zero_length_packet(0, 512));
+        assert!(!needs_zero_length_packet(512, 0));
     }
 }

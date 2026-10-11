@@ -1772,6 +1772,18 @@ fn mode_label(device: &DeviceInfo, ui: &mut egui::Ui) {
                      operating system owns it as a disk. Open it from Disks.",
                 );
         }
+        Mode::Fastboot => {
+            ui.label(device.mode.name()).explain(
+                "This Android device's bootloader, or fastbootd, is serving fastboot. It writes \
+                 named partitions and reads none back, so it is not opened for the block verbs.",
+            );
+        }
+        Mode::Adb => {
+            ui.label(device.mode.name()).explain(
+                "This Android device is serving ADB: a running phone, a recovery, or recovery's \
+                 sideload. It reaches no flash, so it is not opened for the block verbs.",
+            );
+        }
     }
 }
 
@@ -2017,6 +2029,11 @@ fn connection_controls(app: &mut App, ui: &mut egui::Ui, which: Which) {
             ui.spinner();
             ui.weak("bootstrapping");
         }
+        return;
+    }
+
+    // An Android device has no flash agent to open, so it offers no Open.
+    if mode.is_some_and(|mode| pyrographer_core::verbs::flash_agent_refusal(mode).is_some()) {
         return;
     }
 
@@ -10097,6 +10114,39 @@ mod tests {
         assert!(
             running > FOOT,
             "a job in flight puts the strip along the bottom: it only reaches {running}"
+        );
+    }
+
+    /// A phone in fastboot is listed and chosen like any device, and named by its
+    /// mode, but it has no flash agent, so its slot offers no Open.
+    #[test]
+    fn an_android_device_is_named_by_its_mode_and_offers_no_open() {
+        let mut app = an_app();
+        app.tab = Tab::Flash;
+        let phone = DeviceInfo {
+            vendor: pyrographer_core::discovery::Vendor::Android,
+            vendor_id: 0x18d1,
+            product_id: 0x4ee0,
+            bcd_usb: 0x0200,
+            mode: Mode::Fastboot,
+            bus_id: "003".to_string(),
+            device_address: 21,
+        };
+        app.session.devices_seen(vec![phone.clone()], 0.0);
+        app.session.select_target(phone.clone(), phone);
+
+        let seen = words(&mut app);
+        assert!(seen.contains("fastboot"), "the mode is named: {seen}");
+
+        let controls = tree(|ui| draw(&mut app, ui));
+        let names: Vec<String> = controls
+            .controls()
+            .iter()
+            .filter_map(|node| controls.announced(node))
+            .collect();
+        assert!(
+            !names.iter().any(|name| name == "Open"),
+            "a phone has no flash agent to open: {names:?}"
         );
     }
 }
