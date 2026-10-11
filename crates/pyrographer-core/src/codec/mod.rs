@@ -86,6 +86,10 @@
 //! its menu, with the selected entry marked, in a window that has no terminal
 //! emulator.
 //!
+//! [`uboot_reply`] reads what U-Boot prints for the commands pyrographer types at its
+//! prompt. The value `crc32` prints is one, and the size a TFTP load reports is
+//! another.
+//!
 //! # Checksums
 //!
 //! [`crc`] is the checksum arithmetic for the on-flash tables, the maskrom payload,
@@ -116,6 +120,7 @@ pub mod screen;
 pub mod sha256;
 pub mod sparse;
 pub mod splhdr;
+pub mod uboot_reply;
 pub mod wire;
 pub mod xmodem;
 pub mod zip;

@@ -80,6 +80,7 @@
 //! [`Serial`]: crate::transport::Serial
 
 use crate::codec::console::{Console, Pattern, text};
+use crate::codec::uboot_reply;
 use crate::console::{self, ConsoleSink, DEFAULT_READS, MAX_BYTES, Patience};
 use crate::progress::Cancel;
 use crate::transport::Serial;
@@ -540,6 +541,114 @@ impl<S: Serial> UBoot<S> {
         }
     }
 
+    /// Read one variable from the board's environment, with `printenv <name>`.
+    ///
+    /// A variable that is not set reads as [`None`], as
+    /// [`uboot_reply::variable`] reads U-Boot's answer. `name` is checked first,
+    /// because it is typed into a command line: a variable's name is letters,
+    /// digits and underscores, and anything else returns [`Error::InvalidRequest`].
+    pub async fn variable(
+        &mut self,
+        name: &str,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<Option<String>> {
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(Error::InvalidRequest(format!(
+                "{name:?} is not an environment variable's name. A name is letters, digits \
+                 and underscores"
+            )));
+        }
+        let printed = self.run(&format!("printenv {name}"), sink, cancel).await?;
+        Ok(uboot_reply::variable(&printed, name))
+    }
+
+    /// Type a command that holds the console while it waits for something else,
+    /// and return once it prints `ready`.
+    ///
+    /// `tftpsrv` is such a command: it says it is listening, then holds the console
+    /// until a transfer arrives over the network. [`run`](Self::run) cannot drive
+    /// it, because the prompt comes back only once the transfer is done. This
+    /// returns what the command printed up to `ready`, and
+    /// [`conclude`](Self::conclude) reads the rest.
+    ///
+    /// A command that returns to the prompt before `ready` did not start, and this
+    /// returns [`Error::Protocol`] carrying what U-Boot printed. So does a wait
+    /// that ends with neither.
+    pub async fn begin(
+        &mut self,
+        command: &str,
+        ready: &[u8],
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<Vec<u8>> {
+        if command.trim().is_empty() {
+            return Err(Error::InvalidRequest(
+                "a console command cannot be empty. An empty line only produces another prompt"
+                    .to_string(),
+            ));
+        }
+        self.send(command, sink, cancel).await?;
+
+        let found = console::look_for_patiently(
+            &mut self.serial,
+            &mut self.console,
+            &[
+                Pattern::line_start(self.prompt.as_bytes()),
+                Pattern::anywhere(ready),
+            ],
+            Patience::quiet_for(self.reads),
+            sink,
+            cancel,
+        )
+        .await?;
+        let Some(found) = found else {
+            return Err(Error::Protocol(format!(
+                "U-Boot printed neither {:?} nor its prompt after `{command}`. Recent console \
+                 output:\n{}",
+                text(ready),
+                self.console.tail_text()
+            )));
+        };
+        let printed = self.console.before(&found).to_vec();
+        self.console.consume(&found);
+        if found.pattern == 0 {
+            let said = text(trim_ends(&printed));
+            return Err(Error::Protocol(format!(
+                "U-Boot came back to the prompt after `{command}`, so it did not start. It said: \
+                 {}",
+                if said.is_empty() {
+                    "nothing at all".to_string()
+                } else {
+                    said
+                }
+            )));
+        }
+        Ok(printed)
+    }
+
+    /// Wait for a command [`begin`](Self::begin) started to return to the prompt,
+    /// and return what it printed since `ready`.
+    ///
+    /// The wait counts quiet reads, as every wait here does. A command still
+    /// printing its progress keeps the wait open.
+    pub async fn conclude(&mut self, sink: ConsoleSink<'_>, cancel: &Cancel) -> Result<Vec<u8>> {
+        let found = console::wait_for(
+            &mut self.serial,
+            &mut self.console,
+            &[Pattern::line_start(self.prompt.as_bytes())],
+            Patience::quiet_for(self.reads),
+            sink,
+            cancel,
+        )
+        .await
+        .map_err(|err| self.no_prompt(err))?;
+
+        let output = trim_ends(self.console.before(&found)).to_vec();
+        self.console.consume(&found);
+        Ok(output)
+    }
+
     /// Ask the board for its current boot order, and report what an override would
     /// set. This is the dry run.
     ///
@@ -563,7 +672,7 @@ impl<S: Serial> UBoot<S> {
             .await?;
 
         Ok(BootPlan {
-            current: read_variable(&printed, BOOT_TARGETS),
+            current: uboot_reply::variable(&printed, BOOT_TARGETS),
             targets,
             // No path in this module emits `saveenv`; the environment stays in RAM.
             persistent: false,
@@ -733,20 +842,6 @@ fn check_targets(targets: &str) -> Result<String> {
         )));
     }
     Ok(tidied)
-}
-
-/// Read `name=value` out of what `printenv` printed.
-///
-/// U-Boot answers an unset variable with `## Error: "boot_targets" not defined`,
-/// which carries no `name=`. That answer reads as [`None`]: the finding that this
-/// build has no boot order at all, not a failure.
-fn read_variable(printed: &[u8], name: &str) -> Option<String> {
-    let needle = format!("{name}=");
-    let printed = text(printed);
-    let at = printed.find(&needle)?;
-    let rest = &printed[at + needle.len()..];
-    let line = rest.split('\n').next().unwrap_or(rest);
-    Some(line.trim().to_string())
 }
 
 /// Trim the line terminators a command's output is bracketed by.
@@ -1282,6 +1377,85 @@ mod tests {
             panic!("a gadget that did not start is a protocol failure: {result:?}");
         };
         assert!(message.contains("Unknown command 'rockusb'"), "{message}");
+    }
+
+    /// A command that holds the console is started and finished in two steps. The
+    /// first returns at the line that says it is ready, and the second reads to
+    /// the prompt it comes back to, with the progress it printed between.
+    #[test]
+    fn a_command_that_holds_the_console_is_begun_and_concluded() {
+        let steps = vec![
+            typed("tftpsrv"),
+            SerialStep::Rx(
+                b"tftpsrv\r\nUsing virtio-net#32 device\r\n\
+                  Listening for TFTP transfer on 192.168.1.1\r\n\
+                  Load address: 0x40400000\r\nLoading: *\x08"
+                    .to_vec(),
+            ),
+            SerialStep::Timeout,
+            SerialStep::Rx(
+                format!(
+                    "####\r\n\t 2.2 MiB/s\r\ndone\r\nBytes transferred = 4096 (1000 hex)\r\n\
+                     {DEFAULT_PROMPT}"
+                )
+                .into_bytes(),
+            ),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let cancel = Cancel::new();
+        let started =
+            pollster::block_on(uboot.begin("tftpsrv", b"Loading: ", &mut |_| {}, &cancel))
+                .expect("tftpsrv starts");
+        assert_eq!(
+            uboot_reply::load_address(&started),
+            Some(0x4040_0000),
+            "what it printed before it was ready comes back"
+        );
+        let ended =
+            pollster::block_on(uboot.conclude(&mut |_| {}, &cancel)).expect("tftpsrv returns");
+        assert_eq!(uboot_reply::bytes_transferred(&ended), Some(4096));
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A command that comes back to the prompt before it says it is ready did not
+    /// start, and the error carries what U-Boot said.
+    #[test]
+    fn a_command_that_returns_before_it_is_ready_did_not_start() {
+        let steps = vec![
+            typed("tftpsrv"),
+            echoed("tftpsrv", "*** ERROR: `ipaddr' not set\r\n"),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let result =
+            pollster::block_on(uboot.begin("tftpsrv", b"Loading: ", &mut |_| {}, &Cancel::new()));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("a command that did not start is a protocol failure: {result:?}");
+        };
+        assert!(message.contains("`ipaddr' not set"), "{message}");
+    }
+
+    /// A variable is read by name, and one that is not set reads as none. A name
+    /// that could carry a second command is refused before anything is typed.
+    #[test]
+    fn a_variable_is_read_and_a_missing_one_is_none() {
+        let steps = vec![
+            typed("printenv ipaddr"),
+            echoed("printenv ipaddr", "ipaddr=192.168.1.1\r\n"),
+            typed("printenv serverip"),
+            echoed(
+                "printenv serverip",
+                "## Error: \"serverip\" not defined\r\n",
+            ),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let cancel = Cancel::new();
+        let ip = pollster::block_on(uboot.variable("ipaddr", &mut |_| {}, &cancel)).unwrap();
+        assert_eq!(ip.as_deref(), Some("192.168.1.1"));
+        let none = pollster::block_on(uboot.variable("serverip", &mut |_| {}, &cancel)).unwrap();
+        assert_eq!(none, None);
+        let smuggled = pollster::block_on(uboot.variable("ipaddr; saveenv", &mut |_| {}, &cancel));
+        assert!(matches!(smuggled, Err(Error::InvalidRequest(_))));
+        uboot.into_serial().assert_drained();
     }
 
     /// A caller writes a device spec in the two forms U-Boot's own command takes.
