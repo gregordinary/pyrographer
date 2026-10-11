@@ -81,6 +81,11 @@
 //! [`wire`] renders what crossed a serial line, in both directions, as lines of hex
 //! and ASCII for a wire log.
 //!
+//! [`screen`] turns what a serial line printed into lines a person reads, acting on
+//! the few control sequences a bootloader draws with. A boot menu therefore reads as
+//! its menu, with the selected entry marked, in a window that has no terminal
+//! emulator.
+//!
 //! # Checksums
 //!
 //! [`crc`] is the checksum arithmetic for the on-flash tables, the maskrom payload,
@@ -107,6 +112,7 @@ pub mod rkboot;
 pub mod rkfw;
 pub mod rkparam;
 pub mod rockusb;
+pub mod screen;
 pub mod sha256;
 pub mod sparse;
 pub mod splhdr;
