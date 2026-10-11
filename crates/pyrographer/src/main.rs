@@ -112,6 +112,8 @@ COMMANDS:
     fastboot set-active <slot>    Make a slot the one the device boots
     fastboot cmd <text>           Send one fastboot command, ungated
                                   (see FASTBOOT OPTIONS)
+    sideload <package>            Send an update package to an Android
+                                  recovery's sideload (see SIDELOAD OPTIONS)
     help                          Show this help
 
 OPTIONS:
@@ -391,6 +393,21 @@ FASTBOOT OPTIONS (an Android device in fastboot):
     An Android device has no flash agent: fastboot reads no partition back. The
     block verbs refuse a phone, and the fastboot commands drive it.
 
+SIDELOAD OPTIONS (an Android recovery, at Apply update, Apply from ADB):
+    --device <bus>:<address>      Which device, as `list` prints it. Needed only
+                                  when more than one is serving ADB.
+    --wire-log <file>             Write every message to <file>, stamped, in hex
+                                  and ASCII. A whole package is in it.
+    --yes                         Confirm without asking.
+    --dry-run                     Print the plan and stop.
+
+    The plan names the state the phone connected in, the device it says it is,
+    and the device the package names in its own metadata. A package for another
+    device is refused before anything is sent. Recovery checks the package's
+    signature itself, and reads it twice: once to verify it and once to install
+    it. A sideload is not read back. Recovery's own checks are what stand
+    behind it.
+
 USBBOOT OPTIONS (Ingenic XBurst boot ROM -> DFU):
     --stage1 <file>               The DRAM-init stage (the SPL), uploaded first
     --stage1-addr <hex>           Where stage1 loads and runs, e.g. 0x80000000
@@ -586,6 +603,7 @@ fn run() -> Run {
         Some("console") => cmd_console(args),
         Some("uboot") => cmd_uboot(args),
         Some("fastboot") => android::cmd_fastboot(args),
+        Some("sideload") => android::cmd_sideload(args),
         Some("help") => {
             println!("{HELP}");
             Ok(())

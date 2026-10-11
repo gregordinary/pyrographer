@@ -6,6 +6,7 @@
 
 use std::io::{IsTerminal, Write};
 
+use pyrographer_core::adb::{self, Adb, PackageDevices, SideloadPlan};
 use pyrographer_core::codec::android_image::{self, IDENTIFY_LEN};
 use pyrographer_core::codec::fastboot::Variables;
 use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
@@ -16,8 +17,8 @@ use pyrographer_core::transport::UsbTransport;
 use pyrographer_core::{Error, verbs};
 
 use super::{
-    CliError, DeviceSelector, ProgressRenderer, Run, connected, device_option, human_bytes,
-    no_more, tapped, wire_log_option,
+    CliError, DeviceSelector, ProgressRenderer, Run, confirmed_that, connected, device_option,
+    human_bytes, no_more, tapped, wire_log_option,
 };
 
 /// Run a `fastboot` action.
@@ -403,6 +404,109 @@ fn fastboot_cmd(mut args: pico_args::Arguments) -> Run {
     Ok(())
 }
 
+/// `sideload <package>`: send an update package to recovery's sideload.
+///
+/// The phone has to be in recovery, at *Apply update*, *Apply from ADB*. The plan
+/// is printed first: the state the phone connected in, the device it says it is,
+/// and the device the package names. A mismatch is refused before a byte goes out.
+/// Recovery checks the package's signature itself before it installs.
+pub(super) fn cmd_sideload(mut args: pico_args::Arguments) -> Run {
+    let selector = device_option(&mut args)?;
+    let wire = wire_log_option(&mut args)?;
+    let yes = args.contains("--yes");
+    let dry_run = args.contains("--dry-run");
+    let path: String = args.free_from_str().map_err(|_| {
+        CliError::Usage("sideload needs the update package, as in `sideload lineage.zip`".into())
+    })?;
+    no_more(args)?;
+
+    let mut package = FileAt::open(&path)?;
+    let device = choose_android(selector.as_ref(), Mode::Adb)?;
+    let transport = pollster::block_on(UsbTransport::open_android(&device))?;
+    tapped(transport, wire.as_deref(), |line| {
+        let mut adb = pollster::block_on(Adb::connect(line))?;
+        let plan = pollster::block_on(adb::plan_sideload(&adb, &mut package))?;
+        print!("{}", render_sideload_plan(&device, &path, &plan));
+        if let Some(why) = adb::sideload_refusal(&plan) {
+            return Err(Error::InvalidRequest(why).into());
+        }
+        if dry_run {
+            return Ok(());
+        }
+        if !confirmed_that(yes, NO_TERMINAL_FOR_SIDELOAD)? {
+            println!("Nothing was sent.");
+            return Ok(());
+        }
+
+        // Recovery reads the package to verify it and again to install it, so the
+        // bar is measured against twice its size.
+        let total = plan.size * 2;
+        let mut progress = ProgressRenderer::new("Sending", "Sent");
+        progress.render(Progress::Started { total_bytes: total });
+        let mut done = 0u64;
+        pollster::block_on(adb.sideload(
+            plan.confirm(),
+            &mut package,
+            &mut |n| {
+                done += n;
+                progress.render(Progress::Advanced {
+                    done_bytes: done.min(total),
+                    total_bytes: total,
+                });
+            },
+            &Cancel::new(),
+        ))?;
+        progress.render(Progress::Finished { done_bytes: done });
+        println!("Recovery reports the install done.");
+        Ok(())
+    })
+}
+
+/// What a non-interactive sideload is told.
+const NO_TERMINAL_FOR_SIDELOAD: &str = "this command installs an update package on the phone and \
+     needs confirmation, but no terminal is attached. Pass --yes to confirm it, or --dry-run to \
+     print the plan only.";
+
+/// The plan a sideload prints before it asks for agreement.
+fn render_sideload_plan(device: &DeviceInfo, path: &str, plan: &SideloadPlan) -> String {
+    let mut out = format!(
+        "Device:       {:04x}:{:04x}  {} ({})\n",
+        device.vendor_id,
+        device.product_id,
+        coordinate(device),
+        device.mode.name()
+    );
+    out.push_str(&format!(
+        "State:        {}\n",
+        if plan.banner.state.is_empty() {
+            "not reported"
+        } else {
+            &plan.banner.state
+        }
+    ));
+    out.push_str(&format!(
+        "Phone says:   {}\n",
+        plan.banner.device().unwrap_or(fastboot::NOT_REPORTED)
+    ));
+    out.push_str(&format!(
+        "Package:      {path} ({})\n",
+        human_bytes(plan.size)
+    ));
+    out.push_str(&format!(
+        "Package for:  {}\n",
+        match &plan.package {
+            PackageDevices::Named(devices) => devices.join(", "),
+            PackageDevices::NoneNamed => "no device named".to_string(),
+            PackageDevices::Unreadable(why) => format!("not read: {why}"),
+        }
+    ));
+    out.push_str(
+        "\nRecovery checks the package's signature before it installs it, and asks on its own \
+         screen about one it cannot check.\n\n",
+    );
+    out
+}
+
 /// What a device's variables say, laid out for a person deciding what to do with
 /// the device.
 ///
@@ -547,5 +651,40 @@ mod tests {
         assert!(shown.contains("Unlocked now: no"), "{shown}");
         assert!(shown.contains("Sends:        oem unlock"), "{shown}");
         assert!(shown.contains(fastboot::UNLOCK_WARNING), "{shown}");
+    }
+
+    /// The sideload plan names the state, both ends' devices, and the package.
+    #[test]
+    fn the_sideload_plan_names_both_ends() {
+        let mut adb_phone = phone();
+        adb_phone.mode = Mode::Adb;
+        let plan = SideloadPlan {
+            size: 1 << 30,
+            banner: pyrographer_core::codec::adb::Banner::parse(
+                b"sideload::ro.product.device=dumpling;",
+            ),
+            package: PackageDevices::Named(vec!["dumpling".to_string()]),
+        };
+        let shown = render_sideload_plan(&adb_phone, "lineage.zip", &plan);
+        assert!(
+            shown.contains("Device:       18d1:4ee0  003:21 (ADB)"),
+            "{shown}"
+        );
+        assert!(shown.contains("State:        sideload"), "{shown}");
+        assert!(shown.contains("Phone says:   dumpling"), "{shown}");
+        assert!(
+            shown.contains("Package:      lineage.zip (1.00 GiB)"),
+            "{shown}"
+        );
+        assert!(shown.contains("Package for:  dumpling"), "{shown}");
+
+        let unread = SideloadPlan {
+            package: PackageDevices::Unreadable("it is compressed".to_string()),
+            ..plan
+        };
+        assert!(
+            render_sideload_plan(&adb_phone, "x.zip", &unread)
+                .contains("Package for:  not read: it is compressed")
+        );
     }
 }

@@ -24,7 +24,7 @@ use crate::codec::android_image::ImageKind;
 use crate::codec::fastboot::{self, MAX_REPLY_LEN, Reply, Variables};
 use crate::codec::sparse::Piece;
 use crate::image::ReadAt;
-use crate::progress::Cancel;
+use crate::progress::{Cancel, SentSink};
 use crate::transport::{BULK_DEADLINE, Transport};
 use crate::{Error, Result};
 
@@ -44,10 +44,6 @@ pub const SLOW_REPLY: Duration = Duration::from_secs(10 * 60);
 
 /// Where the `INFO` and `TEXT` lines a device sends are handed, as they arrive.
 pub type MessageSink<'a> = &'a mut dyn FnMut(&str);
-
-/// Where a data phase reports the bytes it has just sent, for a caller tallying
-/// progress across several downloads.
-pub type SentSink<'a> = &'a mut dyn FnMut(u64);
 
 /// How many bytes one bulk write carries in a data phase.
 ///

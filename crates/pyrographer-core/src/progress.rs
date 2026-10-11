@@ -42,6 +42,14 @@ pub enum Progress {
 /// Pass `&mut |_| {}` to ignore progress.
 pub type ProgressSink<'a> = &'a mut dyn FnMut(Progress);
 
+/// Where a driver reports the bytes it has just sent, for a caller tallying
+/// progress across more than one transfer.
+///
+/// A fastboot flash of a large image is several downloads, and a sideload sends
+/// the package more than once. The driver therefore reports each window's bytes,
+/// and the caller keeps the count. Pass `&mut |_| {}` to ignore them.
+pub type SentSink<'a> = &'a mut dyn FnMut(u64);
+
 /// A cancellation token shared between a caller and a running verb.
 ///
 /// Clones share one flag. The caller sets it with [`Cancel::cancel`] from

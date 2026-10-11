@@ -30,7 +30,8 @@
 //! MediaTek ones over the serial line.
 //!
 //! [`fastboot`] drives an Android bootloader over USB. It reads no partition back,
-//! so it has no `FlashAgent` either.
+//! so it has no `FlashAgent` either. [`adb`] connects to recovery's sideload and
+//! sends it an update package.
 //!
 //! Core never prints and never reads a clock, so every front-end uses it unchanged,
 //! and so does a test harness. A long operation emits [`progress`] events and takes
@@ -79,6 +80,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod adb;
 pub mod agent;
 pub mod block;
 pub mod bootstrap;
