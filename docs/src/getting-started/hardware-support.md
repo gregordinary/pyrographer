@@ -104,6 +104,13 @@ protocol comes from community tools, and the checksum it returns over BL2 agrees
 BPI-R3 log. BL2's UART download is read from MediaTek's own TF-A source. Whether a BL2 built for
 a RAM boot runs OpenWrt's published FIP for a flash medium is unsettled.
 
+## TFTP
+
+`tftp push`, `tftp serve` and `tftp receive` are `[UNVERIFIED]` against hardware, because no
+board's network port has run them. All three run against mainline U-Boot in QEMU on every run of
+the bench, in each direction. Each transfer there is checked with U-Boot's own `crc32`. On
+Windows, the socket behavior TFTP rests on is unmeasured.
+
 ## Block devices
 
 Block devices run on Linux. The bench under `bench/` in the repository runs the Block backend

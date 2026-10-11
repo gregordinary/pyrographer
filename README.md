@@ -85,6 +85,17 @@ Three commands work with a board's bootloader prompt over a serial line:
 - `term` hands the console to you, as a terminal program does. It sends a file to U-Boot's
   `loadx` or `loady`, and waits for an adapter that is unplugged to come back.
 
+Three commands move a file over a board's network port with TFTP:
+
+- `tftp push` sends a file to a board's TFTP server. Through a U-Boot prompt, it checks what
+  landed with U-Boot's own `crc32`.
+- `tftp serve` serves one file to the board that asks for it by name, and prints every name a
+  board asks for.
+- `tftp receive` takes one file a board writes.
+
+A push or a serve with no console reaches a board's recovery mode, which can write what it
+receives. Each runs a plan and a confirmation first, and says the transfer is not read back.
+
 The `fastboot` commands drive an Android device in fastboot. They read its variables, reboot
 it, boot an image from RAM, write a named partition, unlock the bootloader and change the
 active slot. `sideload` sends an update package to recovery. A fastboot write and an unlock each

@@ -9,6 +9,11 @@ section on this page names one part of the library and what it owns.
 code that consumes it runs unchanged over native transports (nusb, serial2) and browser ones
 (WebUSB, Web Serial).
 
+`Datagram` is the network seam, for TFTP. It binds sockets as well as using them, because a TFTP
+server answers each request from a socket of its own. Natively it is std's `UdpSocket`, and a
+scripted network stands in for a board in the tests. A browser has no UDP, so the web build has
+no implementation.
+
 ## Image seam
 
 The image seam is the other end of a long verb: the source of a write's bytes, and the
@@ -88,6 +93,17 @@ sideload it answers recovery's block requests from an image read at any offset.
 
 An Android device is found by the interface it presents rather than by its vendor ID, because
 each phone maker uses its own. Discovery asks the interface first, on every vendor ID.
+
+## TFTP
+
+`tftp` carries a file in the three directions boards use TFTP. It pushes to a board's server,
+serves a board that pulls, and receives what a board uploads. It consumes the `Datagram` seam,
+and `codec::tftp` decides what each end sends next. A server's listener only receives, and every
+answer goes out from a socket bound for that transfer.
+
+TFTP has no flash agent behind it. Through a U-Boot prompt, `tftp::push_through_uboot` closes a
+push with U-Boot's `crc32`. With no console, nothing can check what the board received. A
+push or a serve then plans first, takes a confirmed plan, and says it is not read back.
 
 ## Codecs
 

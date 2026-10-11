@@ -1,0 +1,204 @@
+# TFTP
+
+Three commands move a file over a board's network port with TFTP. `tftp push` sends a file to a
+board's TFTP server. `tftp serve` serves one file to a board that asks for it, and `tftp receive`
+takes one file a board writes. A board uses one of these directions, and which one depends on
+what it runs:
+
+| The board runs | It | Command |
+|---|---|---|
+| U-Boot's `tftpsrv`, or a recovery mode that waits to be sent an image | takes a write request | `tftp push` |
+| U-Boot's `tftpboot`, or a recovery mode that fetches a fixed file name | asks to read a file | `tftp serve` |
+| U-Boot's `tftpput` | asks to write a file | `tftp receive` |
+
+These commands, and every result on this page, are `[UNVERIFIED]` against hardware. They run
+against mainline U-Boot 2026.10 in QEMU on every run of the bench under `bench/`, in all three
+directions. Every transfer there is checked with U-Boot's own `crc32`.
+
+## The network
+
+A board in a recovery mode talks to fixed addresses. This machine therefore needs an address on
+the board's subnet, on the port wired to the board. A board's default address is often the address
+of a home router too. Wire the board to a port of its own, or use a direct cable.
+
+A push names the address this machine faces the board from, before anything is sent. A plan that
+shows an address on another network means the board is not reachable from this machine as it is
+set up.
+
+## Pushing through a U-Boot prompt
+
+Name the serial port U-Boot's console is on:
+
+```sh
+pyrographer tftp push openwrt.itb --port /dev/ttyUSB0
+```
+
+`tftp push` stops autoboot as `uboot` does, with Ctrl-C and nothing else until the prompt. It
+types `tftpsrv`, sends the file to the address `tftpsrv` says it listens on, and waits for U-Boot
+to report how many bytes it took. Then it runs `crc32` over the load address and that length,
+and compares U-Boot's checksum with the file's:
+
+```text
+Loaded openwrt.itb into the board's RAM at 0x40200000: 3.00 MiB in 512-byte blocks in
+lock-step. U-Boot's crc32 agrees with the file's, bae51297.
+Nothing was written to the board's storage.
+```
+
+The file goes to RAM only, so the command asks for no confirmation. `tftpsrv` agrees to no
+option, so a push to it always runs at 512-byte blocks, one at a time.
+
+| Option | What it does |
+|---|---|
+| `--to <address>` | Sets U-Boot's `ipaddr` to this address for this session, where it differs. Nothing is saved. Without it, the push goes to U-Boot's own `ipaddr`. |
+| `--addr <hex>` | Where U-Boot loads the file. The default is U-Boot's `loadaddr`. |
+| `--as <name>` | The name U-Boot is told. The default is the file's own name. |
+| `--baud`, `--prompt`, `--reads`, `--wire-log` | As for `uboot`. The wire log holds the console, not the network. |
+
+A load whose checksum disagrees with the file is refused:
+
+```text
+error: the board's RAM at 0x40200000 has a CRC-32 of deadbeef over 3150049 bytes, and the
+file's is bae51297
+```
+
+A push that fails leaves `tftpsrv` listening, so `tftp push` sends Ctrl-C to return the board to
+its prompt before it reports the failure. A U-Boot built without `tftpsrv` returns to its prompt
+at once, and the error quotes what it said.
+
+## Pushing to a recovery mode
+
+Name the board's server:
+
+```sh
+pyrographer tftp push openwrt.bin --to 192.168.1.1
+```
+
+With no console, a push reaches somebody's recovery mode, which can write what it receives to
+flash. The command prints a plan and asks first:
+
+```text
+This will send a file by TFTP to the server at 192.168.1.1:69.
+
+  file   openwrt.bin, 3.00 MiB
+  name   "openwrt.bin", the name the server is told
+  from   192.168.1.254, the address this machine faces 192.168.1.1 from
+  asks   once a second, for up to 30 seconds, until the server answers
+
+Warning: TFTP carries no checksum the board checks, and with no console nothing can ask the
+board what it received. A completed transfer says the board took every block, not what it did
+with them.
+A board in a recovery mode can write what it receives to its flash.
+Proceed? [y/N]
+```
+
+The push asks once a second until the server answers, so you can start it before the board's
+server starts. It asks for 1468-byte blocks, and uses whatever the server agrees to.
+
+| Option | What it does |
+|---|---|
+| `--to <address>[:<port>]` | The board's server. The port is 69 unless you name one. |
+| `--wait <seconds>` | How long to keep asking. The default is 30. |
+| `--as <name>` | The name the server is told. |
+| `--yes` | Confirm without asking. |
+| `--dry-run` | Print the plan and stop. |
+
+A server that never answers ends the push:
+
+```text
+error: nothing answered from 192.168.1.1:69 within 30s
+```
+
+## Serving a file a board pulls
+
+Name the file, and the address the board expects its server at:
+
+```sh
+pyrographer tftp serve recovery.itb --bind 192.168.1.254
+```
+
+A board in a recovery mode can write what it fetches. So `tftp serve` prints a plan and asks
+first, as a push with no console does. It binds the port before the plan, so a port it cannot
+bind is refused before you agree to anything.
+
+`tftp serve` serves one name, the file's own unless `--as` names another. It prints every request
+it hears, and refuses every other name. The name a board asks for is often what a failed recovery
+most needs to show:
+
+```text
+  192.168.1.1:1575 asks to read "wrong.bin"
+  refused 192.168.1.1:1575's request for "wrong.bin": this server serves "recovery.itb" and
+  nothing else
+```
+
+One complete transfer ends the serve. A transfer that fails partway is reported, and the server
+keeps listening, because a board in a recovery loop asks again. U-Boot's `tftpboot` asks for a
+window of blocks when its `tftpwindowsize` is above 1, and the server agrees to up to 64:
+
+```text
+Served "recovery.itb" to 192.168.1.1:1625: 3.00 MiB in 1468-byte blocks in windows of 16.
+```
+
+| Option | What it does |
+|---|---|
+| `--bind <address>[:<port>]` | Where to listen. The default is every address on port 69. |
+| `--as <name>` | The name the board asks for. |
+| `--yes` | Confirm without asking. |
+| `--dry-run` | Bind the port, print the plan, and stop. |
+
+## Receiving a file a board writes
+
+Name the output file, and the name the board writes:
+
+```sh
+pyrographer tftp receive factory.bin --name factory.bin --bind 192.168.1.254
+```
+
+Then at U-Boot's prompt, write the range with `tftpput`:
+
+```text
+=> tftpput 0x40400000 3010e1 factory.bin
+```
+
+`tftp receive` takes the first write of its name, and refuses every other request. It refuses to
+overwrite an existing file unless you pass `--force`. Once the last block is in, it waits for
+U-Boot's own timeout before it returns, in case U-Boot did not hear the last acknowledgment. It
+prints the CRC-32 of what it received, for you to compare with `crc32` over the same range at the
+prompt.
+
+## Port 69
+
+`tftp serve` and `tftp receive` listen on port 69, which needs privilege on Linux. Without it,
+the bind is refused, and the remedy names this program's own path:
+
+```text
+error: binding UDP port 69 on 192.168.1.254 needs a privilege this program does not have
+
+hint: on Linux, a port below 1024 needs root or the CAP_NET_BIND_SERVICE capability. Grant the
+capability to this program. An install replaces the file, so grant it again after each one:
+
+    sudo setcap cap_net_bind_service=+ep /usr/local/bin/pyrographer
+```
+
+The hint also names the sysctl that lets every program bind from port 69 up. A push needs no
+privilege, because the board listens and this machine sends from any port. On Windows and macOS,
+listening on port 69 is `[UNVERIFIED]`.
+
+An address this machine does not have is refused, and the error names it. So is a port another
+program holds, such as a TFTP server already running here.
+
+## What a transfer checks
+
+TFTP carries only UDP's optional checksum, and U-Boot checks nothing it receives. Every command
+prints the CRC-32 of what it carried. Through a U-Boot prompt, `tftp push` compares it with
+U-Boot's `crc32` itself. With no console, nothing can, so the plan says the transfer is not read
+back.
+
+`--verbose` prints each step of a transfer, from the request to the last acknowledgment. A silence
+that sent a window again shows too:
+
+```text
+  sent the write request to 192.168.1.1:69
+  192.168.1.1:1352 agreed to 512-byte blocks, in lock-step
+  sent block 1
+  acknowledged through block 1
+```

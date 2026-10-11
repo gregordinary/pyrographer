@@ -27,6 +27,7 @@
   - [Firmware packages and the ID block](reference/cli/firmware.md)
   - [Block devices](reference/cli/block-devices.md)
   - [Serial lines](reference/cli/serial.md)
+  - [TFTP](reference/cli/tftp.md)
   - [Android devices](reference/cli/android.md)
 - [The window](reference/gui.md)
 - [Accessibility](reference/accessibility.md)
