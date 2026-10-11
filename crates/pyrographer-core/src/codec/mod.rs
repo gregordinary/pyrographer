@@ -63,7 +63,9 @@
 //! # Android
 //!
 //! [`fastboot`] is the fastboot wire: command packets, the five reply prefixes, and
-//! the variables a device lists for `getvar:all`.
+//! the variables a device lists for `getvar:all`. [`sparse`] is the Android sparse
+//! image: its chunks indexed, its expanded runs, and its split into downloads that
+//! fit a device's limit.
 //!
 //! # Console
 //!
@@ -101,6 +103,7 @@ pub mod rkfw;
 pub mod rkparam;
 pub mod rockusb;
 pub mod sha256;
+pub mod sparse;
 pub mod splhdr;
 pub mod wire;
 pub mod xmodem;

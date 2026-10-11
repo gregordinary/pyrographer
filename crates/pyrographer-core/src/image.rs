@@ -71,6 +71,124 @@ pub trait ImageWriter {
     fn flush(&mut self) -> BoxFuture<'_, Result<()>>;
 }
 
+/// An image read at any offset, in any order.
+///
+/// [`ImageReader`] reads forward once, on purpose. A write streams its image and
+/// never holds it, and a source that can only go forward is the widest there is.
+/// Two readers need more. Recovery's sideload asks for the package's blocks by
+/// number, once to verify the package and again to install it. Splitting a sparse
+/// image reads its chunk headers before the first download's length is known.
+/// Both read through this seam instead.
+///
+/// Natively it is a file, read with std's positioned reads. In a browser it is a
+/// `Blob`, sliced at the offset asked for.
+pub trait ReadAt {
+    /// The image's length in bytes.
+    fn size(&self) -> u64;
+
+    /// Fill `buf` with the bytes at `offset`, or fail.
+    ///
+    /// A read that runs past the end is [`Error::Io`], as a short forward read is.
+    /// The caller asks only for ranges inside [`size`](Self::size).
+    fn read_at<'a>(&'a mut self, offset: u64, buf: &'a mut [u8]) -> BoxFuture<'a, Result<()>>;
+}
+
+/// The error a read past the end of an image gives.
+fn past_end(offset: u64, len: usize, size: u64) -> Error {
+    Error::Io(format!(
+        "a read of {len} bytes at byte {offset} runs past the end of a {size}-byte image"
+    ))
+}
+
+/// Bytes in memory are an image read at any offset.
+impl ReadAt for Vec<u8> {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_at<'a>(&'a mut self, offset: u64, buf: &'a mut [u8]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let start = usize::try_from(offset).map_err(|_| past_end(offset, buf.len(), 0))?;
+            let source = start
+                .checked_add(buf.len())
+                .and_then(|end| self.get(start..end))
+                .ok_or_else(|| past_end(offset, buf.len(), self.len() as u64))?;
+            buf.copy_from_slice(source);
+            Ok(())
+        })
+    }
+}
+
+/// A file read at any offset, with std's positioned reads. Native only.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct FileAt {
+    file: std::fs::File,
+    size: u64,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl FileAt {
+    /// Read `file` at any offset.
+    pub fn new(file: std::fs::File) -> Result<Self> {
+        let size = file
+            .metadata()
+            .map_err(|e| Error::Io(format!("cannot read the image's length: {e}")))?
+            .len();
+        Ok(Self { file, size })
+    }
+
+    /// Open the file at `path` to read at any offset.
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = std::fs::File::open(path)
+            .map_err(|e| Error::Io(format!("cannot open {}: {e}", path.display())))?;
+        Self::new(file)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ReadAt for FileAt {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at<'a>(&'a mut self, offset: u64, buf: &'a mut [u8]) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if offset
+                .checked_add(buf.len() as u64)
+                .is_none_or(|end| end > self.size)
+            {
+                return Err(past_end(offset, buf.len(), self.size));
+            }
+            read_exact_at(&self.file, buf, offset).map_err(|e| Error::Io(e.to_string()))
+        })
+    }
+}
+
+/// Fill `buf` from `offset` in `file`, with the platform's positioned read.
+#[cfg(unix)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+/// Fill `buf` from `offset` in `file`, with the platform's positioned read.
+///
+/// Windows has no positioned read that fills the buffer, so this loops until it
+/// has.
+#[cfg(windows)]
+fn read_exact_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0;
+    while done < buf.len() {
+        match file.seek_read(&mut buf[done..], offset + done as u64)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => done += n,
+        }
+    }
+    Ok(())
+}
+
 /// An [`ImageReader`] over anything that reads synchronously: a `File`, a
 /// `Cursor`, a slice.
 ///
@@ -190,5 +308,38 @@ mod tests {
         let buffered = sink.into_inner();
         assert_eq!(buffered.buffer(), b"", "the flush emptied the buffer");
         assert_eq!(buffered.into_inner().expect("nothing is left"), [1, 2, 3]);
+    }
+
+    /// Bytes are read at any offset, in any order, and a read past the end fails.
+    #[test]
+    fn bytes_in_memory_read_at_any_offset() {
+        let mut image: Vec<u8> = (0..=255).collect();
+        assert_eq!(image.size(), 256);
+        let mut buf = [0u8; 4];
+        pollster::block_on(image.read_at(200, &mut buf)).unwrap();
+        assert_eq!(buf, [200, 201, 202, 203]);
+        pollster::block_on(image.read_at(0, &mut buf)).unwrap();
+        assert_eq!(buf, [0, 1, 2, 3]);
+        let past = pollster::block_on(image.read_at(254, &mut buf));
+        assert!(matches!(past, Err(Error::Io(_))), "{past:?}");
+    }
+
+    /// A file is read at any offset, in any order, and a read past the end fails
+    /// before the file is asked.
+    #[test]
+    fn a_file_reads_at_any_offset() {
+        let path =
+            std::env::temp_dir().join(format!("pyrographer-read-at-{}.bin", std::process::id()));
+        std::fs::write(&path, (0..=255).collect::<Vec<u8>>()).unwrap();
+        let mut file = FileAt::open(&path).unwrap();
+        assert_eq!(file.size(), 256);
+        let mut buf = [0u8; 3];
+        pollster::block_on(file.read_at(250, &mut buf)).unwrap();
+        assert_eq!(buf, [250, 251, 252]);
+        pollster::block_on(file.read_at(1, &mut buf)).unwrap();
+        assert_eq!(buf, [1, 2, 3]);
+        assert!(pollster::block_on(file.read_at(255, &mut buf)).is_err());
+        drop(file);
+        let _ = std::fs::remove_file(&path);
     }
 }

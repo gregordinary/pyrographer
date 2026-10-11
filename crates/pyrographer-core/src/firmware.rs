@@ -46,10 +46,6 @@ const WINDOW_BYTES: usize = 1 << 20;
 /// rather than a loader. **\[WEAK\]**
 const MAX_LOADER_BYTES: u64 = 16 << 20;
 
-/// The four bytes an Android sparse image begins with: its magic, `0xED26FF3A`,
-/// little-endian. **\[DOC\]**
-const SPARSE_MAGIC: [u8; 4] = [0x3a, 0xff, 0x26, 0xed];
-
 /// The sector a package's offsets count, in bytes.
 ///
 /// An `mtdparts` list counts 512-byte sectors, and so does an ID block. A package
@@ -330,7 +326,7 @@ pub async fn read(
                 }
                 entry.size
             }
-            _ => entry.size.min(SPARSE_MAGIC.len() as u64),
+            _ => entry.size.min(crate::codec::sparse::MAGIC.len() as u64),
         };
         captures.push(Capture {
             entry: index,
@@ -425,7 +421,7 @@ pub async fn read(
         } else if entry.name == "package-file" {
             skipped.push(skip("the entry is the packing tool's own list of files"));
         } else {
-            if captured.is_some_and(|first| first.starts_with(&SPARSE_MAGIC)) {
+            if captured.is_some_and(|first| first.starts_with(&crate::codec::sparse::MAGIC)) {
                 return Err(refused(format!(
                     "partition image '{}' ({}) is an Android sparse image, which has to be \
                      expanded as it is written. pyrographer writes images raw, and does not expand \
@@ -744,7 +740,7 @@ pub(crate) mod tests {
     #[test]
     fn a_sparse_image_is_refused() {
         let mut sparse = vec![0u8; 100];
-        sparse[..4].copy_from_slice(&SPARSE_MAGIC);
+        sparse[..4].copy_from_slice(&crate::codec::sparse::MAGIC);
         let file = package(
             &a_loader(),
             &[
