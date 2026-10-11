@@ -62,7 +62,7 @@ fi
 use_cached_tools
 
 missing=()
-for tool in git make python3 qemu-system-aarch64 "${CROSS_COMPILE}gcc" bison flex; do
+for tool in git make python3 qemu-system-aarch64 "${CROSS_COMPILE}gcc" bison flex script; do
     command -v "$tool" >/dev/null || missing+=("$tool")
 done
 if [ ${#missing[@]} -gt 0 ]; then

@@ -600,7 +600,10 @@ come back and carries on. It waits under the adapter's `/dev/serial/by-id/` name
 that comes back under another node is still found. In the web flasher, a lost port ends the
 terminal, and you choose the port again.
 
-The terminal has run against mainline U-Boot in QEMU. It is `[UNVERIFIED]` against hardware.
+The pane runs the session `term` runs, which the U-Boot bench checks against mainline U-Boot in
+QEMU. The pane itself has been driven against that U-Boot by hand. It drew the boot menu as a menu
+and moved its selection with *Down*. Ctrl-C reached the prompt, and a typed command ran. It is
+`[UNVERIFIED]` against hardware.
 
 ### Driving a U-Boot prompt
 

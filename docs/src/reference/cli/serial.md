@@ -562,7 +562,8 @@ command for the same port.
   the file's.
 - With QEMU stopped, `term` waited for the port, and Ctrl-] then `q` left.
 
-It is `[UNVERIFIED]` against hardware.
+The U-Boot bench under `bench/` in the repository repeats the menu, the `loady` file and the
+leaving on every run. `term` is `[UNVERIFIED]` against hardware.
 
 The window has the same console flow, and a terminal of its own, as
 [The serial console](../gui.md#the-serial-console) describes.

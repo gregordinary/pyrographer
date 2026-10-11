@@ -1,0 +1,176 @@
+# U-Boot bench, 2026-10-11-161029
+
+host:   Linux 7.1.5-76070105-generic
+u-boot: v2026.10 (5508406582f6f7120dce0c4b3059819a41788db2), qemu_arm64 with bench/uboot/*.config
+qemu:   QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+rustc:  rustc 1.99.0 (b940084d7 2026-09-28)
+
+== pass 1: the base build, interrupted during its boot ==
+  board: QEMU with build-v2026.10-base/u-boot.bin, console /dev/pts/6, powered off
+  board: powered on
+  board: first output, before the CLI started: ""
+  $ pyrographer uboot --cmd version --port /dev/pts/6
+    | 
+    | 
+    | U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+    | 
+    | DRAM:  1 GiB
+    | using memory 0x7e44d000-0x7f48d000 for malloc()
+    | Core:  51 devices, 14 uclasses, devicetree: board
+    | Flash: 64 MiB
+    | Loading Environment from Flash...*** Warning - bad CRC, using default environment
+    | 
+    | In:    serial,usbkbd
+    | Out:   serial,vidconsole
+    | Err:   serial,vidconsole
+    | No USB controllers found
+    | Net:   No ethernet found.
+    | .[?25h
+    | .[2KHit any key to stop autoboot: 2.[2KHit any key to stop autoboot: 0
+    | => 
+    | At the prompt.
+    | <INTERRUPT>
+    | => version
+    | U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+    | 
+    | aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+    | GNU ld (GNU Binutils for Ubuntu) 2.42
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+  stdout> 
+  stdout> aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+  stdout> GNU ld (GNU Binutils for Ubuntu) 2.42
+  [ok] uboot reaches the prompt from partway through the boot: exit status: 0, U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+  [ok] and answers with U-Boot's version: U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+  [ok] the countdown was stopped, not run out: the banner is in the transcript, and no boot was attempted
+
+== pass 2: a prompt inside command output ==
+  $ pyrographer uboot --cmd crc32 0x40000000 0x100 --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | crc32 0x40000000 0x100
+    | crc32 for 40000000 ... 400000ff ==> e417ec0a
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> crc32 for 40000000 ... 400000ff ==> e417ec0a
+  [ok] crc32's `==> ` line comes back whole: crc32 for 40000000 ... 400000ff ==> e417ec0a
+  $ pyrographer uboot --cmd echo after-crc32 --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | echo after-crc32
+    | after-crc32
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> after-crc32
+  [ok] the next command reads its own output: after-crc32
+
+== pass 3: the port is claimed ==
+  $ pyrographer console --expect NEVER-PRINTED --reads 15 --port /dev/pts/6
+  $ pyrographer uboot --cmd version --port /dev/pts/6
+    | error: device is busy: serial port /dev/pts/6 is in use: another program holds its lock. A terminal such as tio or picocom holds the port for as long as it is open. Close it, then try again.
+    | 
+    | hint: another program or a kernel driver holds the device. Close any other terminal or flashing tool that has it open. A USB board that a kernel driver holds can need replugging.
+  [ok] a second pyrographer is refused: error: device is busy: serial port /dev/pts/6 is in use: another program holds its lock. A terminal such as tio or picocom holds the port for as long as it is open. Close it, then try again.
+  [ok] another program's lock is refused too: an independent flock on the port would block
+  $ pyrographer uboot --cmd version --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | version
+    | U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+    | 
+    | aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+    | GNU ld (GNU Binutils for Ubuntu) 2.42
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+  stdout> 
+  stdout> aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+  stdout> GNU ld (GNU Binutils for Ubuntu) 2.42
+  [ok] the port is free once the holder ends: exit status: 0, U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+
+== pass 4: a carriage return at a boot menu ==
+  board: QEMU with build-v2026.10-bootmenu/u-boot.bin, console /dev/pts/6, powered off
+  board: powered on
+    | 
+    | 
+    | U-Boot 2026.10 (Oct 11 2026 - 16:10:34 -0400)
+    | 
+    | DRAM:  1 GiB
+    | using memory 0x7e44c000-0x7f48c000 for malloc()
+    | Core:  51 devices, 14 uclasses, devicetree: board
+    | Flash: 64 MiB
+    | Loading Environment from Flash...*** Warning - bad CRC, using default environment
+    | 
+    | In:    serial,usbkbd
+    | Out:   serial,vidconsole
+    | Err:   serial,vidconsole
+    | No USB controllers found
+    | Net:   No ethernet found.
+    | .[?25h
+    | .7.[r.[999;999H.[6n.8Cannot persist EFI variables without system partition
+    | Missing TPMv2 device for EFI_TCG_PROTOCOL
+    | Missing RNG device for EFI_RNG_PROTOCOL
+    | .[?25l.[2J.[1;1H.[1;1H.[2K.[2;3H*** U-Boot Boot Menu ***.[0K.[3;1H.[2K.[8;1H.[2K.[9;3HPress UP/DOWN to move, ENTER to select, ESC to quit.[0K.[10;1H.[2K.[4;7H.[7m1. Run default boot command..[0m.[5;7H2. Danger install to NAND..[6;7H0. Exit.[8;3HHit any key to stop autoboot: 5 .[8;1H.[2K.[?25h.[2J.[1;1HDEFAULT-RAN
+  [ok] a carriage return runs the menu's default entry: at once, before the countdown moved. This is the keystroke uboot no longer sends
+
+== pass 5: Ctrl-C at a boot menu ==
+  board: QEMU with build-v2026.10-bootmenu/u-boot.bin, console /dev/pts/6, powered off
+  board: powered on
+  board: first output, before the CLI started: ""
+  $ pyrographer uboot --cmd echo at-the-prompt --port /dev/pts/6
+    | 
+    | 
+    | U-Boot 2026.10 (Oct 11 2026 - 16:10:34 -0400)
+    | 
+    | DRAM:  1 GiB
+    | using memory 0x7e44c000-0x7f48c000 for malloc()
+    | Core:  51 devices, 14 uclasses, devicetree: board
+    | Flash: 64 MiB
+    | Loading Environment from Flash...*** Warning - bad CRC, using default environment
+    | 
+    | In:    serial,usbkbd
+    | Out:   serial,vidconsole
+    | Err:   serial,vidconsole
+    | No USB controllers found
+    | Net:   No ethernet found.
+    | .[?25h
+    | .7.[r.[999;999H.[6n.8Cannot persist EFI variables without system partition
+    | Missing TPMv2 device for EFI_TCG_PROTOCOL
+    | Missing RNG device for EFI_RNG_PROTOCOL
+    | .[?25l.[2J.[1;1H.[1;1H.[2K.[2;3H*** U-Boot Boot Menu ***.[0K.[3;1H.[2K.[8;1H.[2K.[9;3HPress UP/DOWN to move, ENTER to select, ESC to quit.[0K.[10;1H.[2K.[4;7H.[7m1. Run default boot command..[0m.[5;7H2. Danger install to NAND..[6;7H0. Exit.[8;3HHit any key to stop autoboot: 5 .[8;1H.[2K.[?25h.[2J.[1;1H=> 
+    | At the prompt.
+    | echo at-the-prompt
+    | at-the-prompt
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> at-the-prompt
+  [ok] uboot reaches the prompt through the boot menu: exit status: 0, at-the-prompt
+  [ok] the menu was on the screen: its statusline is in the transcript
+  [ok] and no entry ran: neither entry's marker is in the transcript
+
+== pass 6: a person at the boot menu, with term ==
+  board: QEMU with build-v2026.10-bootmenu/u-boot.bin, console /dev/pts/6, powered off
+  board: powered on
+  board: first output, before the CLI started: "\n\nU"
+  $ script -qec "stty -g; pyrographer term --port /dev/pts/6 --send-ymodem payload.bin; stty -g" /dev/null
+  [ok] term shows the boot menu, and Ctrl-C closes it to the prompt: the menu's statusline, then the prompt
+  [ok] a file term sends to loady arrives whole: U-Boot's crc32 ac00c4d0, the file's ac00c4d0
+  [ok] Ctrl-] then q leaves, with the terminal's settings restored: exit status: 0, settings before and after alike: true
+
+== summary ==
+ok    uboot reaches the prompt from partway through the boot: exit status: 0, U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+ok    and answers with U-Boot's version: U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+ok    the countdown was stopped, not run out: the banner is in the transcript, and no boot was attempted
+ok    crc32's `==> ` line comes back whole: crc32 for 40000000 ... 400000ff ==> e417ec0a
+ok    the next command reads its own output: after-crc32
+ok    a second pyrographer is refused: error: device is busy: serial port /dev/pts/6 is in use: another program holds its lock. A terminal such as tio or picocom holds the port for as long as it is open. Close it, then try again.
+ok    another program's lock is refused too: an independent flock on the port would block
+ok    the port is free once the holder ends: exit status: 0, U-Boot 2026.10 (Oct 11 2026 - 16:10:31 -0400)
+ok    a carriage return runs the menu's default entry: at once, before the countdown moved. This is the keystroke uboot no longer sends
+ok    uboot reaches the prompt through the boot menu: exit status: 0, at-the-prompt
+ok    the menu was on the screen: its statusline is in the transcript
+ok    and no entry ran: neither entry's marker is in the transcript
+ok    term shows the boot menu, and Ctrl-C closes it to the prompt: the menu's statusline, then the prompt
+ok    a file term sends to loady arrives whole: U-Boot's crc32 ac00c4d0, the file's ac00c4d0
+ok    Ctrl-] then q leaves, with the terminal's settings restored: exit status: 0, settings before and after alike: true
+
+15 checks, 0 failed

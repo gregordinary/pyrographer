@@ -74,7 +74,7 @@ Run the bench with one command:
 
     ./bench/run-uboot-bench.sh
 
-The script fetches U-Boot v2026.10 into a cache directory, builds two images, and runs five
+The script fetches U-Boot v2026.10 into a cache directory, builds two images, and runs six
 passes. It tees the transcript to `bench/reports/uboot-<timestamp>.log`, and it needs no
 privilege. The cache is `~/.cache/pyrographer-bench`, or `$PYROGRAPHER_BENCH_CACHE`. A first run
 takes a minute or two, and a later run reuses the build.
@@ -92,6 +92,11 @@ only print markers.
 | 3. the port is claimed | base | that a second pyrographer and another program's lock are both refused while one holds the port, and that the port is free afterward |
 | 4. a carriage return at a boot menu | boot menu | that the keystroke the interrupt no longer sends runs the menu's default entry at once |
 | 5. Ctrl-C at a boot menu | boot menu | that `uboot` closes the menu and reaches the prompt with no entry run |
+| 6. a person at the boot menu, with `term` | boot menu | that Ctrl-C typed in `term` closes the menu to the prompt, that a file `term` sends to `loady` arrives whole by U-Boot's own `crc32`, and that Ctrl-] then `q` leaves with the terminal's settings restored |
+
+`term` reads its keys from a terminal and refuses a pipe. Pass 6 gives it one with util-linux's
+`script`, which runs the command on a pseudo-terminal of its own and passes on what the harness
+types.
 
 Each check prints `ok` or `FAIL` as it runs, and again in a summary. If any check fails, the
 script exits non-zero.
@@ -104,6 +109,7 @@ The script checks for these, and names any that is missing:
 - `qemu-system-aarch64`
 - A cross compiler, `aarch64-linux-gnu-gcc` by default
 - `bison` and `flex`
+- `script`, from util-linux
 
 U-Boot's build also needs OpenSSL's headers. If bison and flex are missing and the host has
 `apt-get`, the script fetches them into the cache without root:

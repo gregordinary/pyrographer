@@ -35,16 +35,24 @@
 //!
 //! It needs no privilege. Linux only: it watches `/proc` to know when the CLI has
 //! opened the port.
+//!
+//! # A person at a terminal
+//!
+//! `term` reads its keys from a terminal and refuses a pipe. The last pass gives it
+//! one with util-linux's `script`, which runs a command on a pseudo-terminal of its
+//! own and passes what the harness writes to it on as keys.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use pyrographer_core::codec::console::{Console, Pattern};
+use pyrographer_core::codec::crc::crc32;
 use pyrographer_core::console::{self, Patience};
 use pyrographer_core::progress::Cancel;
 use pyrographer_core::transport::{Serial, SerialTransport};
@@ -164,6 +172,159 @@ fn run(args: &Args, bench: &mut Bench) -> Result<(), String> {
         "and no entry ran",
         !reached.stderr.contains(DEFAULT_RAN) && !reached.stderr.contains(DANGER_RAN),
         "neither entry's marker is in the transcript",
+    );
+    drop(board);
+
+    println!();
+    println!("== pass 6: a person at the boot menu, with term ==");
+    let mut board = Board::start(args, menu, "menu")?;
+    board.power_on_until_it_speaks()?;
+    term_pass(args, &board, bench)?;
+    Ok(())
+}
+
+/// Drive `term` as a person would: close the boot menu with Ctrl-C, send a file to
+/// `loady`, check it with U-Boot's own `crc32`, and leave.
+///
+/// `script` gives `term` its terminal, and `stty -g` before and after says whether
+/// `term` left that terminal as it found it.
+fn term_pass(args: &Args, board: &Board, bench: &mut Bench) -> Result<(), String> {
+    let payload: Vec<u8> = (0..3000u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+        .collect();
+    let file = args
+        .work
+        .join(format!("term-payload-{}.bin", std::process::id()));
+    std::fs::write(&file, &payload).map_err(|e| format!("cannot write the payload: {e}"))?;
+
+    let command = format!(
+        "stty -g; '{}' term --port '{}' --send-ymodem '{}'; stty -g",
+        args.cli.display(),
+        board.pty,
+        file.display()
+    );
+    // What a person would type, as the other passes print it: the binary's own
+    // path and the payload's are this machine's, not the bench's.
+    println!(
+        "  $ script -qec \"stty -g; pyrographer term --port {} --send-ymodem payload.bin; \
+         stty -g\" /dev/null",
+        board.pty
+    );
+    let mut child = Command::new("script")
+        .args(["-qefc", &command, "/dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("cannot run script, from util-linux: {e}"))?;
+    let mut keys = child.stdin.take().ok_or("script took no input")?;
+    let seen: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let reader = {
+        let seen = seen.clone();
+        let mut out = child.stdout.take().ok_or("script gave no output")?;
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = out.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                seen.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        })
+    };
+    // Where the text after `from` first holds `needle`, waiting up to `secs`.
+    let wait_for = |needle: &str, from: usize, secs: u64| -> Option<usize> {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            {
+                let seen = seen.lock().unwrap();
+                let text = String::from_utf8_lossy(&seen[from.min(seen.len())..]).into_owned();
+                if let Some(at) = text.find(needle) {
+                    return Some(from + at + needle.len());
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        None
+    };
+    let mut press = |bytes: &[u8]| {
+        let _ = keys.write_all(bytes);
+        let _ = keys.flush();
+    };
+
+    let menu = wait_for("Connected to", 0, 10).and_then(|at| wait_for(BOOT_MENU, at, 20));
+    press(b"\x03");
+    let prompt = menu.and_then(|at| wait_for("=> ", at, 10));
+    bench.record(
+        "term shows the boot menu, and Ctrl-C closes it to the prompt",
+        prompt.is_some(),
+        if prompt.is_some() {
+            "the menu's statusline, then the prompt"
+        } else {
+            "the menu or the prompt never arrived"
+        },
+    );
+
+    press(b"loady\r");
+    let ready = prompt.and_then(|at| wait_for("Ready for binary", at, 10));
+    press(b"\x1ds");
+    let total = ready.and_then(|at| wait_for("Total Size", at, 30));
+    let total = total.and_then(|at| wait_for("=> ", at, 10));
+    press(b"crc32 $loadaddr $filesize\r");
+    let answered = total.and_then(|at| wait_for("==> ", at, 10).map(|end| (at, end)));
+    let board_sum = answered.and_then(|(_, end)| {
+        wait_for("\n", end, 5)?;
+        let seen = seen.lock().unwrap();
+        let text = String::from_utf8_lossy(&seen[end..]).into_owned();
+        Some(text.chars().take(8).collect::<String>())
+    });
+    let expected = format!("{:08x}", crc32(&payload));
+    bench.record(
+        "a file term sends to loady arrives whole",
+        board_sum.as_deref() == Some(expected.as_str()),
+        format!(
+            "U-Boot's crc32 {}, the file's {expected}",
+            board_sum.as_deref().unwrap_or("never came")
+        ),
+    );
+
+    press(b"\x1dq");
+    let status = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match child.try_wait().map_err(|e| e.to_string())? {
+                Some(status) => break Some(status),
+                None if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        }
+    };
+    let _ = reader.join();
+    let _ = std::fs::remove_file(&file);
+    let text = String::from_utf8_lossy(&seen.lock().unwrap()).into_owned();
+    // `stty -g` prints the settings as one line of hex fields between colons.
+    let settings: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            line.matches(':').count() > 10
+                && line.chars().all(|c| c == ':' || c.is_ascii_hexdigit())
+        })
+        .collect();
+    let restored = settings.len() == 2 && settings[0] == settings[1];
+    bench.record(
+        "Ctrl-] then q leaves, with the terminal's settings restored",
+        status.is_some_and(|status| status.success())
+            && text.contains("Left the terminal")
+            && restored,
+        match status {
+            Some(status) => format!("{status}, settings before and after alike: {restored}"),
+            None => "term did not leave".to_string(),
+        },
     );
     Ok(())
 }
