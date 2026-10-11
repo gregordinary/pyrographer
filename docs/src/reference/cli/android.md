@@ -4,7 +4,7 @@ An Android device in fastboot is driven by the `fastboot` commands. Fastboot is 
 phone's bootloader serves, and fastbootd serves the same protocol from Android's userspace. It
 writes named partitions and reads none back, so an Android device has no flash agent. The block
 verbs (`info`, `dump`, `flash` and `verify`) refuse a phone, and the commands on this page drive
-it instead.
+it instead. A phone in recovery takes an update package by `sideload`.
 
 Every command on this page is `[UNVERIFIED]`. Each is pinned against a scripted device, and no
 phone has answered one yet.
@@ -185,11 +185,55 @@ other actions gate or leave out, locking included. It is there for what a maker 
 unlock that takes a code: `oem unlock <code>` `[COMMUNITY]`. A command over 64 bytes is refused,
 because older bootloaders read no more.
 
+## Installing an update package by sideload
+
+`sideload` sends an update package, such as a LineageOS build, to the phone's recovery. On the
+phone, boot recovery, then choose *Apply update* and *Apply from ADB*. Recovery then serves ADB,
+and `list` shows the phone as `ADB`.
+
+```sh
+pyrographer sideload lineage-22.1-20260901-nightly-dumpling-signed.zip
+```
+
+```text
+Device:       18d1:d001  003:22 (ADB)
+State:        sideload
+Phone says:   dumpling
+Package:      lineage-22.1-20260901-nightly-dumpling-signed.zip (1.21 GiB)
+Package for:  dumpling
+
+Recovery checks the package's signature before it installs it, and asks on its own screen about
+one it cannot check.
+
+Proceed? [y/N]
+```
+
+The plan names the state the phone connected in, the device it says it is, and the device the
+package names in its own metadata. Two refusals come before anything is sent:
+
+- A phone that is not in recovery's sideload. The refusal says which menu entries start it.
+- A package that names its devices, sent to a phone that names itself as none of them.
+
+Where either side names nothing, there is nothing to compare, and the plan says so. Recovery
+makes its own checks either way, of the package's signature and of the device `[COMMUNITY]`. A
+package whose metadata is compressed is reported as not read, and recovery's checks still run.
+
+Recovery reads the package more than once: once to verify it, and again to install it
+`[UNVERIFIED]`. The progress line is measured against twice the package for that reason. A
+sideload is not read back. Recovery's own checks are what stand behind it.
+
+Recovery's sideload asks for no ADB authentication `[DOC]`. A phone serving ADB from a running
+system does ask, and `sideload` refuses it with what to do instead. A running `adb` server holds
+the phone's ADB interface, so stop it with `adb kill-server` first.
+
+`--dry-run` prints the plan and stops, and `--yes` answers the question.
+
 ## Seeing the wire
 
 Each fastboot command takes `--wire-log <file>`, and writes every command and reply to that file,
 in the layout [Serial lines](serial.md#seeing-the-wire) describes. A capture of `fastboot info`
-from a phone is what pins how its bootloader answers.
+from a phone is what pins how its bootloader answers. `sideload` takes `--wire-log` too, and its
+log holds the whole package.
 
 ## When a reply does not come
 

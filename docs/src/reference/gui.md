@@ -219,13 +219,25 @@ Each action opens the phone, runs, and lets it go, so the window holds no interf
 actions. A phone that reboots leaves the bus. The window forgets it and scans the bus again, and
 the phone appears in its new mode when it comes back.
 
-### The unlock gate
+A phone in recovery's sideload serves ADB. Its panel holds **Sideload**: *Choose...* picks the
+update package, and *Plan sideload...* reads the phone and the package. The plan takes the
+Android gate.
 
-The gate names the device, its product and serial, whether it reports itself unlocked now, and
-the exact command the unlock sends. Below them is the warning that the phone is erased. *Unlock*
-stays disabled until you type the device's coordinate, or in a tab until you pick the phone
-again. A phone that reports itself unlocked already gets the gate with the refusal on it, and no
-way to continue. The phone asks on its own screen once the command arrives.
+### The Android gate
+
+For an unlock, the gate names the device, its product and serial, whether it reports itself
+unlocked now, and the exact command the unlock sends. Below them is the warning that the phone is
+erased. For a sideload, it names the state the phone connected in, the device it says it is, the
+package, and the devices the package names.
+
+*Unlock* or *Sideload* stays disabled until you type the device's coordinate, or in a tab until
+you pick the phone again. The phone asks on its own screen once an unlock arrives.
+
+Three plans get the gate with the refusal on it, and no way to continue:
+
+- An unlock of a phone that reports itself unlocked already
+- A sideload to a phone that is not in recovery's sideload
+- A sideload of a package for another device
 
 Every Android action is `[UNVERIFIED]` against a phone.
 

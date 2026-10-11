@@ -62,6 +62,7 @@ device. The bench phones are a Nexus 5 and a OnePlus 5T.
 | `fastboot boot` | `[UNVERIFIED]` |
 | `fastboot unlock` | `[UNVERIFIED]` |
 | `fastboot set-active`, `fastboot cmd` | `[UNVERIFIED]` |
+| `sideload` | `[UNVERIFIED]` |
 
 ## Mainline U-Boot on a Rockchip board
 
