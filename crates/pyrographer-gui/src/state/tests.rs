@@ -3073,3 +3073,43 @@ fn a_sideload_plan_is_a_gate_confirmed_by_the_phones_coordinate() {
     let (_, confirmed) = session.confirm_android().expect("the coordinate confirms");
     assert!(matches!(confirmed, AndroidConfirmed::Sideload(_)));
 }
+
+/// A flash plan becomes the gate, and the coordinate typed back confirms a flash
+/// of it.
+#[test]
+fn a_flash_plan_is_a_gate_confirmed_by_the_phones_coordinate() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let phone = a_phone(25);
+    session.devices_seen(vec![phone.clone()], 0.0);
+    session.select_target(phone.clone(), phone.clone());
+
+    let work = session
+        .start_android(
+            ScriptedTransport::new(vec![
+                Step::ExpectWrite(b"getvar:all".to_vec()),
+                Step::Reply(b"INFOpartition-size:recovery: 0x2000".to_vec()),
+                Step::Reply(b"INFOhas-slot:recovery: no".to_vec()),
+                Step::Reply(b"INFOis-logical:recovery: no".to_vec()),
+                Step::Reply(b"OKAY".to_vec()),
+            ]),
+            AndroidTask::PlanFlash {
+                image: Box::new(b"ANDROID!".to_vec()),
+                partition: "recovery".to_string(),
+                slot: pyrographer_core::fastboot::SlotChoice::Active,
+                product: None,
+            },
+            Some(phone.clone()),
+            0.0,
+            no_wake(),
+        )
+        .expect("nothing else is running");
+    pollster::block_on(work.run());
+    assert!(session.harvest_android());
+    let pending = session.android_pending.as_mut().expect("the gate is up");
+    assert!(pending.refused.is_none(), "{:?}", pending.refused);
+    if let Confirmation::Typed { typed, .. } = &mut pending.confirmation {
+        *typed = "003:25".to_string();
+    }
+    let (_, confirmed) = session.confirm_android().expect("the coordinate confirms");
+    assert!(matches!(confirmed, AndroidConfirmed::Flash(_)));
+}

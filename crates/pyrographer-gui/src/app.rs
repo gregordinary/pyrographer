@@ -30,7 +30,7 @@ use crate::state::{
     Task, lock,
 };
 use crate::ui;
-use pyrographer_core::fastboot::UnlockVia;
+use pyrographer_core::fastboot::{SlotChoice, UnlockVia};
 
 // The two serial flows -- StarFive recovery and the bootloader console -- run in
 // both builds. Their *state* and their jobs are cross-platform and live on the
@@ -500,6 +500,13 @@ pub struct AndroidForm {
     pub show_unlock: bool,
     /// Whether the raw command part is revealed.
     pub show_command: bool,
+    /// The partition a flash writes, as typed.
+    pub flash_partition: String,
+    /// Which slot a flash aims at: `active`, `other`, or a letter.
+    pub flash_slot: String,
+    /// The product the device must answer before a flash, as typed. Empty arms
+    /// no check.
+    pub flash_product: String,
 }
 
 impl Default for AndroidForm {
@@ -510,6 +517,9 @@ impl Default for AndroidForm {
             command: String::new(),
             show_unlock: false,
             show_command: false,
+            flash_partition: String::new(),
+            flash_slot: "active".to_string(),
+            flash_product: String::new(),
         }
     }
 }
@@ -1603,6 +1613,35 @@ impl App {
         self.run_android(AndroidTask::PlanUnlock(self.android.via));
     }
 
+    /// Plan a flash of the chosen image to the typed partition, and put the plan on
+    /// the gate.
+    pub fn plan_flash(&mut self) {
+        let partition = self.android.flash_partition.trim().to_string();
+        if partition.is_empty() {
+            return;
+        }
+        let Some(slot) = SlotChoice::parse(self.android.flash_slot.trim()) else {
+            return self.failed(Error::InvalidRequest(format!(
+                "`{}` is not a slot choice. Use active, other, or a slot's letter",
+                self.android.flash_slot.trim()
+            )));
+        };
+        let product = Some(self.android.flash_product.trim().to_string())
+            .filter(|product| !product.is_empty());
+        let Some(image) = &self.session.image else {
+            return;
+        };
+        match image.read_at() {
+            Ok(image) => self.run_android(AndroidTask::PlanFlash {
+                image,
+                partition,
+                slot,
+                product,
+            }),
+            Err(error) => self.failed(error),
+        }
+    }
+
     /// Plan a sideload of the chosen package, and put the plan on the gate.
     pub fn plan_sideload(&mut self) {
         let Some(image) = &self.session.image else {
@@ -1622,22 +1661,28 @@ impl App {
         };
         let task = match confirmed {
             AndroidConfirmed::Unlock(confirmed) => AndroidTask::Unlock(confirmed),
-            AndroidConfirmed::Sideload(confirmed) => {
-                let image = match self.session.image.as_ref().map(PickedImage::read_at) {
-                    Some(Ok(image)) => image,
-                    Some(Err(error)) => return self.failed(error),
-                    None => {
-                        return self.failed(Error::InvalidRequest(
-                            "the package was set aside after the sideload was planned. Choose it \
-                             and plan again"
-                                .to_string(),
-                        ));
-                    }
-                };
-                AndroidTask::Sideload { confirmed, image }
-            }
+            AndroidConfirmed::Sideload(confirmed) => match self.planned_image() {
+                Ok(image) => AndroidTask::Sideload { confirmed, image },
+                Err(error) => return self.failed(error),
+            },
+            AndroidConfirmed::Flash(confirmed) => match self.planned_image() {
+                Ok(image) => AndroidTask::Flash { confirmed, image },
+                Err(error) => return self.failed(error),
+            },
         };
         self.run_android_on(handle, task);
+    }
+
+    /// The image a confirmed sideload or flash reads: the one chosen when it was
+    /// planned. Core refuses one whose length has changed since.
+    fn planned_image(&self) -> Result<platform::BoxedReadAt> {
+        match &self.session.image {
+            Some(image) => image.read_at(),
+            None => Err(Error::InvalidRequest(
+                "the image was set aside after the plan was made. Choose it and plan again"
+                    .to_string(),
+            )),
+        }
     }
 
     /// Make the typed slot the active one.

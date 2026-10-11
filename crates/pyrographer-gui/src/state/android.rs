@@ -11,7 +11,8 @@ use pyrographer_core::adb::{self, Adb, ConfirmedSideload, SideloadPlan};
 use pyrographer_core::codec::android_image;
 use pyrographer_core::codec::fastboot::Variables;
 use pyrographer_core::fastboot::{
-    self, ConfirmedUnlock, Fastboot, RebootTarget, UnlockPlan, UnlockVia,
+    self, ConfirmedFlash, ConfirmedUnlock, Fastboot, FlashPlan, RebootTarget, SlotChoice,
+    UnlockPlan, UnlockVia,
 };
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::transport::Transport;
@@ -43,6 +44,24 @@ pub enum AndroidTask {
     SetActive(String),
     /// Send one command as it is, ungated.
     Command(String),
+    /// Read what a flash would show before a person agrees to it.
+    PlanFlash {
+        /// The image, read at any offset.
+        image: BoxedReadAt,
+        /// The partition, as the person named it.
+        partition: String,
+        /// Which slot, on a partition with slots.
+        slot: SlotChoice,
+        /// The product the device must answer, if the person named one.
+        product: Option<String>,
+    },
+    /// Flash an image, as a person agreed to.
+    Flash {
+        /// The plan the person agreed to.
+        confirmed: ConfirmedFlash,
+        /// The image, read at any offset.
+        image: BoxedReadAt,
+    },
     /// Read what a sideload would show before a person agrees to it: the phone's
     /// banner, and the devices the package names.
     PlanSideload {
@@ -69,6 +88,8 @@ impl AndroidTask {
             AndroidTask::Unlock(_) => "Unlocking",
             AndroidTask::SetActive(_) => "Changing the active slot",
             AndroidTask::Command(_) => "Sending a fastboot command",
+            AndroidTask::PlanFlash { .. } => "Planning the flash",
+            AndroidTask::Flash { .. } => "Flashing",
             AndroidTask::PlanSideload { .. } => "Planning the sideload",
             AndroidTask::Sideload { .. } => "Sideloading",
         }
@@ -108,6 +129,13 @@ pub enum AndroidReport {
         command: String,
         /// The text of the device's `OKAY`.
         answer: String,
+    },
+    /// What a flash would write. This becomes a screen a person answers.
+    FlashPlanned(FlashPlan),
+    /// The device took every download of the image, and its `flash:`.
+    Flashed {
+        /// The partition written, with its slot's suffix.
+        target: String,
     },
     /// What a sideload would send. This becomes a screen a person answers.
     SideloadPlanned(SideloadPlan),
@@ -352,6 +380,41 @@ async fn execute<T: Transport>(
             .run(&command, fastboot::SLOW_REPLY, message)
             .await
             .map(|answer| AndroidReport::Answered { command, answer }),
+        AndroidTask::PlanFlash {
+            mut image,
+            partition,
+            slot,
+            product,
+        } => fastboot
+            .plan_flash(image.as_mut(), &partition, slot, product)
+            .await
+            .map(AndroidReport::FlashPlanned),
+        AndroidTask::Flash {
+            confirmed,
+            mut image,
+        } => {
+            let total = confirmed.plan().image_size;
+            let target = confirmed.plan().target.clone();
+            progress(Progress::Started { total_bytes: total });
+            let mut done = 0u64;
+            fastboot
+                .flash(
+                    confirmed,
+                    image.as_mut(),
+                    message,
+                    &mut |n| {
+                        done += n;
+                        progress(Progress::Advanced {
+                            done_bytes: done.min(total),
+                            total_bytes: total,
+                        });
+                    },
+                    cancel,
+                )
+                .await?;
+            progress(Progress::Finished { done_bytes: done });
+            Ok(AndroidReport::Flashed { target })
+        }
         AndroidTask::PlanSideload { .. } | AndroidTask::Sideload { .. } => {
             unreachable!("a sideload runs over ADB, above")
         }
@@ -616,5 +679,53 @@ mod tests {
             ended,
             Some(Ok(AndroidReport::Sideloaded { sent })) if sent == size
         ));
+    }
+
+    /// A flash is planned from the device's variables and the file, and the
+    /// confirmed plan downloads the image and flashes it.
+    #[test]
+    fn a_flash_is_planned_then_written() {
+        let image = b"ANDROID!kernel".to_vec();
+        let (ended, _) = run(
+            vec![
+                write("getvar:all"),
+                reply("INFOmax-download-size: 0x1000"),
+                reply("INFOpartition-size:recovery: 0x2000"),
+                reply("INFOhas-slot:recovery: no"),
+                reply("INFOis-logical:recovery: no"),
+                reply("OKAY"),
+            ],
+            AndroidTask::PlanFlash {
+                image: Box::new(image.clone()),
+                partition: "recovery".to_string(),
+                slot: SlotChoice::Active,
+                product: None,
+            },
+        );
+        let Some(Ok(AndroidReport::FlashPlanned(plan))) = ended else {
+            panic!("expected a plan, got {ended:?}");
+        };
+        assert_eq!(plan.target, "recovery");
+
+        let (ended, messages) = run(
+            vec![
+                write("download:0000000e"),
+                reply("DATA0000000e"),
+                Step::ExpectWrite(image.clone()),
+                reply("OKAY"),
+                write("flash:recovery"),
+                reply("INFOwriting"),
+                reply("OKAY"),
+            ],
+            AndroidTask::Flash {
+                confirmed: plan.confirm(),
+                image: Box::new(image),
+            },
+        );
+        assert!(matches!(
+            ended,
+            Some(Ok(AndroidReport::Flashed { ref target })) if target == "recovery"
+        ));
+        assert_eq!(messages, vec!["writing".to_string()]);
     }
 }

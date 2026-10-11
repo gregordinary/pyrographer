@@ -38,7 +38,7 @@ use pyrographer_core::bootstrap::{mediatek, starfive};
 use pyrographer_core::codec::ingenic_boot::CpuInfo;
 use pyrographer_core::codec::rkboot::LoaderImage;
 use pyrographer_core::discovery::DeviceInfo;
-use pyrographer_core::fastboot::{self, ConfirmedUnlock, UnlockPlan};
+use pyrographer_core::fastboot::{self, ConfirmedFlash, ConfirmedUnlock, FlashPlan, UnlockPlan};
 use pyrographer_core::partition::PartitionTable;
 use pyrographer_core::recovery::{self, ConfirmedRecovery, RecoveryPlan};
 use pyrographer_core::soc::Soc;
@@ -518,6 +518,8 @@ pub enum AndroidPlan {
     Unlock(UnlockPlan),
     /// A sideload, which installs an update package.
     Sideload(SideloadPlan),
+    /// A flash of an image to a named partition, which is not read back.
+    Flash(FlashPlan),
 }
 
 impl AndroidPlan {
@@ -527,6 +529,7 @@ impl AndroidPlan {
         match self {
             AndroidPlan::Unlock(plan) => fastboot::unlock_refusal(plan),
             AndroidPlan::Sideload(plan) => adb::sideload_refusal(plan),
+            AndroidPlan::Flash(plan) => fastboot::flash_refusal(plan),
         }
     }
 
@@ -535,6 +538,7 @@ impl AndroidPlan {
         match self {
             AndroidPlan::Unlock(plan) => AndroidConfirmed::Unlock(plan.confirm()),
             AndroidPlan::Sideload(plan) => AndroidConfirmed::Sideload(plan.confirm()),
+            AndroidPlan::Flash(plan) => AndroidConfirmed::Flash(plan.confirm()),
         }
     }
 }
@@ -547,6 +551,8 @@ pub enum AndroidConfirmed {
     /// A sideload. The job reads the package again, through the image the person
     /// chose, and core refuses one whose length changed since the plan.
     Sideload(ConfirmedSideload),
+    /// A flash, which reads the image again on the same terms.
+    Flash(ConfirmedFlash),
 }
 
 /// An Android plan waiting for a person to agree to it.
@@ -1601,6 +1607,9 @@ impl<T: Transport> Session<T> {
             }
             Ok(AndroidReport::SideloadPlanned(plan)) => {
                 self.awaiting_android(AndroidPlan::Sideload(plan), board.as_ref())
+            }
+            Ok(AndroidReport::FlashPlanned(plan)) => {
+                self.awaiting_android(AndroidPlan::Flash(plan), board.as_ref())
             }
             other => self.last = Some(other.map(Report::Android)),
         }

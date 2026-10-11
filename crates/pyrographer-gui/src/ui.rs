@@ -2216,9 +2216,19 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
              fastboot in Android's userspace.",
         );
 
-        let column = Column::fit(ui, &["Image", "Slot", "Command"]);
+        let column = Column::fit(
+            ui,
+            &[
+                "Image",
+                "Partition",
+                "Slot",
+                "Product",
+                "Active slot",
+                "Command",
+            ],
+        );
 
-        heading(ui, "Boot from RAM", Level::Part);
+        heading(ui, "Image", Level::Part);
         column.row(ui, "Image", |ui| {
             match &app.session.image {
                 Some(image) => {
@@ -2231,7 +2241,7 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
             }
             if ui
                 .add_enabled(free, egui::Button::new("Choose..."))
-                .named("Choose a boot image")
+                .named("Choose an image")
                 .explain_disabled(ANDROID_BUSY)
                 .clicked()
             {
@@ -2242,7 +2252,7 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
             if ui
                 .add_enabled(
                     free && app.session.image.is_some(),
-                    egui::Button::new("Boot"),
+                    egui::Button::new("Boot from RAM"),
                 )
                 .named("Boot the image from RAM")
                 .explain(
@@ -2256,8 +2266,58 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
             }
         });
 
-        heading(ui, "Slot", Level::Part);
+        heading(ui, "Flash", Level::Part);
+        column.field(ui, "Partition", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.android.flash_partition)
+                    .hint_text("recovery")
+                    .desired_width(SHORT_WIDTH),
+            )
+        });
         column.field(ui, "Slot", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.android.flash_slot)
+                    .hint_text("active")
+                    .desired_width(SHORT_WIDTH),
+            )
+        });
+        column.field(ui, "Product", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.android.flash_product)
+                    .hint_text("dumpling")
+                    .desired_width(SHORT_WIDTH),
+            )
+        });
+        column.under(ui, |ui| {
+            measured(ui, |ui| {
+                ui.weak(
+                    "Slot takes active, other, or a letter, and applies to a partition with \
+                     slots. Product, when filled in, must be what the device answers.",
+                );
+            });
+            if ui
+                .add_enabled(
+                    free && app.session.image.is_some()
+                        && !app.android.flash_partition.trim().is_empty(),
+                    egui::Button::new("Plan flash..."),
+                )
+                .named("Plan the flash")
+                .explain(
+                    "Read the device and the image, and show what the flash would write before \
+                     anything is written.",
+                )
+                .explain_disabled(
+                    "Choose an image and name a partition first, and wait for any job to finish.",
+                )
+                .clicked()
+            {
+                app.plan_flash();
+            }
+        });
+        column.under(ui, |ui| guard(ui, fastboot::NOT_READ_BACK));
+
+        heading(ui, "Active slot", Level::Part);
+        column.field(ui, "Active slot", |ui| {
             ui.add(egui::TextEdit::singleline(&mut app.android.slot).desired_width(SHORT_WIDTH))
         });
         column.under(ui, |ui| {
@@ -2468,6 +2528,14 @@ fn android_report(report: &AndroidReport, ui: &mut egui::Ui) {
             if !answer.is_empty() {
                 ui.monospace(answer);
             }
+        }
+        // Drawn only if a plan ever lands here rather than on its gate.
+        AndroidReport::FlashPlanned(plan) => {
+            ui.strong(format!("A flash would write `{}`.", plan.target));
+        }
+        AndroidReport::Flashed { target } => {
+            ui.strong(format!("Wrote `{target}`."));
+            ui.weak(fastboot::NOT_READ_BACK);
         }
         // Drawn only if a plan ever lands here rather than on its gate.
         AndroidReport::SideloadPlanned(plan) => {
@@ -6253,6 +6321,12 @@ fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
             "Recovery replaces what the package names.",
             Tone::Danger,
         ),
+        AndroidPlan::Flash(_) => screen_header(
+            ui,
+            "This overwrites a partition",
+            "Nothing here can be undone, and nothing is read back.",
+            Tone::Danger,
+        ),
     }
 
     egui::ScrollArea::vertical().show(ui, |ui| {
@@ -6315,6 +6389,70 @@ fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
                         });
                         ui.end_row();
                     }
+                    AndroidPlan::Flash(plan) => {
+                        ui.label("product");
+                        ui.monospace(match &plan.named_product {
+                            Some(named) => format!(
+                                "{} (named: {named})",
+                                plan.product.as_deref().unwrap_or(not_reported)
+                            ),
+                            None => plan.product.clone().unwrap_or(not_reported.to_string()),
+                        });
+                        ui.end_row();
+
+                        ui.label("unlocked");
+                        ui.monospace(match plan.unlocked {
+                            Some(true) => "yes",
+                            Some(false) => "no. A locked bootloader refuses a flash",
+                            None => not_reported,
+                        });
+                        ui.end_row();
+
+                        ui.label("partition");
+                        ui.monospace(match &plan.slot {
+                            Some(slot) => format!("{} (slot {slot})", plan.target),
+                            None => plan.target.clone(),
+                        });
+                        ui.end_row();
+
+                        ui.label("holds");
+                        ui.monospace(
+                            plan.partition_size
+                                .map(human_bytes)
+                                .unwrap_or(not_reported.to_string()),
+                        );
+                        ui.end_row();
+
+                        ui.label("image");
+                        ui.monospace(format!(
+                            "{}{}, {}",
+                            app.session
+                                .image
+                                .as_ref()
+                                .map(|image| format!("{} ", image.name))
+                                .unwrap_or_default(),
+                            human_bytes(plan.image_size),
+                            plan.kind.name()
+                        ));
+                        ui.end_row();
+
+                        if plan.written_size != plan.image_size {
+                            ui.label("lays down");
+                            ui.monospace(human_bytes(plan.written_size));
+                            ui.end_row();
+                        }
+
+                        ui.label("sends");
+                        ui.monospace(match (plan.splits().len(), plan.max_download) {
+                            (1, _) => "one download".to_string(),
+                            (n, Some(limit)) => format!(
+                                "{n} downloads of up to {} each, as sparse images",
+                                human_bytes(limit)
+                            ),
+                            (n, None) => format!("{n} downloads"),
+                        });
+                        ui.end_row();
+                    }
                 }
             });
 
@@ -6333,6 +6471,13 @@ fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
                      its own screen about one it cannot check. A sideload is not read back: \
                      recovery's own checks are what stand behind it.",
                 );
+            }
+            AndroidPlan::Flash(_) => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    egui::RichText::new("This write is not read back.").strong(),
+                );
+                prose(ui, fastboot::NOT_READ_BACK);
             }
         }
 
@@ -6408,6 +6553,7 @@ fn android_confirmation(app: &mut App, ui: &mut egui::Ui) {
         }
         let (act, named) = match app.session.android_pending.as_ref().map(|p| &p.plan) {
             Some(AndroidPlan::Sideload(_)) => ("Sideload", "Send the update package"),
+            Some(AndroidPlan::Flash(_)) => ("Flash", "Write the partition"),
             _ => ("Unlock", "Unlock the bootloader"),
         };
         if ui
@@ -10945,6 +11091,77 @@ mod tests {
                 .iter()
                 .any(|node| gate.announced(node).as_deref() == Some("Send the update package")),
             "the gate's act is named for what it does"
+        );
+    }
+
+    /// The flash gate names the partition and its slot, the image, and that the
+    /// write is not read back, and its act is named for what it does.
+    #[test]
+    fn the_flash_gate_says_what_lands_where_and_that_it_is_not_read_back() {
+        let mut app = an_app();
+        let phone = DeviceInfo {
+            vendor: pyrographer_core::discovery::Vendor::Android,
+            vendor_id: 0x18d1,
+            product_id: 0x4ee0,
+            bcd_usb: 0x0200,
+            mode: Mode::Fastboot,
+            bus_id: "003".to_string(),
+            device_address: 24,
+        };
+        app.session.devices_seen(vec![phone.clone()], 0.0);
+        app.session.select_target(phone.clone(), phone.clone());
+
+        let mut device = pyrographer_core::fastboot::Fastboot::new(
+            pyrographer_core::transport::testing::ScriptedTransport::new(vec![
+                pyrographer_core::transport::testing::Step::ExpectWrite(b"getvar:all".to_vec()),
+                pyrographer_core::transport::testing::Step::Reply(b"INFOcurrent-slot: b".to_vec()),
+                pyrographer_core::transport::testing::Step::Reply(
+                    b"INFOhas-slot:boot: yes".to_vec(),
+                ),
+                pyrographer_core::transport::testing::Step::Reply(
+                    b"INFOpartition-size:boot_b: 0x4000000".to_vec(),
+                ),
+                pyrographer_core::transport::testing::Step::Reply(
+                    b"INFOis-logical:boot_b: no".to_vec(),
+                ),
+                pyrographer_core::transport::testing::Step::Reply(b"OKAY".to_vec()),
+            ]),
+        );
+        let mut image = b"ANDROID!kernel".to_vec();
+        let plan = pollster::block_on(device.plan_flash(
+            &mut image,
+            "boot",
+            pyrographer_core::fastboot::SlotChoice::Active,
+            None,
+        ))
+        .unwrap();
+        app.session.android_pending = Some(state::AndroidPending {
+            plan: AndroidPlan::Flash(plan),
+            device: phone.clone(),
+            handle: phone,
+            confirmation: Confirmation::Typed {
+                expected: "003:24".to_string(),
+                typed: String::new(),
+            },
+            refused: None,
+        });
+
+        let seen = words(&mut app);
+        for wanted in [
+            "This overwrites a partition",
+            "boot_b (slot b)",
+            "64.00 MiB",
+            "a boot image",
+            "This write is not read back.",
+            fastboot::NOT_READ_BACK,
+        ] {
+            assert!(seen.contains(wanted), "{wanted} is on the gate: {seen}");
+        }
+        let gate = tree(|ui| draw(&mut app, ui));
+        assert!(
+            gate.controls()
+                .iter()
+                .any(|node| gate.announced(node).as_deref() == Some("Write the partition"))
         );
     }
 }
