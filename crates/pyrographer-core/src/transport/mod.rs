@@ -5,18 +5,22 @@
 //! it, so a scripted mock stands in for hardware in tests, and the verbs are
 //! written once.
 //!
-//! The seams are portable, and their implementations are not. There are four, one
-//! per seam per platform:
+//! The seams are portable, and their implementations are not. There are five, one
+//! per seam per platform where the platform has the seam:
 //!
 //! | Seam | Native | Browser |
 //! |---|---|---|
 //! | [`Transport`] | `UsbTransport`, over nusb | `WebUsbTransport`, over WebUSB |
 //! | [`Serial`] | `SerialTransport`, over serial2 | `WebSerialTransport`, over Web Serial |
+//! | [`Datagram`] | `UdpTransport`, over std's `UdpSocket` | none |
 //!
-//! nusb and serial2 call the operating system's own stacks, so they build on
-//! native targets only, not on `wasm32`. The module exports exactly the pair that
-//! runs where it is built. The names in the table are not links, because half of
-//! them are absent from any one build's documentation.
+//! nusb, serial2 and std's sockets call the operating system's own stacks, so they
+//! build on native targets only, not on `wasm32`. The module exports exactly the
+//! implementations that run where it is built. The names in the table are not links,
+//! because some of them are absent from any one build's documentation.
+//!
+//! A browser has no UDP. WebSocket and WebRTC each need the far end's consent, a
+//! handshake or ICE and DTLS, and a board's TFTP gives neither.
 //!
 //! # Two seams
 //!
@@ -26,6 +30,10 @@
 //! line accurately. [`Serial`] is therefore a second seam, and a backend names the
 //! seam it uses. The browser implementation of [`Serial`] needs the same
 //! `--cfg=web_sys_unstable_apis` that gates WebUSB.
+//!
+//! [`Datagram`] is the third seam, for TFTP. A datagram has boundaries a byte
+//! stream lacks, and a peer that can change. A TFTP server answers from a port it
+//! opens for each transfer. So this seam binds sockets as well as using them.
 
 #[cfg(not(target_arch = "wasm32"))]
 mod usb;
@@ -38,6 +46,12 @@ mod serial;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use serial::{PortName, REOPEN_EVERY, SerialTransport, serial_ports, stable_name};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod udp;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use udp::{UdpEndpoint, UdpTransport};
 
 // The chunk buffer is Web Serial's, but it is portable and it is tested, so it is
 // compiled under `test` on every target as well as in the build that uses it. See
@@ -64,6 +78,7 @@ mod wiretap;
 
 pub use wiretap::{WireSink, Wiretap};
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::Result;
@@ -436,6 +451,112 @@ impl<S: Serial + ?Sized> Serial for &mut S {
     }
 }
 
+/// A network that binds datagram sockets: the seam TFTP crosses.
+///
+/// It is async, as every seam is, though the native implementation blocks the
+/// thread it is driven on, as the native serial transport does. TFTP opens a socket for each
+/// transfer, so the seam binds as well as sends. A server's listener only
+/// receives, and every reply goes out from a socket of its own.
+///
+/// It binds at the address the caller names. Port 0 lets the system choose one,
+/// and [`DatagramSocket::local_addr`] reports which.
+pub trait Datagram {
+    /// A socket this network binds.
+    type Socket: DatagramSocket;
+
+    /// Bind a socket to `local`.
+    ///
+    /// The refusals are values a caller can act on:
+    ///
+    /// - [`Error::PrivilegedPort`](crate::Error::PrivilegedPort) for a port this
+    ///   program lacks the privilege to bind
+    /// - [`Error::AddressMissing`](crate::Error::AddressMissing) for an address this
+    ///   machine does not carry
+    /// - [`Error::PortInUse`](crate::Error::PortInUse) for a port another program holds
+    async fn bind(&mut self, local: SocketAddr) -> Result<Self::Socket>;
+}
+
+/// One bound datagram socket.
+///
+/// A send takes a whole datagram, and a receive returns one, with its source.
+/// **Every receive reports the source**, and a caller compares it. A connected
+/// socket drops datagrams from other addresses from then on. One that arrived
+/// before [`connect`](Self::connect) is still delivered after it, as measured on
+/// Linux.
+///
+/// [`Error::NotListening`](crate::Error::NotListening) says the far end's host reported
+/// the port closed. On Linux, only a connected socket reports one, once, on its next
+/// call. A send that reports it did not transmit, so a caller that retries sends again.
+/// The socket stays usable. When the next call is a receive and a datagram is already
+/// waiting, the error comes first and the datagram after it.
+pub trait DatagramSocket {
+    /// Send `datagram` to `peer`.
+    async fn send_to(&mut self, datagram: &[u8], peer: SocketAddr) -> Result<()>;
+
+    /// Send `datagram` to the peer [`connect`](Self::connect) named.
+    ///
+    /// A socket that is not connected returns
+    /// [`Error::InvalidRequest`](crate::Error::InvalidRequest).
+    async fn send(&mut self, datagram: &[u8]) -> Result<()>;
+
+    /// Receive one datagram into `buf` within `deadline`, and return its length and
+    /// its source.
+    ///
+    /// A datagram larger than `buf` is cut short. A receive that gets nothing before
+    /// the deadline returns [`Error::Timeout`](crate::Error::Timeout). A zero-length
+    /// datagram is a datagram, and returns a length of 0.
+    async fn recv_from_within(
+        &mut self,
+        buf: &mut [u8],
+        deadline: Duration,
+    ) -> Result<(usize, SocketAddr)>;
+
+    /// Send to and hear from `peer` alone, from now on.
+    ///
+    /// It sends nothing. On a socket bound to an unspecified address, the system
+    /// picks the local address that faces `peer`, and
+    /// [`local_addr`](Self::local_addr) reports it afterward. A peer the system has
+    /// no route to is [`Error::NoRoute`](crate::Error::NoRoute).
+    async fn connect(&mut self, peer: SocketAddr) -> Result<()>;
+
+    /// The address this socket is bound to.
+    fn local_addr(&self) -> Result<SocketAddr>;
+}
+
+/// The error a refused bind is, by what the system said.
+///
+/// The native seam and the scripted one both read a refusal here, so a test that
+/// scripts a refusal sees what the system's refusal raises.
+#[cfg(any(not(target_arch = "wasm32"), test, feature = "testing"))]
+fn bind_refusal(kind: std::io::ErrorKind, detail: &str, local: SocketAddr) -> crate::Error {
+    match kind {
+        std::io::ErrorKind::PermissionDenied => crate::Error::PrivilegedPort(local),
+        std::io::ErrorKind::AddrNotAvailable => crate::Error::AddressMissing(local.ip()),
+        std::io::ErrorKind::AddrInUse => crate::Error::PortInUse(local),
+        _ => crate::Error::Transport(format!("cannot bind a UDP socket to {local}: {detail}")),
+    }
+}
+
+/// The error a failed send or receive is, by what the system said. `peer` is the
+/// socket's peer, or where its last datagram went.
+#[cfg(not(target_arch = "wasm32"))]
+fn datagram_error(
+    kind: std::io::ErrorKind,
+    detail: &str,
+    peer: Option<SocketAddr>,
+) -> crate::Error {
+    let peer = peer.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0)));
+    match kind {
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset => {
+            crate::Error::NotListening(peer)
+        }
+        std::io::ErrorKind::HostUnreachable | std::io::ErrorKind::NetworkUnreachable => {
+            crate::Error::NoRoute(peer.ip())
+        }
+        _ => crate::Error::Transport(format!("a UDP datagram to or from {peer} failed: {detail}")),
+    }
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     //! A transport that replays a scripted conversation, so the backends and verbs
@@ -447,9 +568,13 @@ pub mod testing {
     //! desynchronized. The GUI is another crate, so a `cfg(test)` module is not
     //! visible to it.
 
-    use super::{Control, Serial, Signal, Transport};
+    use super::{Control, Datagram, DatagramSocket, Serial, Signal, Transport, bind_refusal};
     use crate::{Error, Result};
+    use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::io;
+    use std::net::SocketAddr;
+    use std::rc::Rc;
     use std::time::Duration;
 
     /// One turn of a scripted conversation.
@@ -887,6 +1012,299 @@ pub mod testing {
                     panic!("the code under test sent a break past the end of the serial script")
                 }
             }
+        }
+    }
+
+    /// One turn of a scripted network.
+    ///
+    /// It is the datagram counterpart of [`SerialStep`]. Sockets are numbered in the
+    /// order the code under test binds them, from 0. Each step names the socket it
+    /// belongs to, and the steps run in one order across every socket. The code
+    /// under test runs one task, so its calls come in one order too.
+    #[derive(Debug, Clone)]
+    pub enum NetStep {
+        /// The host binds a socket at exactly `local`, and the socket reports
+        /// `bound`, which carries the port the system would choose for port 0.
+        Bind {
+            /// The address the host asks for.
+            local: SocketAddr,
+            /// The address the socket reports.
+            bound: SocketAddr,
+        },
+        /// The host's bind at `local` is refused, as the system refuses with `kind`.
+        BindRefused {
+            /// The address the host asks for.
+            local: SocketAddr,
+            /// What the system says, read as the native seam reads it.
+            kind: io::ErrorKind,
+        },
+        /// The host connects socket `socket` to `peer`, and the socket reports
+        /// `local` as its address from then on.
+        Connect {
+            /// The socket.
+            socket: usize,
+            /// The peer it names.
+            peer: SocketAddr,
+            /// The address the socket reports afterward.
+            local: SocketAddr,
+        },
+        /// The host sends exactly `data` from socket `socket` to `to`.
+        Send {
+            /// The socket.
+            socket: usize,
+            /// Where the datagram goes.
+            to: SocketAddr,
+            /// The datagram, whole.
+            data: Vec<u8>,
+        },
+        /// A datagram from `from` reaches socket `socket`, and its next receive
+        /// returns it.
+        Arrive {
+            /// The socket.
+            socket: usize,
+            /// Its source.
+            from: SocketAddr,
+            /// The datagram, whole.
+            data: Vec<u8>,
+        },
+        /// The next receive on socket `socket` waits out its deadline.
+        Silence {
+            /// The socket.
+            socket: usize,
+        },
+        /// The next call on socket `socket`, a send or a receive, reports that
+        /// nothing listens at its peer. A send that meets it transmits nothing.
+        Refused {
+            /// The socket.
+            socket: usize,
+        },
+    }
+
+    /// The script a [`ScriptedNetwork`] and its sockets share.
+    struct NetScript {
+        steps: VecDeque<NetStep>,
+        bound: usize,
+    }
+
+    /// A [`Datagram`] network that asserts what the code under test binds and sends,
+    /// and replays scripted datagrams for it to receive.
+    ///
+    /// It pins a TFTP transfer against a scripted peer with no network, as
+    /// [`ScriptedSerial`] pins a serial transfer. Its sockets share its script.
+    pub struct ScriptedNetwork {
+        script: Rc<RefCell<NetScript>>,
+    }
+
+    impl ScriptedNetwork {
+        /// Create a network that plays out `steps` in order.
+        pub fn new(steps: Vec<NetStep>) -> Self {
+            Self {
+                script: Rc::new(RefCell::new(NetScript {
+                    steps: steps.into(),
+                    bound: 0,
+                })),
+            }
+        }
+
+        /// Panics unless every scripted step was used.
+        pub fn assert_drained(&self) {
+            let script = self.script.borrow();
+            assert!(
+                script.steps.is_empty(),
+                "{} scripted network steps were never reached: {:?}",
+                script.steps.len(),
+                script.steps
+            );
+        }
+    }
+
+    impl Datagram for ScriptedNetwork {
+        type Socket = ScriptedSocket;
+
+        async fn bind(&mut self, local: SocketAddr) -> Result<ScriptedSocket> {
+            let mut script = self.script.borrow_mut();
+            match script.steps.pop_front() {
+                Some(NetStep::Bind {
+                    local: expected,
+                    bound,
+                }) => {
+                    assert_eq!(
+                        local, expected,
+                        "the host bound an address the script did not expect"
+                    );
+                    let id = script.bound;
+                    script.bound += 1;
+                    Ok(ScriptedSocket {
+                        script: self.script.clone(),
+                        id,
+                        local: bound,
+                        connected: None,
+                        last_sent: None,
+                    })
+                }
+                Some(NetStep::BindRefused {
+                    local: expected,
+                    kind,
+                }) => {
+                    assert_eq!(
+                        local, expected,
+                        "the host bound an address the script did not expect"
+                    );
+                    Err(bind_refusal(kind, "scripted refusal", local))
+                }
+                Some(other) => panic!("the host bound {local} when the script expected {other:?}"),
+                None => panic!("the code under test bound {local} past the end of the script"),
+            }
+        }
+    }
+
+    /// A socket a [`ScriptedNetwork`] bound.
+    pub struct ScriptedSocket {
+        script: Rc<RefCell<NetScript>>,
+        id: usize,
+        local: SocketAddr,
+        connected: Option<SocketAddr>,
+        last_sent: Option<SocketAddr>,
+    }
+
+    impl std::fmt::Debug for ScriptedSocket {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ScriptedSocket")
+                .field("id", &self.id)
+                .field("local", &self.local)
+                .field("connected", &self.connected)
+                .finish()
+        }
+    }
+
+    impl ScriptedSocket {
+        /// The next step, which must belong to this socket.
+        fn next(&self, doing: &str) -> NetStep {
+            let step = self
+                .script
+                .borrow_mut()
+                .steps
+                .pop_front()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "socket {} {doing} past the end of the network script",
+                        self.id
+                    )
+                });
+            let owner = match &step {
+                NetStep::Connect { socket, .. }
+                | NetStep::Send { socket, .. }
+                | NetStep::Arrive { socket, .. }
+                | NetStep::Silence { socket }
+                | NetStep::Refused { socket } => Some(*socket),
+                NetStep::Bind { .. } | NetStep::BindRefused { .. } => None,
+            };
+            assert_eq!(
+                owner,
+                Some(self.id),
+                "socket {} {doing} when the script expected {step:?}",
+                self.id
+            );
+            step
+        }
+
+        fn refused(&self) -> Error {
+            Error::NotListening(
+                self.connected
+                    .or(self.last_sent)
+                    .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 0))),
+            )
+        }
+
+        fn sent(&mut self, data: &[u8], to: SocketAddr) -> Result<()> {
+            match self.next("sent") {
+                NetStep::Send {
+                    to: expected,
+                    data: bytes,
+                    ..
+                } => {
+                    assert_eq!(
+                        to, expected,
+                        "socket {} sent to an address the script did not expect",
+                        self.id
+                    );
+                    assert_eq!(
+                        data,
+                        &bytes[..],
+                        "socket {} sent a datagram the script did not expect",
+                        self.id
+                    );
+                    Ok(())
+                }
+                NetStep::Refused { .. } => Err(self.refused()),
+                other => panic!("socket {} sent when the script expected {other:?}", self.id),
+            }
+        }
+    }
+
+    impl DatagramSocket for ScriptedSocket {
+        async fn send_to(&mut self, datagram: &[u8], peer: SocketAddr) -> Result<()> {
+            self.last_sent = Some(peer);
+            self.sent(datagram, peer)
+        }
+
+        async fn send(&mut self, datagram: &[u8]) -> Result<()> {
+            let Some(peer) = self.connected else {
+                return Err(Error::InvalidRequest(
+                    "a send with no address needs a socket connected to its peer".to_string(),
+                ));
+            };
+            self.sent(datagram, peer)
+        }
+
+        async fn recv_from_within(
+            &mut self,
+            buf: &mut [u8],
+            deadline: Duration,
+        ) -> Result<(usize, SocketAddr)> {
+            match self.next("received") {
+                NetStep::Arrive { from, data, .. } => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    Ok((n, from))
+                }
+                NetStep::Silence { .. } => Err(Error::Timeout {
+                    what: "a UDP datagram",
+                    waited: deadline,
+                }),
+                NetStep::Refused { .. } => Err(self.refused()),
+                other => panic!(
+                    "socket {} received when the script expected {other:?}",
+                    self.id
+                ),
+            }
+        }
+
+        async fn connect(&mut self, peer: SocketAddr) -> Result<()> {
+            match self.next("connected") {
+                NetStep::Connect {
+                    peer: expected,
+                    local,
+                    ..
+                } => {
+                    assert_eq!(
+                        peer, expected,
+                        "socket {} connected to a peer the script did not expect",
+                        self.id
+                    );
+                    self.connected = Some(peer);
+                    self.local = local;
+                    Ok(())
+                }
+                other => panic!(
+                    "socket {} connected when the script expected {other:?}",
+                    self.id
+                ),
+            }
+        }
+
+        fn local_addr(&self) -> Result<SocketAddr> {
+            Ok(self.local)
         }
     }
 }

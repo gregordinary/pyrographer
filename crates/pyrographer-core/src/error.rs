@@ -10,6 +10,7 @@
 //! variant is added with the code that draws the distinction.
 
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 /// The result type used throughout the crate.
@@ -225,6 +226,67 @@ pub enum Error {
         available: Vec<String>,
     },
 
+    /// Nothing listens at a network address that was sent a datagram.
+    ///
+    /// The far end's host answered with an ICMP port-unreachable, and the local
+    /// network stack reported it. On Linux, only a connected socket reports one, on
+    /// its next call. A send that reports it did not transmit. The address is the
+    /// socket's peer, or where its last datagram went.
+    NotListening(SocketAddr),
+
+    /// A network peer sent nothing back before the host stopped waiting.
+    ///
+    /// Three causes look alike from the host's side:
+    ///
+    /// - A board's TFTP server that is not running
+    /// - An address that is not the board's
+    /// - A host with no address on the board's subnet
+    ///
+    /// U-Boot never sends an ICMP port-unreachable, so a U-Boot that stops listening
+    /// reads as silence too.
+    Unanswered {
+        /// The address that was waited on.
+        peer: SocketAddr,
+        /// How long the host waited, in all.
+        waited: Duration,
+    },
+
+    /// Binding a socket to a port needs a privilege this program does not have.
+    ///
+    /// On Linux, a port below the first unprivileged one (1024 unless a sysctl
+    /// lowers it) needs root or `CAP_NET_BIND_SERVICE`. A TFTP server listens on
+    /// port 69.
+    PrivilegedPort(SocketAddr),
+
+    /// This machine does not carry the address a socket was asked to bind.
+    ///
+    /// A board in a recovery mode talks to a fixed address. Binding that address is
+    /// the check that the host has it.
+    AddressMissing(IpAddr),
+
+    /// Another program already holds the port a socket was asked to bind, such as
+    /// a TFTP server running on this machine.
+    PortInUse(SocketAddr),
+
+    /// This machine has no route to a network address.
+    NoRoute(IpAddr),
+
+    /// What a board loaded into its RAM has a different CRC-32 from the file that
+    /// was sent.
+    ///
+    /// The board computed its checksum with U-Boot's `crc32`, over the address and
+    /// length the transfer reported. Nothing was written to the board's storage.
+    LoadMismatch {
+        /// Where the board holds what it loaded.
+        address: u64,
+        /// How many bytes the checksum covers.
+        bytes: u64,
+        /// The board's CRC-32.
+        board: u32,
+        /// The file's CRC-32.
+        file: u32,
+    },
+
     /// The caller asked for something the backend cannot address.
     ///
     /// Examples are a read that is not a whole number of sectors, and a range that
@@ -366,6 +428,43 @@ impl Error {
                  115200 8N1."
                     .to_string(),
             ),
+            Error::NotListening(_) => Some(
+                "nothing at that address listens for this transfer. A TFTP server that has not \
+                 started yet, or has ended, answers this way. Start the board's TFTP server, such \
+                 as U-Boot's tftpsrv or the board's recovery mode, and run this again."
+                    .to_string(),
+            ),
+            Error::Unanswered { .. } => Some(
+                "check that the board is in the mode that runs its TFTP server, and that the \
+                 address is the board's. This machine needs an address on the board's subnet, on \
+                 the port wired to the board. A firewall on this machine can also drop the \
+                 board's replies."
+                    .to_string(),
+            ),
+            Error::PrivilegedPort(addr) => Some(privileged_port_hint(*addr)),
+            Error::AddressMissing(ip) => Some(format!(
+                "a board in a recovery mode talks to a fixed address, so this machine needs \
+                 {ip} on the port wired to the board. Give that port the address, on the board's \
+                 subnet, then run this again. On Linux, for a /24 subnet:\n\
+                 \n    \
+                 sudo ip addr add {ip}/24 dev <interface>"
+            )),
+            Error::PortInUse(_) => Some(
+                "another program already listens on that port, such as a TFTP server like \
+                 tftpd-hpa or dnsmasq. Stop it while pyrographer listens, or bind another \
+                 address."
+                    .to_string(),
+            ),
+            Error::NoRoute(_) => Some(
+                "give the port wired to the board an address on the board's subnet, then run \
+                 this again."
+                    .to_string(),
+            ),
+            Error::LoadMismatch { .. } => Some(
+                "the board received other bytes than the file holds. TFTP carries no checksum \
+                 U-Boot checks, so a damaged datagram can arrive unnoticed. Send the file again."
+                    .to_string(),
+            ),
             Error::Internal(_) => Some(
                 "this is a fault in pyrographer itself, not in the device or the request. The \
                  details are printed to the terminal pyrographer was started from, if any. Start \
@@ -477,6 +576,39 @@ impl fmt::Display for Error {
                     write!(f, ". Its partitions are: {}", available.join(", "))
                 }
             }
+            Error::NotListening(addr) => write!(
+                f,
+                "nothing listens at {addr}: the network reported the port closed"
+            ),
+            Error::Unanswered { peer, waited } => write!(
+                f,
+                "nothing answered from {peer} within {:.0}s",
+                waited.as_secs_f64()
+            ),
+            Error::PrivilegedPort(addr) => write!(
+                f,
+                "binding UDP port {} on {} needs a privilege this program does not have",
+                addr.port(),
+                addr.ip()
+            ),
+            Error::AddressMissing(ip) => write!(f, "this machine does not have the address {ip}"),
+            Error::PortInUse(addr) => write!(
+                f,
+                "UDP port {} on {} is already in use by another program",
+                addr.port(),
+                addr.ip()
+            ),
+            Error::NoRoute(ip) => write!(f, "this machine has no route to {ip}"),
+            Error::LoadMismatch {
+                address,
+                bytes,
+                board,
+                file,
+            } => write!(
+                f,
+                "the board's RAM at {address:#x} has a CRC-32 of {board:08x} over {bytes} bytes, \
+                 and the file's is {file:08x}"
+            ),
             Error::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             Error::Io(m) => write!(f, "I/O error: {m}"),
             Error::Internal(m) => write!(f, "internal fault: {m}"),
@@ -487,6 +619,38 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// The remedy for a port this program may not bind, for the system it runs on.
+///
+/// On Linux it names three remedies, the capability first, with this program's own
+/// path in the `setcap` line. Elsewhere it names the one that holds on every
+/// system. Windows and macOS have not been measured. **\[UNVERIFIED\]**
+fn privileged_port_hint(addr: SocketAddr) -> String {
+    if cfg!(target_os = "linux") {
+        let program = std::env::current_exe()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|_| "<path to pyrographer>".to_string());
+        format!(
+            "on Linux, a port below 1024 needs root or the CAP_NET_BIND_SERVICE capability. \
+             Grant the capability to this program. An install replaces the file, so grant it \
+             again after each one:\n\
+             \n    \
+             sudo setcap cap_net_bind_service=+ep {program}\n\
+             \n\
+             Or let every program bind from port {port} up:\n\
+             \n    \
+             sudo sysctl net.ipv4.ip_unprivileged_port_start={port}\n\
+             \n\
+             Running pyrographer with sudo also works. A push to a board's server needs none \
+             of these.",
+            port = addr.port()
+        )
+    } else {
+        "the operating system refused this program the port. Run pyrographer as an \
+         administrator. A push to a board's server needs no privilege."
+            .to_string()
+    }
+}
 
 /// A byte string as a person reads one: hex pairs, then the printable ASCII.
 ///

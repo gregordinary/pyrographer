@@ -90,6 +90,12 @@
 //! prompt. The value `crc32` prints is one, and the size a TFTP load reports is
 //! another.
 //!
+//! # Network
+//!
+//! [`tftp`] is TFTP's packets and its option extension. It also holds both ends of
+//! a transfer as state machines: which blocks a sender sends next, and when a
+//! receiver acknowledges them.
+//!
 //! # Checksums
 //!
 //! [`crc`] is the checksum arithmetic for the on-flash tables, the maskrom payload,
@@ -120,6 +126,7 @@ pub mod screen;
 pub mod sha256;
 pub mod sparse;
 pub mod splhdr;
+pub mod tftp;
 pub mod uboot_reply;
 pub mod wire;
 pub mod xmodem;

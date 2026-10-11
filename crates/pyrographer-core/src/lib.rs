@@ -34,20 +34,26 @@
 //! so it has no `FlashAgent` either. [`adb`] connects to recovery's sideload and
 //! sends it an update package.
 //!
+//! [`tftp`] moves a file over a network, in the three directions boards use TFTP. It
+//! pushes to a board's server, serves a board that pulls, and receives what a board
+//! uploads. It crosses a third seam, the datagram seam in [`transport`].
+//!
 //! Core never prints and never reads a clock, so every front-end uses it unchanged,
 //! and so does a test harness. A long operation emits [`progress`] events and takes
 //! a cancellation token, and the caller renders them.
 //!
 //! # Portability
 //!
-//! The crate compiles for `wasm32`, apart from two native-only items:
+//! The crate compiles for `wasm32`, apart from the items that reach the operating
+//! system directly:
 //!
-//! - [`transport::UsbTransport`] speaks to the operating system's USB stack, which
-//!   a browser does not expose. WebUSB implements the same seam in a browser.
+//! - The native transports speak to the operating system's USB stack, its serial
+//!   ports and its sockets. WebUSB and Web Serial implement the first two seams in
+//!   a browser, and a browser has no UDP.
 //! - [`verbs::list`] scans the bus. A browser cannot, and WebUSB returns only the
 //!   device a person picked from a chooser.
 //!
-//! Both are `cfg`-gated to native targets. The rest of the crate is the same code
+//! These are `cfg`-gated to native targets. The rest of the crate is the same code
 //! on both.
 //!
 //! # Example
@@ -100,6 +106,7 @@ pub mod progress;
 pub mod recovery;
 pub mod soc;
 pub mod terminal;
+pub mod tftp;
 pub mod transport;
 pub mod uboot;
 pub mod verbs;

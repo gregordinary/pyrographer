@@ -60,13 +60,25 @@ const POLYNOMIAL_ROCKCHIP: u32 = 0x04c1_0db7;
 /// `0xCBF43926`, and a test asserts that value. The check value identifies which
 /// variant this is.
 ///
-/// It is computed a bit at a time, with no lookup table. Its inputs are GPT headers
-/// and entry arrays, SPL bodies, and the 1 MiB windows a DFU write is read back in.
-/// Each of them crosses USB or a serial line, which takes far longer than this
-/// loop. A table would add speed that no caller here needs, at the cost of 256
-/// constants that must be correct.
+/// It is computed a bit at a time, with no lookup table. Its inputs are partition
+/// tables, boot stages, and the windows and blocks a transfer carries. Each of them
+/// crosses USB, a serial line or a network, which takes far longer than this loop. A
+/// table would add speed that no caller here needs, at the cost of 256 constants that
+/// must be correct.
 pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
+    crc32_update(0, bytes)
+}
+
+/// [`crc32`] continued: the checksum of the bytes `crc` covers, followed by `bytes`.
+///
+/// `crc32_update(crc32(a), b)` equals [`crc32`] over `a` then `b`, and
+/// `crc32_update(0, b)` equals `crc32(b)`. zlib's `crc32()` continues the same way.
+/// A TFTP transfer checksums a file a block at a time with it, and holds no more
+/// than one block.
+pub fn crc32_update(crc: u32, bytes: &[u8]) -> u32 {
+    // The register holds the complement of a finished checksum, so continuing one
+    // undoes the final complement first.
+    let mut crc = !crc;
 
     for &byte in bytes {
         crc ^= u32::from(byte);
@@ -300,6 +312,19 @@ mod tests {
             let (a, b) = text.split_at(split);
             assert_eq!(crc32_rockchip_update(crc32_rockchip(a), b), whole);
         }
+    }
+
+    /// The standard checksum continues across a split as Rockchip's does, so a
+    /// transfer checked a block at a time is checked whole.
+    #[test]
+    fn the_standard_crc_continues_across_any_split() {
+        let text = b"Bytes transferred = 3150049 (3010e1 hex)";
+        let whole = crc32(text);
+        for split in 0..=text.len() {
+            let (a, b) = text.split_at(split);
+            assert_eq!(crc32_update(crc32(a), b), whole);
+        }
+        assert_eq!(crc32_update(0, b""), 0);
     }
 
     /// The test that keeps the two CRC-32s apart.

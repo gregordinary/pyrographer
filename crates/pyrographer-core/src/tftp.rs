@@ -1,0 +1,2560 @@
+//! TFTP in the three directions boards use it.
+//!
+//! This module is the I/O half of [`codec::tftp`](crate::codec::tftp), which frames
+//! the packets and decides what each end sends next. It carries them over the
+//! [`Datagram`] seam, so a scripted network stands in for a board in the tests.
+//!
+//! | Direction | The board | This module |
+//! |---|---|---|
+//! | Push | is the server, and takes a write request | [`push`], or [`push_through_uboot`] at a U-Boot prompt |
+//! | Pull | is the client, and asks to read | [`serve`] |
+//! | Upload | is the client, and asks to write | [`receive`] |
+//!
+//! # Sockets
+//!
+//! **A listener only receives.** A server binds port 69 to hear requests, and
+//! every answer, a refusal included, goes out from a socket bound for that
+//! transfer. A socket that never sends never hears an ICMP error, on Linux or on
+//! Windows, whatever the other sockets provoke.
+//!
+//! **A transfer's socket is connected to its peer** as soon as the peer is known.
+//! A server knows it at once, from the client's port on its request. A push knows
+//! it from the first reply, because a server answers from a port of its own. A
+//! connected socket hears [`Error::NotListening`] when the peer's port closes.
+//! Every receive still checks the source, because a datagram that arrived before
+//! the socket was connected is delivered after it.
+//!
+//! [`Error::NotListening`] before the first reply means the server is not up yet,
+//! and a push asks again within its budget. After the first reply, it ends the
+//! transfer. U-Boot never sends one, so a U-Boot that stops listening reads as
+//! silence, and silence ends a transfer after [`RETRIES`] sends.
+//!
+//! # Integrity
+//!
+//! TFTP carries only UDP's checksum, which is optional on IPv4, and U-Boot checks
+//! nothing it receives. Every transfer here reports the CRC-32 of the bytes it
+//! carried, for a caller to compare with the board's own `crc32`.
+//! [`push_through_uboot`] does that itself, and refuses a load whose checksums
+//! disagree. A push or a serve with no console has no checksum to compare with. It
+//! is not read back, and its plan says so in [`NOT_READ_BACK`].
+//!
+//! # Events
+//!
+//! A transfer reports each step it takes and each datagram it hears as an
+//! [`Event`], in the idiom of [`ModemEvent`](crate::modem::ModemEvent). A server
+//! reports every request it hears, whatever the name. A board asking for a name
+//! nobody expected is the most useful thing a failed recovery can say.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::ops::Range;
+use std::time::Duration;
+
+use crate::codec::crc::crc32_update;
+use crate::codec::tftp::{
+    self, Acked, Agreed, ErrorCode, Limits, MAX_DATAGRAM, Options, Packet, Received, Receiver,
+    Sender,
+};
+use crate::codec::uboot_reply;
+use crate::console::ConsoleSink;
+use crate::image::{ImageWriter, ReadAt};
+use crate::progress::{Cancel, Progress, ProgressSink, settle};
+use crate::transport::{Datagram, DatagramSocket, READ_DEADLINE, Serial};
+use crate::uboot::UBoot;
+use crate::{Error, Result};
+
+/// The most a server here agrees to: 1468-byte blocks, and windows of 64.
+///
+/// 1468 bytes is the largest block whose datagram fits an Ethernet frame without
+/// fragmentation. It is also the size U-Boot's `tftpboot` asks for. **\[DOC\]** The window
+/// bounds what one silence costs. **\[WEAK\]**
+pub const LIMITS: Limits = Limits {
+    block_size: 1468,
+    window_size: 64,
+};
+
+/// The block size a push asks for. `tftpsrv` answers with 512 whatever it is
+/// asked, and a server that agrees to more is used at what it agrees to.
+pub const PUSH_BLOCK_SIZE: u16 = 1468;
+
+/// How many times a window or an answer goes again on silence before a transfer
+/// ends. **\[WEAK\]**
+pub const RETRIES: u32 = 5;
+
+/// How long a silence lasts when no `timeout` option agreed another. **\[WEAK\]**
+pub const TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How often a push sends its request again while no server answers.
+pub const ASK_EVERY: Duration = Duration::from_secs(1);
+
+/// How many requests a push to a running `tftpsrv` sends before it stops. The
+/// server is already listening, so the first is answered. **\[WEAK\]**
+pub const UBOOT_ATTEMPTS: u32 = 5;
+
+/// What a transfer with no console says about what the board received.
+///
+/// Both front-ends show it in the plan of a push or a serve with no console.
+pub const NOT_READ_BACK: &str = "TFTP carries no checksum the board checks, and with no \
+     console nothing can ask the board what it received. A completed transfer says the board \
+     took every block, not what it did with them.";
+
+/// How many datagrams that are not an answer one wait reads before it counts as
+/// silence. A peer that sends nothing useful cannot hold a transfer open.
+const NOISE: u32 = 32;
+
+/// Something a transfer did or heard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A listener is bound, and waiting for a request. It sends nothing.
+    Listening {
+        /// Where it listens.
+        on: SocketAddr,
+    },
+    /// A request arrived at a listener. Every one is reported, whatever its name.
+    Requested {
+        /// Who asked.
+        from: SocketAddr,
+        /// The file name it asked for.
+        name: String,
+        /// Whether it asked to write, rather than to read.
+        write: bool,
+    },
+    /// A request was answered with an `ERROR`, from a socket bound for the answer.
+    Refused {
+        /// Who asked.
+        from: SocketAddr,
+        /// The file name it asked for.
+        name: String,
+        /// The message the `ERROR` carried.
+        why: String,
+    },
+    /// A push sent its write request. `attempt` counts from 1.
+    Asked {
+        /// The server.
+        to: SocketAddr,
+        /// Which attempt this is.
+        attempt: u32,
+    },
+    /// Both ends agreed how the transfer runs, and the data starts.
+    Agreed {
+        /// The peer, at the port it answers from.
+        with: SocketAddr,
+        /// What they agreed to.
+        agreed: Agreed,
+    },
+    /// A window of blocks went out. `resend` is 0 the first time, and counts the
+    /// resends after a silence.
+    Sent {
+        /// The window's first block, counting from 1.
+        first: u64,
+        /// Its last block.
+        last: u64,
+        /// Which resend this is.
+        resend: u32,
+    },
+    /// The receiver acknowledged every block through `block`.
+    Acknowledged {
+        /// The last block acknowledged, counting from 1.
+        block: u64,
+    },
+    /// An acknowledgment of the block acknowledged last, which sends nothing.
+    Duplicate {
+        /// Its number on the wire.
+        number: u16,
+    },
+    /// A block arrived in order.
+    Received {
+        /// Which block of the file it is, counting from 1.
+        block: u64,
+        /// How many bytes it carried.
+        len: usize,
+        /// Whether it was acknowledged, as the last of a window or of the file.
+        acked: bool,
+    },
+    /// A block arrived out of order: one already received, or one past a block
+    /// that is missing.
+    OutOfOrder {
+        /// Its number on the wire.
+        number: u16,
+        /// Whether the receiver answered it with an acknowledgment.
+        acked: bool,
+    },
+    /// Nothing arrived from the peer within the deadline.
+    Silence {
+        /// How long the wait lasted.
+        waited: Duration,
+    },
+    /// A datagram from an address that is not the peer's, which is ignored.
+    Stranger {
+        /// Its source.
+        from: SocketAddr,
+    },
+    /// A datagram that is not a TFTP packet, or not one the transfer expects at that
+    /// point, which is ignored.
+    Ignored {
+        /// Its source.
+        from: SocketAddr,
+        /// What it was.
+        why: String,
+    },
+    /// The network reported that nothing listens at the server yet, and the
+    /// request goes again.
+    NotListening {
+        /// The server.
+        at: SocketAddr,
+    },
+    /// A transfer a server started ended without completing, and the server listens
+    /// on.
+    Failed {
+        /// The client.
+        with: SocketAddr,
+        /// Why it ended.
+        why: String,
+    },
+}
+
+impl std::fmt::Display for Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Event::Listening { on } => write!(f, "listening on {on}, and sending nothing from it"),
+            Event::Requested { from, name, write } => write!(
+                f,
+                "{from} asks to {} {name:?}",
+                if *write { "write" } else { "read" }
+            ),
+            Event::Refused { from, name, why } => {
+                write!(f, "refused {from}'s request for {name:?}: {why}")
+            }
+            Event::Asked { to, attempt: 1 } => write!(f, "sent the write request to {to}"),
+            Event::Asked { to, attempt } => {
+                write!(f, "sent the write request to {to} again, attempt {attempt}")
+            }
+            Event::Agreed { with, agreed } => write!(
+                f,
+                "{with} agreed to {}-byte blocks, {}",
+                agreed.block_size,
+                if agreed.window_size == 1 {
+                    "in lock-step".to_string()
+                } else {
+                    format!("in windows of {}", agreed.window_size)
+                }
+            ),
+            Event::Sent {
+                first,
+                last,
+                resend,
+            } => {
+                if first == last {
+                    write!(f, "sent block {first}")?;
+                } else {
+                    write!(f, "sent blocks {first}-{last}")?;
+                }
+                if *resend > 0 {
+                    write!(f, " again, resend {resend}")?;
+                }
+                Ok(())
+            }
+            Event::Acknowledged { block } => write!(f, "acknowledged through block {block}"),
+            Event::Duplicate { number } => write!(
+                f,
+                "a second acknowledgment of block number {number}, which sends nothing"
+            ),
+            Event::Received { block, len, acked } => write!(
+                f,
+                "received block {block}, {len} bytes{}",
+                if *acked { ", acknowledged" } else { "" }
+            ),
+            Event::OutOfOrder { number, acked } => write!(
+                f,
+                "block number {number} arrived out of order{}",
+                if *acked {
+                    ", answered with the last block in order"
+                } else {
+                    ", dropped"
+                }
+            ),
+            Event::Silence { waited } => {
+                write!(f, "nothing arrived within {:.1}s", waited.as_secs_f64())
+            }
+            Event::Stranger { from } => write!(
+                f,
+                "ignored a datagram from {from}, which is not part of this transfer"
+            ),
+            Event::Ignored { from, why } => write!(f, "ignored {why} from {from}"),
+            Event::NotListening { at } => {
+                write!(f, "the network reports nothing listening at {at} yet")
+            }
+            Event::Failed { with, why } => write!(
+                f,
+                "the transfer to {with} ended without completing, and the server listens on: \
+                 {why}"
+            ),
+        }
+    }
+}
+
+/// Where a transfer reports its [`Event`]s.
+///
+/// It is a plain closure, the same idiom as [`ProgressSink`]. Pass `&mut |_| {}`
+/// to ignore them.
+pub type EventSink<'a> = &'a mut dyn FnMut(Event);
+
+/// What a completed transfer carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transferred {
+    /// The peer, at the port it used for the transfer.
+    pub peer: SocketAddr,
+    /// The local end of the transfer's socket.
+    pub local: SocketAddr,
+    /// How many bytes of the file it carried.
+    pub bytes: u64,
+    /// What the two ends agreed to.
+    pub agreed: Agreed,
+    /// The CRC-32 of those bytes, in the order they went, as U-Boot's `crc32`
+    /// computes it.
+    pub crc32: u32,
+    /// How many datagrams went again after a silence.
+    pub resent: u64,
+}
+
+/// The local address that faces `peer`: the one a socket sends to it from.
+///
+/// It binds a socket to the unspecified address of `peer`'s family and connects it,
+/// which sends nothing, and asks the socket where it ended up. A peer with no route
+/// is [`Error::NoRoute`].
+pub async fn facing<N: Datagram>(net: &mut N, peer: SocketAddr) -> Result<IpAddr> {
+    let unspecified = if peer.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let mut probe = net.bind(SocketAddr::new(unspecified, 0)).await?;
+    probe.connect(peer).await?;
+    Ok(probe.local_addr()?.ip())
+}
+
+/// A push to a server with no console behind it: what it sends, and to whom.
+///
+/// Only [`plan_push`] makes one, and only [`PushPlan::confirm`] turns it into the
+/// [`ConfirmedPush`] that [`push`] takes, so a push that was not confirmed does not
+/// compile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushPlan {
+    /// The server.
+    pub to: SocketAddr,
+    /// The local address that faces it.
+    pub from: IpAddr,
+    /// The file name the server is told.
+    pub name: String,
+    /// The file's length.
+    pub bytes: u64,
+    /// How many requests go out, [`ASK_EVERY`] apart, before the push stops.
+    pub attempts: u32,
+}
+
+impl PushPlan {
+    /// Agree to this push.
+    pub fn confirm(self) -> ConfirmedPush {
+        ConfirmedPush(self)
+    }
+}
+
+/// A [`PushPlan`] a person agreed to.
+#[derive(Debug)]
+pub struct ConfirmedPush(PushPlan);
+
+impl ConfirmedPush {
+    /// The plan that was agreed to.
+    pub fn plan(&self) -> &PushPlan {
+        &self.0
+    }
+}
+
+/// What a push asks the server for: the largest block that fits a frame, and the
+/// file's length.
+fn push_options(bytes: u64) -> Options {
+    Options {
+        block_size: Some(PUSH_BLOCK_SIZE),
+        transfer_size: Some(bytes),
+        ..Options::default()
+    }
+}
+
+/// Plan a push of a `bytes`-byte file to the server at `to`, as `name`.
+///
+/// It checks the name, and finds the local address that faces the server. A plan
+/// shows that address, so a person can see the push leaves from the port wired to
+/// the board. Nothing is sent.
+pub async fn plan_push<N: Datagram>(
+    net: &mut N,
+    to: SocketAddr,
+    name: &str,
+    bytes: u64,
+    attempts: u32,
+) -> Result<PushPlan> {
+    if let Some(why) = tftp::name_refusal(name, &push_options(bytes)) {
+        return Err(Error::InvalidRequest(why));
+    }
+    if attempts == 0 {
+        return Err(Error::InvalidRequest(
+            "a push sends its request at least once".to_string(),
+        ));
+    }
+    let from = facing(net, to).await?;
+    Ok(PushPlan {
+        to,
+        from,
+        name: name.to_string(),
+        bytes,
+        attempts,
+    })
+}
+
+/// Push `file` to the server the plan names.
+///
+/// It sends the write request every [`ASK_EVERY`] until the server answers or the
+/// plan's attempts are spent. A push can therefore start before the board's server
+/// does. Then it sends the file at whatever the server agreed to, a window at a time. A
+/// server that agrees to nothing gets 512-byte blocks in lock-step. The transfer is
+/// not read back, as [`NOT_READ_BACK`] says.
+pub async fn push<N: Datagram>(
+    net: &mut N,
+    confirmed: ConfirmedPush,
+    file: &mut dyn ReadAt,
+    progress: ProgressSink<'_>,
+    events: EventSink<'_>,
+    cancel: &Cancel,
+) -> Result<Transferred> {
+    let plan = confirmed.0;
+    let mut watch = Watch {
+        progress,
+        events,
+        cancel,
+    };
+    send_file(
+        net,
+        &Push {
+            from: plan.from,
+            to: plan.to,
+            name: &plan.name,
+            bytes: plan.bytes,
+            attempts: plan.attempts,
+        },
+        file,
+        &mut watch,
+    )
+    .await
+}
+
+/// A push to a U-Boot prompt: what is sent, and where U-Boot puts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UBootPush<'a> {
+    /// The board's address. With none, the push goes to the address `tftpsrv` says
+    /// it listens on, which is U-Boot's own `ipaddr`. With one, U-Boot's `ipaddr`
+    /// is set to it for this session first, in RAM, and nothing is saved.
+    pub board: Option<IpAddr>,
+    /// Where U-Boot puts the file. With none, `tftpsrv` uses U-Boot's own
+    /// `loadaddr`.
+    pub address: Option<u64>,
+    /// The file name U-Boot is told.
+    pub name: &'a str,
+    /// The file's length.
+    pub bytes: u64,
+}
+
+/// What a push to a U-Boot prompt left in the board's RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Loaded {
+    /// Where U-Boot put the file.
+    pub address: u64,
+    /// The transfer that carried it.
+    pub transfer: Transferred,
+}
+
+/// Push `file` into a board's RAM through its U-Boot prompt, and check what landed.
+///
+/// It types `tftpsrv` at the prompt, pushes the file to the address U-Boot listens
+/// on, and reads `Bytes transferred` when the prompt returns. Then it runs `crc32`
+/// over the address and length the transfer reported, and compares the board's
+/// checksum with the file's. A difference is [`Error::LoadMismatch`]. The board's
+/// storage is not touched, so nothing here needs a confirmation.
+///
+/// A push that fails leaves `tftpsrv` listening, so it sends Ctrl-C to return the
+/// board to its prompt before it reports the failure. The prompt is found already,
+/// so the caller has interrupted autoboot first.
+// It takes the prompt and the network it drives, what it sends, and the three
+// things a front-end watches it through, which each go somewhere different, as the
+// modem senders do.
+#[allow(clippy::too_many_arguments)]
+pub async fn push_through_uboot<S: Serial, N: Datagram>(
+    uboot: &mut UBoot<S>,
+    net: &mut N,
+    request: &UBootPush<'_>,
+    file: &mut dyn ReadAt,
+    progress: ProgressSink<'_>,
+    events: EventSink<'_>,
+    console: ConsoleSink<'_>,
+    cancel: &Cancel,
+) -> Result<Loaded> {
+    if let Some(why) = tftp::name_refusal(request.name, &push_options(request.bytes)) {
+        return Err(Error::InvalidRequest(why));
+    }
+    if request.bytes == 0 {
+        return Err(Error::InvalidRequest(
+            "an empty file loads nothing, and leaves crc32 nothing to check".to_string(),
+        ));
+    }
+
+    if let Some(board) = request.board {
+        let now = uboot.variable("ipaddr", console, cancel).await?;
+        if now.as_deref() != Some(board.to_string().as_str()) {
+            uboot
+                .run(&format!("setenv ipaddr {board}"), console, cancel)
+                .await?;
+        }
+    }
+
+    let command = match request.address {
+        Some(address) => format!("tftpsrv {address:#x}"),
+        None => "tftpsrv".to_string(),
+    };
+    let started = uboot.begin(&command, b"Loading: ", console, cancel).await?;
+    let said = || crate::codec::console::text(&started);
+    let Some(listening) = uboot_reply::listening_on(&started) else {
+        return Err(Error::Protocol(format!(
+            "`{command}` did not say which address it listens on. It said: {}",
+            said()
+        )));
+    };
+    let Some(address) = uboot_reply::load_address(&started) else {
+        return Err(Error::Protocol(format!(
+            "`{command}` did not say where it loads to. It said: {}",
+            said()
+        )));
+    };
+
+    let to = SocketAddr::new(listening, tftp::PORT);
+    let mut watch = Watch {
+        progress,
+        events,
+        cancel,
+    };
+    let pushed = async {
+        let from = facing(net, to).await?;
+        send_file(
+            net,
+            &Push {
+                from,
+                to,
+                name: request.name,
+                bytes: request.bytes,
+                attempts: UBOOT_ATTEMPTS,
+            },
+            file,
+            &mut watch,
+        )
+        .await
+    }
+    .await;
+    let transfer = match pushed {
+        Ok(transfer) => transfer,
+        Err(err) => {
+            // tftpsrv is still listening, and Ctrl-C ends it. The push's own failure
+            // is the one reported, whether or not the prompt comes back.
+            let _ = uboot.interrupt_autoboot(console, &Cancel::new()).await;
+            return Err(err);
+        }
+    };
+
+    let ended = uboot.conclude(console, cancel).await?;
+    let Some(transferred) = uboot_reply::bytes_transferred(&ended) else {
+        return Err(Error::Protocol(format!(
+            "`{command}` returned without saying how many bytes it took. It said: {}",
+            crate::codec::console::text(&ended)
+        )));
+    };
+    if transferred != request.bytes {
+        return Err(Error::Protocol(format!(
+            "U-Boot took {transferred} bytes, and the file is {} bytes",
+            request.bytes
+        )));
+    }
+
+    let check = format!("crc32 {address:x} {:x}", request.bytes);
+    let printed = uboot.run(&check, console, cancel).await?;
+    let Some(sum) = uboot_reply::crc32(&printed).filter(|sum| sum.covers(address, request.bytes))
+    else {
+        return Err(Error::Protocol(format!(
+            "`{check}` did not print the checksum of that range. It said: {}",
+            crate::codec::console::text(&printed)
+        )));
+    };
+    if sum.value != transfer.crc32 {
+        return Err(Error::LoadMismatch {
+            address,
+            bytes: request.bytes,
+            board: sum.value,
+            file: transfer.crc32,
+        });
+    }
+    Ok(Loaded { address, transfer })
+}
+
+/// A server's or a receiver's bound listener, and the one name it answers for.
+///
+/// [`listen`] makes one. It is bound before anything is planned or confirmed, so a
+/// port this program cannot bind is refused before a person agrees to anything.
+#[derive(Debug)]
+pub struct Listener<S> {
+    socket: S,
+    local: SocketAddr,
+    name: String,
+}
+
+impl<S> Listener<S> {
+    /// Where it listens.
+    pub fn local(&self) -> SocketAddr {
+        self.local
+    }
+
+    /// The one file name it answers for.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+/// Bind a listener at `bind` for requests that name `name`.
+///
+/// A TFTP server listens on port 69, which needs privilege on Linux, and the
+/// refusal is [`Error::PrivilegedPort`] with the remedy in its hint. Binding the
+/// address a board's recovery mode expects is the check that this machine has it,
+/// and the refusal is [`Error::AddressMissing`].
+pub async fn listen<N: Datagram>(
+    net: &mut N,
+    bind: SocketAddr,
+    name: &str,
+) -> Result<Listener<N::Socket>> {
+    if let Some(why) = tftp::name_refusal(name, &Options::default()) {
+        return Err(Error::InvalidRequest(why));
+    }
+    let socket = net.bind(bind).await?;
+    let local = socket.local_addr()?;
+    Ok(Listener {
+        socket,
+        local,
+        name: name.to_string(),
+    })
+}
+
+/// A server for a board to pull a file from: the listener, and the file's length.
+///
+/// Only [`plan_serve`] makes one, and only [`ServePlan::confirm`] turns it into the
+/// [`ConfirmedServe`] that [`serve`] takes. A board in a recovery mode writes what
+/// it fetches, so serving is confirmed.
+#[derive(Debug)]
+pub struct ServePlan<S> {
+    listener: Listener<S>,
+    bytes: u64,
+}
+
+impl<S> ServePlan<S> {
+    /// The listener it serves from.
+    pub fn listener(&self) -> &Listener<S> {
+        &self.listener
+    }
+
+    /// The file's length.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Agree to this serve.
+    pub fn confirm(self) -> ConfirmedServe<S> {
+        ConfirmedServe(self)
+    }
+}
+
+/// A [`ServePlan`] a person agreed to.
+#[derive(Debug)]
+pub struct ConfirmedServe<S>(ServePlan<S>);
+
+/// Plan to serve a `bytes`-byte file from `listener`.
+pub fn plan_serve<S>(listener: Listener<S>, bytes: u64) -> ServePlan<S> {
+    ServePlan { listener, bytes }
+}
+
+/// Serve `file` to the first board that completes a read of the listener's name.
+///
+/// Three rules hold:
+///
+/// - **Only that name is served.** A read of any other name is answered with
+///   [`ErrorCode::FileNotFound`], and a write with
+///   [`ErrorCode::AccessViolation`], each from a socket bound for the answer.
+/// - **Every request is reported**, as [`Event::Requested`], whatever it names.
+/// - **One complete transfer ends the serve.** A transfer that fails partway is
+///   reported as [`Event::Failed`], and the server listens on, because a board in
+///   a recovery loop asks again.
+///
+/// It agrees to what a client asks within [`LIMITS`]. It ends early only when
+/// canceled, or when the file cannot be read. The transfer is not read back, as
+/// [`NOT_READ_BACK`] says.
+pub async fn serve<N: Datagram>(
+    net: &mut N,
+    confirmed: ConfirmedServe<N::Socket>,
+    file: &mut dyn ReadAt,
+    progress: ProgressSink<'_>,
+    events: EventSink<'_>,
+    cancel: &Cancel,
+) -> Result<Transferred> {
+    let ServePlan { listener, bytes } = confirmed.0;
+    let Listener {
+        socket: mut listening,
+        local,
+        name,
+    } = listener;
+    let mut watch = Watch {
+        progress,
+        events,
+        cancel,
+    };
+    (watch.events)(Event::Listening { on: local });
+
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    loop {
+        let Some((from, request)) = next_request(&mut listening, &mut buf, &mut watch).await?
+        else {
+            continue;
+        };
+        let refusal = if request.write {
+            Some((
+                ErrorCode::AccessViolation,
+                format!("this server takes no writes. It serves {name:?} and nothing else"),
+            ))
+        } else if request.name != name.as_bytes() {
+            Some((
+                ErrorCode::FileNotFound,
+                format!("this server serves {name:?} and nothing else"),
+            ))
+        } else if !request.octet {
+            Some((
+                ErrorCode::IllegalOperation,
+                "this server sends octet mode only".to_string(),
+            ))
+        } else {
+            None
+        };
+        if let Some((code, why)) = refusal {
+            refuse(net, local.ip(), from, code, &why, &request, &mut watch).await?;
+            continue;
+        }
+
+        match serve_one(net, local.ip(), from, &request, bytes, file, &mut watch).await {
+            Ok(transfer) => return Ok(transfer),
+            Err(err) if ends_one_transfer(&err) => {
+                (watch.events)(Event::Failed {
+                    with: from,
+                    why: err.to_string(),
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Receive the first write of the listener's name into `out`.
+///
+/// A read of any name is answered with [`ErrorCode::FileNotFound`], and a write of
+/// another name with [`ErrorCode::AccessViolation`], and every request is reported
+/// as [`Event::Requested`]. The first write of the right name is received, and its
+/// outcome is this call's: `out` is written forward and cannot start again.
+///
+/// Once the last block is in, it waits one more timeout before it returns. If the
+/// sender sends the last block again in that time, it is acknowledged again. A
+/// sender that did not hear the last acknowledgment would otherwise report the
+/// upload failed.
+/// A `tsize` the sender stated that disagrees with what it sent is
+/// [`Error::Protocol`].
+pub async fn receive<N: Datagram>(
+    net: &mut N,
+    listener: Listener<N::Socket>,
+    out: &mut dyn ImageWriter,
+    progress: ProgressSink<'_>,
+    events: EventSink<'_>,
+    cancel: &Cancel,
+) -> Result<Transferred> {
+    let Listener {
+        socket: mut listening,
+        local,
+        name,
+    } = listener;
+    let mut watch = Watch {
+        progress,
+        events,
+        cancel,
+    };
+    (watch.events)(Event::Listening { on: local });
+
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    loop {
+        let Some((from, request)) = next_request(&mut listening, &mut buf, &mut watch).await?
+        else {
+            continue;
+        };
+        let refusal = if !request.write {
+            Some((
+                ErrorCode::FileNotFound,
+                format!("this server serves nothing. It takes a write of {name:?}"),
+            ))
+        } else if request.name != name.as_bytes() {
+            Some((
+                ErrorCode::AccessViolation,
+                format!("this server takes a write of {name:?} and nothing else"),
+            ))
+        } else if !request.octet {
+            Some((
+                ErrorCode::IllegalOperation,
+                "this server takes octet mode only".to_string(),
+            ))
+        } else {
+            None
+        };
+        if let Some((code, why)) = refusal {
+            refuse(net, local.ip(), from, code, &why, &request, &mut watch).await?;
+            continue;
+        }
+        return receive_one(net, local.ip(), from, &request, out, &mut watch).await;
+    }
+}
+
+/// A transfer's two sinks and its cancellation token, carried together.
+struct Watch<'s, 'a> {
+    progress: ProgressSink<'a>,
+    events: EventSink<'a>,
+    cancel: &'s Cancel,
+}
+
+/// A push, as [`send_file`] carries it out.
+struct Push<'a> {
+    from: IpAddr,
+    to: SocketAddr,
+    name: &'a str,
+    bytes: u64,
+    attempts: u32,
+}
+
+/// A request a listener heard, held as values so the buffer it arrived in can be
+/// read into again.
+struct Heard {
+    write: bool,
+    name: Vec<u8>,
+    octet: bool,
+    options: Options,
+}
+
+impl Heard {
+    fn name_text(&self) -> String {
+        String::from_utf8_lossy(&self.name).into_owned()
+    }
+}
+
+/// What a peer sent, held as values. A block's bytes stay in the receive buffer,
+/// at `at`.
+enum Reply {
+    Ack(u16),
+    Data { block: u16, at: Range<usize> },
+    Error { code: ErrorCode, message: String },
+    OptionAck(Options),
+    Request,
+}
+
+impl Reply {
+    fn read(packet: Packet<'_>) -> Self {
+        match packet {
+            Packet::Ack { block } => Reply::Ack(block),
+            Packet::Data { block, data } => Reply::Data {
+                block,
+                at: 4..4 + data.len(),
+            },
+            Packet::Error { code, message } => Reply::Error { code, message },
+            Packet::OptionAck(options) => Reply::OptionAck(options),
+            Packet::Read(_) | Packet::Write(_) => Reply::Request,
+        }
+    }
+
+    fn what(&self) -> &'static str {
+        match self {
+            Reply::Ack(_) => "an acknowledgment",
+            Reply::Data { .. } => "a block",
+            Reply::Error { .. } => "an error",
+            Reply::OptionAck(_) => "an option acknowledgment",
+            Reply::Request => "a request",
+        }
+    }
+}
+
+/// Who a wait accepts a datagram from.
+#[derive(Debug, Clone, Copy)]
+enum Source {
+    /// The peer, at its port.
+    Exactly(SocketAddr),
+    /// Any port of this host: the first reply to a request comes from a port the
+    /// server opened for the transfer.
+    Host(IpAddr),
+}
+
+impl Source {
+    fn accepts(self, source: SocketAddr) -> bool {
+        match self {
+            Source::Exactly(peer) => source == peer,
+            Source::Host(ip) => source.ip() == ip,
+        }
+    }
+}
+
+/// The next packet from `from`, or `None` once `deadline` passes with nothing from
+/// it.
+///
+/// A datagram from anyone else, or one that is not a TFTP packet, is reported and
+/// skipped. [`NOISE`] of them in a row count as silence.
+async fn hear<S: DatagramSocket>(
+    socket: &mut S,
+    from: Source,
+    buf: &mut [u8],
+    deadline: Duration,
+    events: &mut EventSink<'_>,
+) -> Result<Option<(Reply, SocketAddr)>> {
+    for _ in 0..NOISE {
+        let (n, source) = match socket.recv_from_within(buf, deadline).await {
+            Ok(received) => received,
+            Err(Error::Timeout { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        if !from.accepts(source) {
+            events(Event::Stranger { from: source });
+            continue;
+        }
+        match tftp::parse(&buf[..n]) {
+            Ok(packet) => return Ok(Some((Reply::read(packet), source))),
+            Err(why) => events(Event::Ignored {
+                from: source,
+                why: format!("a datagram that is not a TFTP packet ({why})"),
+            }),
+        }
+    }
+    Ok(None)
+}
+
+/// The next request at a listener, or `None` when the read brought nothing to act
+/// on. Anything that is not a request is reported and dropped.
+async fn next_request<S: DatagramSocket>(
+    listening: &mut S,
+    buf: &mut [u8],
+    watch: &mut Watch<'_, '_>,
+) -> Result<Option<(SocketAddr, Heard)>> {
+    if watch.cancel.is_canceled() {
+        return Err(Error::Canceled);
+    }
+    let (n, from) = match listening.recv_from_within(buf, READ_DEADLINE).await {
+        Ok(received) => received,
+        // A listener sends nothing, so it hears no ICMP error. One that arrives
+        // anyway is about nobody this server is talking to.
+        Err(Error::Timeout { .. } | Error::NotListening(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let heard = match tftp::parse(&buf[..n]) {
+        Ok(Packet::Read(request)) => (false, request),
+        Ok(Packet::Write(request)) => (true, request),
+        Ok(_) => {
+            (watch.events)(Event::Ignored {
+                from,
+                why: "a packet that is not a request, at the listener".to_string(),
+            });
+            return Ok(None);
+        }
+        Err(why) => {
+            (watch.events)(Event::Ignored {
+                from,
+                why: format!("a datagram that is not a TFTP packet ({why})"),
+            });
+            return Ok(None);
+        }
+    };
+    let (write, request) = heard;
+    let heard = Heard {
+        write,
+        name: request.name.to_vec(),
+        octet: request.is_octet(),
+        options: request.options,
+    };
+    (watch.events)(Event::Requested {
+        from,
+        name: heard.name_text(),
+        write,
+    });
+    Ok(Some((from, heard)))
+}
+
+/// Answer a request with an `ERROR`, from a socket bound for the answer.
+async fn refuse<N: Datagram>(
+    net: &mut N,
+    ip: IpAddr,
+    to: SocketAddr,
+    code: ErrorCode,
+    why: &str,
+    request: &Heard,
+    watch: &mut Watch<'_, '_>,
+) -> Result<()> {
+    let mut socket = net.bind(SocketAddr::new(ip, 0)).await?;
+    match socket.send_to(&tftp::error(code, why), to).await {
+        // A client that has gone already is refused all the same.
+        Ok(()) | Err(Error::NotListening(_)) => {}
+        Err(err) => return Err(err),
+    }
+    (watch.events)(Event::Refused {
+        from: to,
+        name: request.name_text(),
+        why: why.to_string(),
+    });
+    Ok(())
+}
+
+/// Whether an error ends one transfer a server started, and leaves the server to
+/// listen on. A file that cannot be read, a socket that cannot be bound, and a
+/// cancellation end the server.
+fn ends_one_transfer(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Unanswered { .. }
+            | Error::NotListening(_)
+            | Error::NoRoute(_)
+            | Error::DeviceRefused { .. }
+            | Error::Protocol(_)
+    )
+}
+
+/// How long a silence lasts in a transfer that agreed to `agreed`.
+fn timeout_of(agreed: &Agreed) -> Duration {
+    agreed
+        .timeout
+        .map_or(TIMEOUT, |seconds| Duration::from_secs(u64::from(seconds)))
+}
+
+/// The error a peer's `ERROR` packet ends a transfer with.
+fn refused_by_peer(name: &str, code: ErrorCode, message: &str) -> Error {
+    Error::DeviceRefused {
+        command: format!("TFTP transfer of {name}"),
+        reason: if message.is_empty() {
+            code.to_string()
+        } else {
+            format!("{message} ({code})")
+        },
+    }
+}
+
+/// Send a write request until a server answers, then send the file.
+async fn send_file<N: Datagram>(
+    net: &mut N,
+    push: &Push<'_>,
+    file: &mut dyn ReadAt,
+    watch: &mut Watch<'_, '_>,
+) -> Result<Transferred> {
+    let mut socket = net.bind(SocketAddr::new(push.from, 0)).await?;
+    let asked = push_options(push.bytes);
+    let request = tftp::write_request(push.name, &asked);
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+
+    let (peer, agreed) = 'asking: {
+        for attempt in 1..=push.attempts {
+            if watch.cancel.is_canceled() {
+                return Err(Error::Canceled);
+            }
+            (watch.events)(Event::Asked {
+                to: push.to,
+                attempt,
+            });
+            let answer = match socket.send_to(&request, push.to).await {
+                Ok(()) => {
+                    hear(
+                        &mut socket,
+                        Source::Host(push.to.ip()),
+                        &mut buf,
+                        ASK_EVERY,
+                        &mut watch.events,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            };
+            match answer {
+                Ok(None) => (watch.events)(Event::Silence { waited: ASK_EVERY }),
+                Err(Error::NotListening(_)) => {
+                    // Windows reports a closed port at once, so the wait a silence
+                    // would have spent is spent here, and the budget stays in time.
+                    (watch.events)(Event::NotListening { at: push.to });
+                    settle(ASK_EVERY.as_millis() as u32).await;
+                }
+                Err(err) => return Err(err),
+                Ok(Some((Reply::Ack(0), from))) => break 'asking (from, Agreed::PLAIN),
+                Ok(Some((Reply::OptionAck(answered), from))) => {
+                    match tftp::accept(&asked, &answered) {
+                        Ok(agreed) => break 'asking (from, agreed),
+                        Err(why) => {
+                            let _ = socket
+                                .send_to(&tftp::error(ErrorCode::OptionsRefused, &why), from)
+                                .await;
+                            return Err(Error::Protocol(format!(
+                                "the server at {from} answered the write request with options \
+                                 it was not asked for: {why}"
+                            )));
+                        }
+                    }
+                }
+                Ok(Some((Reply::Error { code, message }, _))) => {
+                    return Err(refused_by_peer(push.name, code, &message));
+                }
+                Ok(Some((other, from))) => (watch.events)(Event::Ignored {
+                    from,
+                    why: format!(
+                        "{} where an answer to the write request belongs",
+                        other.what()
+                    ),
+                }),
+            }
+        }
+        return Err(Error::Unanswered {
+            peer: push.to,
+            waited: ASK_EVERY * push.attempts,
+        });
+    };
+
+    socket.connect(peer).await?;
+    (watch.events)(Event::Agreed { with: peer, agreed });
+    let local = socket.local_addr()?;
+    let (crc32, resent) = send_blocks(
+        &mut socket,
+        peer,
+        push.name,
+        &agreed,
+        file,
+        push.bytes,
+        watch,
+    )
+    .await?;
+    Ok(Transferred {
+        peer,
+        local,
+        bytes: push.bytes,
+        agreed,
+        crc32,
+        resent,
+    })
+}
+
+/// Answer a read request for the served file, and send it.
+async fn serve_one<N: Datagram>(
+    net: &mut N,
+    ip: IpAddr,
+    peer: SocketAddr,
+    request: &Heard,
+    bytes: u64,
+    file: &mut dyn ReadAt,
+    watch: &mut Watch<'_, '_>,
+) -> Result<Transferred> {
+    let mut socket = net.bind(SocketAddr::new(ip, 0)).await?;
+    socket.connect(peer).await?;
+    let (agreed, oack) = tftp::answer(&request.options, LIMITS, Some(bytes));
+    let name = &request.name_text();
+
+    if !oack.is_empty() {
+        // The client acknowledges the OACK with ACK 0 before the first block.
+        let offer = tftp::option_ack(&oack);
+        let timeout = timeout_of(&agreed);
+        let mut buf = vec![0u8; MAX_DATAGRAM];
+        let mut silences = 0;
+        socket.send(&offer).await?;
+        loop {
+            match hear(
+                &mut socket,
+                Source::Exactly(peer),
+                &mut buf,
+                timeout,
+                &mut watch.events,
+            )
+            .await?
+            {
+                Some((Reply::Ack(0), _)) => break,
+                Some((Reply::Error { code, message }, _)) => {
+                    return Err(refused_by_peer(name, code, &message));
+                }
+                Some((other, from)) => (watch.events)(Event::Ignored {
+                    from,
+                    why: format!("{} where the answer to the options belongs", other.what()),
+                }),
+                None => {
+                    (watch.events)(Event::Silence { waited: timeout });
+                    silences += 1;
+                    if silences > RETRIES {
+                        return Err(Error::Unanswered {
+                            peer,
+                            waited: timeout * (RETRIES + 1),
+                        });
+                    }
+                    socket.send(&offer).await?;
+                }
+            }
+        }
+    }
+
+    (watch.events)(Event::Agreed { with: peer, agreed });
+    let local = socket.local_addr()?;
+    let (crc32, resent) = send_blocks(&mut socket, peer, name, &agreed, file, bytes, watch).await?;
+    Ok(Transferred {
+        peer,
+        local,
+        bytes,
+        agreed,
+        crc32,
+        resent,
+    })
+}
+
+/// Send `len` bytes of `file` to `peer`, a window at a time, until the last block is
+/// acknowledged. Returns the CRC-32 of what went, and how many blocks went again.
+async fn send_blocks<S: DatagramSocket>(
+    socket: &mut S,
+    peer: SocketAddr,
+    name: &str,
+    agreed: &Agreed,
+    file: &mut dyn ReadAt,
+    len: u64,
+    watch: &mut Watch<'_, '_>,
+) -> Result<(u32, u64)> {
+    let mut sender = Sender::new(len, agreed);
+    let timeout = timeout_of(agreed);
+    let mut block = vec![0u8; usize::from(agreed.block_size)];
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut crc = 0u32;
+    let mut summed = 0u64;
+    let mut resend = 0u32;
+    let mut resent = 0u64;
+
+    (watch.progress)(Progress::Started { total_bytes: len });
+    while !sender.is_done() {
+        if watch.cancel.is_canceled() {
+            let _ = socket
+                .send(&tftp::error(
+                    ErrorCode::Undefined,
+                    "the transfer was canceled",
+                ))
+                .await;
+            return Err(Error::Canceled);
+        }
+
+        let window = sender.window();
+        for index in window.clone() {
+            let at = sender.block(index);
+            let bytes = &mut block[..at.len];
+            file.read_at(at.offset, bytes).await?;
+            // Each block is checksummed the first time it goes, and windows start
+            // where the last acknowledgment left off, so the blocks are summed once
+            // each, in order.
+            if index > summed {
+                crc = crc32_update(crc, bytes);
+                summed = index;
+            }
+            socket.send(&tftp::data(at.number, bytes)).await?;
+        }
+        if resend > 0 {
+            resent += window.end() - window.start() + 1;
+        }
+        (watch.events)(Event::Sent {
+            first: *window.start(),
+            last: *window.end(),
+            resend,
+        });
+
+        // Wait for an acknowledgment that moves the sender. A duplicate sends
+        // nothing, and only silence sends the window again.
+        let mut idle = 0;
+        loop {
+            let heard = hear(
+                socket,
+                Source::Exactly(peer),
+                &mut buf,
+                timeout,
+                &mut watch.events,
+            )
+            .await?;
+            let Some((reply, from)) = heard else {
+                (watch.events)(Event::Silence { waited: timeout });
+                resend += 1;
+                if resend > RETRIES {
+                    return Err(Error::Unanswered {
+                        peer,
+                        waited: timeout * (RETRIES + 1),
+                    });
+                }
+                break;
+            };
+            match reply {
+                Reply::Ack(number) => match sender.on_ack(number) {
+                    Acked::Moved { through } => {
+                        resend = 0;
+                        (watch.events)(Event::Acknowledged { block: through });
+                        (watch.progress)(Progress::Advanced {
+                            done_bytes: sender.bytes_acknowledged(),
+                            total_bytes: len,
+                        });
+                        break;
+                    }
+                    Acked::Duplicate => (watch.events)(Event::Duplicate { number }),
+                    Acked::Stray => (watch.events)(Event::Ignored {
+                        from,
+                        why: format!("an acknowledgment of block number {number}, not waiting"),
+                    }),
+                },
+                Reply::Error { code, message } => {
+                    return Err(refused_by_peer(name, code, &message));
+                }
+                other => (watch.events)(Event::Ignored {
+                    from,
+                    why: format!("{} where an acknowledgment belongs", other.what()),
+                }),
+            }
+            // A peer that answers with nothing useful is silent, as far as the
+            // window is concerned.
+            idle += 1;
+            if idle >= NOISE {
+                resend += 1;
+                if resend > RETRIES {
+                    return Err(Error::Unanswered {
+                        peer,
+                        waited: timeout * (RETRIES + 1),
+                    });
+                }
+                break;
+            }
+        }
+    }
+    (watch.progress)(Progress::Finished { done_bytes: len });
+    Ok((crc, resent))
+}
+
+/// Answer a write request for the expected name, and receive the file.
+async fn receive_one<N: Datagram>(
+    net: &mut N,
+    ip: IpAddr,
+    peer: SocketAddr,
+    request: &Heard,
+    out: &mut dyn ImageWriter,
+    watch: &mut Watch<'_, '_>,
+) -> Result<Transferred> {
+    let mut socket = net.bind(SocketAddr::new(ip, 0)).await?;
+    socket.connect(peer).await?;
+    let (agreed, oack) = tftp::answer(&request.options, LIMITS, None);
+    let name = &request.name_text();
+    // An OACK answers a write request as ACK 0 does, and either goes again while
+    // the sender is silent before its first block.
+    let mut answer = if oack.is_empty() {
+        tftp::ack(0)
+    } else {
+        tftp::option_ack(&oack)
+    };
+    socket.send(&answer).await?;
+    (watch.events)(Event::Agreed { with: peer, agreed });
+
+    let local = socket.local_addr()?;
+    let mut receiver = Receiver::new(&agreed);
+    let timeout = timeout_of(&agreed);
+    let stated = agreed.transfer_size;
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut crc = 0u32;
+    let mut silences = 0;
+    let mut resent = 0u64;
+
+    (watch.progress)(Progress::Started {
+        total_bytes: stated.unwrap_or(0),
+    });
+    while !receiver.is_finished() {
+        if watch.cancel.is_canceled() {
+            let _ = socket
+                .send(&tftp::error(
+                    ErrorCode::Undefined,
+                    "the transfer was canceled",
+                ))
+                .await;
+            return Err(Error::Canceled);
+        }
+        let heard = hear(
+            &mut socket,
+            Source::Exactly(peer),
+            &mut buf,
+            timeout,
+            &mut watch.events,
+        )
+        .await?;
+        let Some((reply, from)) = heard else {
+            (watch.events)(Event::Silence { waited: timeout });
+            silences += 1;
+            if silences > RETRIES {
+                return Err(Error::Unanswered {
+                    peer,
+                    waited: timeout * (RETRIES + 1),
+                });
+            }
+            socket.send(&answer).await?;
+            resent += 1;
+            continue;
+        };
+        match reply {
+            Reply::Data { block, at } => {
+                let taken = match receiver.on_data(block, &buf[at]) {
+                    Ok(taken) => taken,
+                    Err(why) => {
+                        let _ = socket
+                            .send(&tftp::error(ErrorCode::IllegalOperation, &why))
+                            .await;
+                        return Err(Error::Protocol(format!("{peer} sent {why}")));
+                    }
+                };
+                match taken {
+                    Received::Next { data, ack, .. } => {
+                        silences = 0;
+                        out.write_all(data).await?;
+                        crc = crc32_update(crc, data);
+                        (watch.events)(Event::Received {
+                            block: receiver.blocks(),
+                            len: data.len(),
+                            acked: ack.is_some(),
+                        });
+                        if let Some(number) = ack {
+                            answer = tftp::ack(number);
+                            socket.send(&answer).await?;
+                        }
+                        (watch.progress)(Progress::Advanced {
+                            done_bytes: receiver.bytes(),
+                            total_bytes: stated.unwrap_or(0).max(receiver.bytes()),
+                        });
+                    }
+                    Received::Again { ack } | Received::Ahead { ack } => {
+                        (watch.events)(Event::OutOfOrder {
+                            number: block,
+                            acked: ack.is_some(),
+                        });
+                        if let Some(number) = ack {
+                            socket.send(&tftp::ack(number)).await?;
+                        }
+                    }
+                }
+            }
+            Reply::Error { code, message } => {
+                return Err(refused_by_peer(name, code, &message));
+            }
+            other => (watch.events)(Event::Ignored {
+                from,
+                why: format!("{} where a block belongs", other.what()),
+            }),
+        }
+    }
+    out.flush().await?;
+
+    // Dally: a sender that did not hear the last acknowledgment sends the last block
+    // again, and is answered again. One silence ends the wait.
+    let last = receiver.ack();
+    for _ in 0..=RETRIES {
+        match hear(
+            &mut socket,
+            Source::Exactly(peer),
+            &mut buf,
+            timeout,
+            &mut watch.events,
+        )
+        .await
+        {
+            Ok(Some((Reply::Data { block, .. }, _))) if block == last => {
+                socket.send(&tftp::ack(last)).await?;
+                resent += 1;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+
+    let bytes = receiver.bytes();
+    if let Some(stated) = stated
+        && stated != bytes
+    {
+        return Err(Error::Protocol(format!(
+            "{peer} said it would send {stated} bytes, and sent {bytes}"
+        )));
+    }
+    (watch.progress)(Progress::Finished { done_bytes: bytes });
+    Ok(Transferred {
+        peer,
+        local,
+        bytes,
+        agreed,
+        crc32: crc,
+        resent,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::crc::crc32;
+    use crate::image::SyncWriter;
+    use crate::transport::testing::{NetStep, ScriptedNetwork, ScriptedSerial, SerialStep};
+    use crate::uboot::{DEFAULT_PROMPT, INTERRUPT};
+    use std::io;
+
+    const BOARD: [u8; 4] = [192, 168, 1, 1];
+    const HOST: [u8; 4] = [192, 168, 1, 254];
+
+    fn at(ip: [u8; 4], port: u16) -> SocketAddr {
+        SocketAddr::from((ip, port))
+    }
+
+    fn bind(local: SocketAddr, bound: SocketAddr) -> NetStep {
+        NetStep::Bind { local, bound }
+    }
+
+    fn send(socket: usize, to: SocketAddr, data: Vec<u8>) -> NetStep {
+        NetStep::Send { socket, to, data }
+    }
+
+    fn arrive(socket: usize, from: SocketAddr, data: Vec<u8>) -> NetStep {
+        NetStep::Arrive { socket, from, data }
+    }
+
+    fn connect(socket: usize, peer: SocketAddr, local: SocketAddr) -> NetStep {
+        NetStep::Connect {
+            socket,
+            peer,
+            local,
+        }
+    }
+
+    /// A file that is not a whole number of any block size, so every transfer
+    /// ends on a short block.
+    fn payload(len: usize) -> Vec<u8> {
+        (0..len as u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect()
+    }
+
+    /// The blocks and acknowledgments of a lock-step transfer of `file` from socket
+    /// `socket` to `peer`, the acknowledgments arriving from `peer`.
+    fn lock_step(socket: usize, peer: SocketAddr, file: &[u8], block_size: usize) -> Vec<NetStep> {
+        let mut steps = Vec::new();
+        let blocks = file.len() / block_size + 1;
+        for index in 1..=blocks {
+            let from = (index - 1) * block_size;
+            let to = (from + block_size).min(file.len());
+            steps.push(send(
+                socket,
+                peer,
+                tftp::data(index as u16, &file[from..to]),
+            ));
+            steps.push(arrive(socket, peer, tftp::ack(index as u16)));
+        }
+        steps
+    }
+
+    /// The probe [`facing`] binds and connects, as socket `socket`.
+    fn probe(socket: usize, peer: SocketAddr) -> Vec<NetStep> {
+        vec![
+            bind(at([0, 0, 0, 0], 0), at([0, 0, 0, 0], 40_000)),
+            connect(socket, peer, at(HOST, 40_000)),
+        ]
+    }
+
+    fn quiet() -> (impl FnMut(Progress), impl FnMut(Event)) {
+        (|_| {}, |_| {})
+    }
+
+    /// Plan a push to the board's port 69 and run it, collecting events.
+    fn run_push(
+        net: &mut ScriptedNetwork,
+        file: &[u8],
+        attempts: u32,
+    ) -> (Result<Transferred>, Vec<Event>) {
+        let mut events = Vec::new();
+        let result = pollster::block_on(async {
+            let plan = plan_push(
+                net,
+                at(BOARD, 69),
+                "openwrt.bin",
+                file.len() as u64,
+                attempts,
+            )
+            .await?;
+            assert_eq!(
+                plan.from,
+                IpAddr::from(HOST),
+                "the plan names the facing address"
+            );
+            let mut image = file.to_vec();
+            push(
+                net,
+                plan.confirm(),
+                &mut image,
+                &mut |_| {},
+                &mut |event| events.push(event),
+                &Cancel::new(),
+            )
+            .await
+        });
+        (result, events)
+    }
+
+    /// The write request a push sends for `file`.
+    fn push_request(file: &[u8]) -> Vec<u8> {
+        tftp::write_request("openwrt.bin", &push_options(file.len() as u64))
+    }
+
+    /// The first half of a push: the probe, the transfer's socket, and the request.
+    fn push_start(file: &[u8]) -> Vec<NetStep> {
+        let mut steps = probe(0, at(BOARD, 69));
+        steps.push(bind(at(HOST, 0), at(HOST, 50_000)));
+        steps.push(send(1, at(BOARD, 69), push_request(file)));
+        steps
+    }
+
+    /// `tftpsrv` answers from a port of its own with a plain `ACK 0`, whatever it
+    /// was asked, so the push runs at 512-byte blocks in lock-step, as the bench
+    /// measured. The socket connects to that port, and the checksum is the file's.
+    #[test]
+    fn a_push_to_tftpsrv_runs_in_512_byte_lock_step() {
+        let file = payload(1300);
+        let server = at(BOARD, 2305);
+        let mut steps = push_start(&file);
+        steps.push(arrive(1, server, tftp::ack(0)));
+        steps.push(connect(1, server, at(HOST, 50_000)));
+        steps.extend(lock_step(1, server, &file, 512));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_push(&mut net, &file, 3);
+        let sent = result.expect("the push completes");
+        assert_eq!(sent.agreed, Agreed::PLAIN);
+        assert_eq!(sent.peer, server);
+        assert_eq!(sent.crc32, crc32(&file));
+        assert_eq!(sent.bytes, 1300);
+        assert!(events.contains(&Event::Agreed {
+            with: server,
+            agreed: Agreed::PLAIN
+        }));
+        net.assert_drained();
+    }
+
+    /// A push started before the board's server asks again every second, and the
+    /// silences are reported. The bench measured this against `tftpsrv` typed five
+    /// seconds after the push began.
+    #[test]
+    fn a_push_asks_again_until_the_server_answers() {
+        let file = payload(100);
+        let server = at(BOARD, 1394);
+        let mut steps = push_start(&file);
+        steps.push(NetStep::Silence { socket: 1 });
+        steps.push(send(1, at(BOARD, 69), push_request(&file)));
+        steps.push(arrive(1, server, tftp::ack(0)));
+        steps.push(connect(1, server, at(HOST, 50_000)));
+        steps.extend(lock_step(1, server, &file, 512));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_push(&mut net, &file, 3);
+        result.expect("the second request is answered");
+        assert!(events.contains(&Event::Asked {
+            to: at(BOARD, 69),
+            attempt: 2
+        }));
+        net.assert_drained();
+    }
+
+    /// Windows reports a closed port on the next call of any socket that sent to
+    /// it. Before the first reply, that means the server is not up yet, and the
+    /// request goes again.
+    #[test]
+    fn a_closed_port_before_the_first_reply_is_asked_again() {
+        let file = payload(10);
+        let server = at(BOARD, 2000);
+        let mut steps = push_start(&file);
+        steps.push(NetStep::Refused { socket: 1 });
+        steps.push(send(1, at(BOARD, 69), push_request(&file)));
+        steps.push(arrive(1, server, tftp::ack(0)));
+        steps.push(connect(1, server, at(HOST, 50_000)));
+        steps.extend(lock_step(1, server, &file, 512));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_push(&mut net, &file, 2);
+        result.expect("the push completes once the server is up");
+        assert!(events.contains(&Event::NotListening { at: at(BOARD, 69) }));
+        net.assert_drained();
+    }
+
+    /// A push nobody answers ends with the server's address and the time spent.
+    #[test]
+    fn a_push_nobody_answers_is_unanswered() {
+        let file = payload(10);
+        let mut steps = push_start(&file);
+        steps.push(NetStep::Silence { socket: 1 });
+        steps.push(send(1, at(BOARD, 69), push_request(&file)));
+        steps.push(NetStep::Silence { socket: 1 });
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, _) = run_push(&mut net, &file, 2);
+        let Err(Error::Unanswered { peer, waited }) = result else {
+            panic!("an unanswered push says so: {result:?}");
+        };
+        assert_eq!((peer, waited), (at(BOARD, 69), Duration::from_secs(2)));
+        net.assert_drained();
+    }
+
+    /// A server that agrees to a smaller block than asked is used at that size.
+    #[test]
+    fn a_server_that_agrees_to_options_is_used_at_them() {
+        let file = payload(2500);
+        let server = at(BOARD, 3000);
+        let answered = Options {
+            block_size: Some(1024),
+            transfer_size: Some(2500),
+            ..Options::default()
+        };
+        let mut steps = push_start(&file);
+        steps.push(arrive(1, server, tftp::option_ack(&answered)));
+        steps.push(connect(1, server, at(HOST, 50_000)));
+        steps.extend(lock_step(1, server, &file, 1024));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, _) = run_push(&mut net, &file, 1);
+        let sent = result.expect("the push completes");
+        assert_eq!(sent.agreed.block_size, 1024);
+        assert_eq!(sent.agreed.transfer_size, Some(2500));
+        net.assert_drained();
+    }
+
+    /// An `OACK` naming an option the push did not ask for is refused with
+    /// `ERROR 8`, and nothing is sent.
+    #[test]
+    fn an_oack_the_push_did_not_ask_for_is_refused() {
+        let file = payload(10);
+        let server = at(BOARD, 3001);
+        let answered = Options {
+            window_size: Some(8),
+            ..Options::default()
+        };
+        let mut steps = push_start(&file);
+        steps.push(arrive(1, server, tftp::option_ack(&answered)));
+        steps.push(send(
+            1,
+            server,
+            tftp::error(
+                ErrorCode::OptionsRefused,
+                "the server agreed to a window nobody asked for",
+            ),
+        ));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, _) = run_push(&mut net, &file, 1);
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+        net.assert_drained();
+    }
+
+    /// An `ERROR` partway through ends the push, carrying the server's own words.
+    #[test]
+    fn an_error_mid_transfer_ends_the_push() {
+        let file = payload(1000);
+        let server = at(BOARD, 3002);
+        let mut steps = push_start(&file);
+        steps.push(arrive(1, server, tftp::ack(0)));
+        steps.push(connect(1, server, at(HOST, 50_000)));
+        steps.push(send(1, server, tftp::data(1, &file[..512])));
+        steps.push(arrive(
+            1,
+            server,
+            tftp::error(ErrorCode::DiskFull, "no room"),
+        ));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, _) = run_push(&mut net, &file, 1);
+        let Err(Error::DeviceRefused { reason, .. }) = result else {
+            panic!("the server's error ends the push: {result:?}");
+        };
+        assert!(reason.contains("no room"), "{reason}");
+        net.assert_drained();
+    }
+
+    /// No Sorcerer's Apprentice: a duplicate acknowledgment sends nothing. The
+    /// script has no send between the duplicate and the acknowledgment after it,
+    /// so a block sent there would fail the test.
+    #[test]
+    fn a_duplicate_acknowledgment_sends_nothing() {
+        let file = payload(1100);
+        let server = at(BOARD, 3003);
+        let mut steps = push_start(&file);
+        steps.push(arrive(1, server, tftp::ack(0)));
+        steps.push(connect(1, server, at(HOST, 50_000)));
+        steps.push(send(1, server, tftp::data(1, &file[..512])));
+        steps.push(arrive(1, server, tftp::ack(1)));
+        steps.push(send(1, server, tftp::data(2, &file[512..1024])));
+        steps.push(arrive(1, server, tftp::ack(1)));
+        steps.push(arrive(1, server, tftp::ack(2)));
+        steps.push(send(1, server, tftp::data(3, &file[1024..])));
+        steps.push(arrive(1, server, tftp::ack(3)));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_push(&mut net, &file, 1);
+        result.expect("the push completes");
+        assert!(events.contains(&Event::Duplicate { number: 1 }));
+        net.assert_drained();
+    }
+
+    /// A silence sends the window again. Too many end the transfer.
+    #[test]
+    fn silence_sends_the_window_again_until_the_retries_run_out() {
+        let file = payload(100);
+        let server = at(BOARD, 3004);
+        let mut steps = push_start(&file);
+        steps.push(arrive(1, server, tftp::ack(0)));
+        steps.push(connect(1, server, at(HOST, 50_000)));
+        for _ in 0..=RETRIES {
+            steps.push(send(1, server, tftp::data(1, &file)));
+            steps.push(NetStep::Silence { socket: 1 });
+        }
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_push(&mut net, &file, 1);
+        assert!(
+            matches!(result, Err(Error::Unanswered { peer, .. }) if peer == server),
+            "{result:?}"
+        );
+        assert!(events.contains(&Event::Sent {
+            first: 1,
+            last: 1,
+            resend: RETRIES
+        }));
+        net.assert_drained();
+    }
+
+    /// A datagram from another address is ignored, a stranger that arrived before
+    /// the socket was connected included. So is a zero-length datagram, which is no
+    /// packet at all.
+    #[test]
+    fn strangers_and_empty_datagrams_are_ignored() {
+        let file = payload(10);
+        let server = at(BOARD, 3005);
+        let stranger = at([192, 168, 1, 77], 3005);
+        let mut steps = push_start(&file);
+        steps.push(arrive(1, server, tftp::ack(0)));
+        steps.push(connect(1, server, at(HOST, 50_000)));
+        steps.push(send(1, server, tftp::data(1, &file)));
+        steps.push(arrive(1, stranger, tftp::ack(1)));
+        steps.push(arrive(1, at(BOARD, 4444), tftp::ack(1)));
+        steps.push(arrive(1, server, Vec::new()));
+        steps.push(arrive(1, server, tftp::ack(1)));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_push(&mut net, &file, 1);
+        result.expect("the push completes");
+        assert!(events.contains(&Event::Stranger { from: stranger }));
+        assert!(events.contains(&Event::Stranger {
+            from: at(BOARD, 4444)
+        }));
+        net.assert_drained();
+    }
+
+    /// After the first reply, a closed port ends the push with the peer's address.
+    #[test]
+    fn a_closed_port_after_the_first_reply_ends_the_push() {
+        let file = payload(10);
+        let server = at(BOARD, 3006);
+        let mut steps = push_start(&file);
+        steps.push(arrive(1, server, tftp::ack(0)));
+        steps.push(connect(1, server, at(HOST, 50_000)));
+        steps.push(send(1, server, tftp::data(1, &file)));
+        steps.push(NetStep::Refused { socket: 1 });
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, _) = run_push(&mut net, &file, 1);
+        assert!(
+            matches!(result, Err(Error::NotListening(peer)) if peer == server),
+            "{result:?}"
+        );
+        net.assert_drained();
+    }
+
+    /// The listener for every serve and receive test.
+    fn listening() -> Vec<NetStep> {
+        vec![bind(at([0, 0, 0, 0], 69), at([0, 0, 0, 0], 69))]
+    }
+
+    /// The read request U-Boot 2026.10's `tftpboot` sends, as the bench measured.
+    fn uboot_read(name: &str, window: Option<u16>) -> Vec<u8> {
+        let mut out = b"\0\x01".to_vec();
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b"\0octet\0timeout\x005\0tsize\x000\0blksize\x001468\0");
+        if let Some(window) = window {
+            out.extend_from_slice(format!("windowsize\0{window}\0").as_bytes());
+        }
+        out
+    }
+
+    fn run_serve(
+        net: &mut ScriptedNetwork,
+        file: &[u8],
+        cancel: &Cancel,
+    ) -> (Result<Transferred>, Vec<Event>) {
+        let mut events = Vec::new();
+        let result = pollster::block_on(async {
+            let listener = listen(net, at([0, 0, 0, 0], 69), "recovery.itb").await?;
+            let plan = plan_serve(listener, file.len() as u64);
+            let mut image = file.to_vec();
+            serve(
+                net,
+                plan.confirm(),
+                &mut image,
+                &mut |_| {},
+                &mut |event| events.push(event),
+                cancel,
+            )
+            .await
+        });
+        (result, events)
+    }
+
+    /// A transfer socket for a client at `client`, numbered `socket`.
+    fn transfer_socket(socket: usize, client: SocketAddr) -> Vec<NetStep> {
+        vec![
+            bind(at([0, 0, 0, 0], 0), at([0, 0, 0, 0], 51_000)),
+            connect(socket, client, at(HOST, 51_000)),
+        ]
+    }
+
+    /// U-Boot's `tftpboot` asks for a timeout, the size and 1468-byte blocks, and
+    /// gets them, in an `OACK` from a socket bound for the transfer. The listener
+    /// sends nothing: the script holds no send from socket 0.
+    #[test]
+    fn a_pull_from_uboot_gets_what_it_asked_for() {
+        let file = payload(3000);
+        let client = at(BOARD, 1600);
+        let mut steps = listening();
+        steps.push(arrive(0, client, uboot_read("recovery.itb", None)));
+        steps.extend(transfer_socket(1, client));
+        let oack = Options {
+            block_size: Some(1468),
+            timeout: Some(5),
+            transfer_size: Some(3000),
+            window_size: None,
+        };
+        steps.push(send(1, client, tftp::option_ack(&oack)));
+        steps.push(arrive(1, client, tftp::ack(0)));
+        steps.extend(lock_step(1, client, &file, 1468));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_serve(&mut net, &file, &Cancel::new());
+        let served = result.expect("the pull completes");
+        assert_eq!(served.agreed.block_size, 1468);
+        assert_eq!(served.agreed.timeout, Some(5));
+        assert_eq!(served.crc32, crc32(&file));
+        assert_eq!(
+            events.first(),
+            Some(&Event::Listening {
+                on: at([0, 0, 0, 0], 69)
+            })
+        );
+        net.assert_drained();
+    }
+
+    /// With `tftpwindowsize` set, `tftpboot` asks for a window, and the server sends
+    /// it whole before it waits. A partial acknowledgment starts the next window
+    /// after the block it names.
+    #[test]
+    fn a_windowed_pull_sends_a_window_before_it_waits() {
+        let file = payload(6 * 1468 + 10);
+        let client = at(BOARD, 2052);
+        let block = |n: usize| {
+            let from = (n - 1) * 1468;
+            tftp::data(n as u16, &file[from..(from + 1468).min(file.len())])
+        };
+        let mut steps = listening();
+        steps.push(arrive(0, client, uboot_read("recovery.itb", Some(4))));
+        steps.extend(transfer_socket(1, client));
+        let oack = Options {
+            block_size: Some(1468),
+            timeout: Some(5),
+            transfer_size: Some(file.len() as u64),
+            window_size: Some(4),
+        };
+        steps.push(send(1, client, tftp::option_ack(&oack)));
+        steps.push(arrive(1, client, tftp::ack(0)));
+        for n in 1..=4 {
+            steps.push(send(1, client, block(n)));
+        }
+        // Block 3 was lost: the client answers the gap with the last block in order.
+        steps.push(arrive(1, client, tftp::ack(2)));
+        for n in 3..=6 {
+            steps.push(send(1, client, block(n)));
+        }
+        steps.push(arrive(1, client, tftp::ack(6)));
+        steps.push(send(1, client, block(7)));
+        steps.push(arrive(1, client, tftp::ack(7)));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_serve(&mut net, &file, &Cancel::new());
+        result.expect("the windowed pull completes");
+        assert!(events.contains(&Event::Sent {
+            first: 3,
+            last: 6,
+            resend: 0
+        }));
+        net.assert_drained();
+    }
+
+    /// Only the expected name is served. Another name is refused with `ERROR 1` and
+    /// a write with `ERROR 2`, each from a socket bound for the answer, and both are
+    /// reported. Then the right request is served, here with no options, so the
+    /// first block goes at once.
+    #[test]
+    fn only_the_expected_name_is_served_and_every_request_is_reported() {
+        let file = payload(100);
+        let client = at(BOARD, 1700);
+        let mut steps = listening();
+        steps.push(arrive(
+            0,
+            client,
+            tftp::read_request("wrong.bin", &Options::default()),
+        ));
+        steps.push(bind(at([0, 0, 0, 0], 0), at([0, 0, 0, 0], 52_000)));
+        steps.push(send(
+            1,
+            client,
+            tftp::error(
+                ErrorCode::FileNotFound,
+                "this server serves \"recovery.itb\" and nothing else",
+            ),
+        ));
+        steps.push(arrive(
+            0,
+            client,
+            tftp::write_request("recovery.itb", &Options::default()),
+        ));
+        steps.push(bind(at([0, 0, 0, 0], 0), at([0, 0, 0, 0], 52_001)));
+        steps.push(send(
+            2,
+            client,
+            tftp::error(
+                ErrorCode::AccessViolation,
+                "this server takes no writes. It serves \"recovery.itb\" and nothing else",
+            ),
+        ));
+        steps.push(arrive(
+            0,
+            client,
+            tftp::read_request("recovery.itb", &Options::default()),
+        ));
+        steps.extend(transfer_socket(3, client));
+        steps.extend(lock_step(3, client, &file, 512));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_serve(&mut net, &file, &Cancel::new());
+        result.expect("the right request is served");
+        let asked: Vec<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Requested { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, ["wrong.bin", "recovery.itb", "recovery.itb"]);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, Event::Refused { .. }))
+                .count(),
+            2
+        );
+        net.assert_drained();
+    }
+
+    /// A transfer that fails partway leaves the server listening, because a board
+    /// in a recovery loop asks again. The next complete transfer ends the serve.
+    #[test]
+    fn a_failed_transfer_leaves_the_server_listening() {
+        let file = payload(100);
+        let client = at(BOARD, 1800);
+        let mut steps = listening();
+        steps.push(arrive(
+            0,
+            client,
+            tftp::read_request("recovery.itb", &Options::default()),
+        ));
+        steps.extend(transfer_socket(1, client));
+        steps.push(send(1, client, tftp::data(1, &file)));
+        steps.push(arrive(
+            1,
+            client,
+            tftp::error(ErrorCode::Undefined, "rebooting"),
+        ));
+        let again = at(BOARD, 1801);
+        steps.push(NetStep::Silence { socket: 0 });
+        steps.push(arrive(
+            0,
+            again,
+            tftp::read_request("recovery.itb", &Options::default()),
+        ));
+        steps.extend(transfer_socket(2, again));
+        steps.extend(lock_step(2, again, &file, 512));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_serve(&mut net, &file, &Cancel::new());
+        let served = result.expect("the second transfer completes");
+        assert_eq!(served.peer, again);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Failed { with, .. } if *with == client))
+        );
+        net.assert_drained();
+    }
+
+    /// A serve listens until it is canceled, and checks between reads of the
+    /// listener.
+    #[test]
+    fn a_serve_ends_when_canceled() {
+        let mut net = ScriptedNetwork::new(listening());
+        let cancel = Cancel::new();
+        let stop = cancel.clone();
+        let result = pollster::block_on(async {
+            let listener = listen(&mut net, at([0, 0, 0, 0], 69), "recovery.itb").await?;
+            let mut image = payload(10);
+            serve(
+                &mut net,
+                plan_serve(listener, 10).confirm(),
+                &mut image,
+                &mut |_| {},
+                &mut |event| {
+                    if matches!(event, Event::Listening { .. }) {
+                        stop.cancel();
+                    }
+                },
+                &cancel,
+            )
+            .await
+        });
+        assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
+        net.assert_drained();
+    }
+
+    /// Port 69 refused for privilege is the privileged port, carrying the remedy,
+    /// and an address this machine lacks is named. Both before anything is planned.
+    #[test]
+    fn a_listener_that_cannot_bind_says_why() {
+        let mut net = ScriptedNetwork::new(vec![
+            NetStep::BindRefused {
+                local: at(HOST, 69),
+                kind: io::ErrorKind::PermissionDenied,
+            },
+            NetStep::BindRefused {
+                local: at([192, 168, 0, 66], 69),
+                kind: io::ErrorKind::AddrNotAvailable,
+            },
+        ]);
+        let refused = pollster::block_on(listen(&mut net, at(HOST, 69), "x.bin"));
+        let Err(err @ Error::PrivilegedPort(_)) = refused else {
+            panic!("port 69 refused for privilege: {refused:?}");
+        };
+        if cfg!(target_os = "linux") {
+            let hint = err.hint().expect("a remedy");
+            assert!(hint.contains("setcap cap_net_bind_service=+ep"), "{hint}");
+            assert!(hint.contains("ip_unprivileged_port_start=69"), "{hint}");
+        }
+        let missing = pollster::block_on(listen(&mut net, at([192, 168, 0, 66], 69), "x.bin"));
+        let Err(err @ Error::AddressMissing(_)) = missing else {
+            panic!("an address this machine lacks: {missing:?}");
+        };
+        assert!(err.hint().unwrap().contains("192.168.0.66"));
+        net.assert_drained();
+    }
+
+    fn run_receive(net: &mut ScriptedNetwork, name: &str) -> (Result<Transferred>, Vec<u8>) {
+        let mut out = SyncWriter::new(Vec::new());
+        let result = pollster::block_on(async {
+            let listener = listen(net, at([0, 0, 0, 0], 69), name).await?;
+            let (mut progress, mut events) = quiet();
+            receive(
+                net,
+                listener,
+                &mut out,
+                &mut progress,
+                &mut events,
+                &Cancel::new(),
+            )
+            .await
+        });
+        (result, out.into_inner())
+    }
+
+    /// The write request U-Boot's `tftpput` sends, as the bench measured.
+    fn uboot_write(name: &str, size: usize) -> Vec<u8> {
+        let mut out = b"\0\x02".to_vec();
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(
+            format!("\0octet\0timeout\x005\0tsize\0{size}\0blksize\x001468\0").as_bytes(),
+        );
+        out
+    }
+
+    /// An upload from `tftpput` is answered with an `OACK`, every block is
+    /// acknowledged in lock-step, and the receiver dallies one silence after the
+    /// last block before it returns.
+    #[test]
+    fn an_upload_from_uboot_is_received_whole() {
+        let file = payload(3000);
+        let client = at(BOARD, 1896);
+        let mut steps = listening();
+        steps.push(arrive(0, client, uboot_write("up.bin", file.len())));
+        steps.extend(transfer_socket(1, client));
+        let oack = Options {
+            block_size: Some(1468),
+            timeout: Some(5),
+            transfer_size: Some(3000),
+            window_size: None,
+        };
+        steps.push(send(1, client, tftp::option_ack(&oack)));
+        for (n, chunk) in file.chunks(1468).enumerate() {
+            let n = n as u16 + 1;
+            steps.push(arrive(1, client, tftp::data(n, chunk)));
+            steps.push(send(1, client, tftp::ack(n)));
+        }
+        steps.push(NetStep::Silence { socket: 1 });
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, got) = run_receive(&mut net, "up.bin");
+        let received = result.expect("the upload completes");
+        assert_eq!(got, file);
+        assert_eq!(received.crc32, crc32(&file));
+        net.assert_drained();
+    }
+
+    /// A block sent again because its acknowledgment was lost is acknowledged
+    /// again and stored once. The last block sent again after the end is answered
+    /// too, while the receiver dallies.
+    #[test]
+    fn a_block_heard_twice_is_acknowledged_again() {
+        let file = payload(600);
+        let client = at(BOARD, 1900);
+        let mut steps = listening();
+        steps.push(arrive(
+            0,
+            client,
+            tftp::write_request("up.bin", &Options::default()),
+        ));
+        steps.extend(transfer_socket(1, client));
+        steps.push(send(1, client, tftp::ack(0)));
+        steps.push(arrive(1, client, tftp::data(1, &file[..512])));
+        steps.push(send(1, client, tftp::ack(1)));
+        steps.push(arrive(1, client, tftp::data(1, &file[..512])));
+        steps.push(send(1, client, tftp::ack(1)));
+        steps.push(arrive(1, client, tftp::data(2, &file[512..])));
+        steps.push(send(1, client, tftp::ack(2)));
+        steps.push(arrive(1, client, tftp::data(2, &file[512..])));
+        steps.push(send(1, client, tftp::ack(2)));
+        steps.push(NetStep::Silence { socket: 1 });
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, got) = run_receive(&mut net, "up.bin");
+        result.expect("the upload completes");
+        assert_eq!(got, file);
+        net.assert_drained();
+    }
+
+    /// Silence before the first block sends the answer to the request again.
+    #[test]
+    fn silence_before_the_first_block_answers_the_request_again() {
+        let file = payload(10);
+        let client = at(BOARD, 1901);
+        let mut steps = listening();
+        steps.push(arrive(
+            0,
+            client,
+            tftp::write_request("up.bin", &Options::default()),
+        ));
+        steps.extend(transfer_socket(1, client));
+        steps.push(send(1, client, tftp::ack(0)));
+        steps.push(NetStep::Silence { socket: 1 });
+        steps.push(send(1, client, tftp::ack(0)));
+        steps.push(arrive(1, client, tftp::data(1, &file)));
+        steps.push(send(1, client, tftp::ack(1)));
+        steps.push(NetStep::Silence { socket: 1 });
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, got) = run_receive(&mut net, "up.bin");
+        result.expect("the upload completes");
+        assert_eq!(got, file);
+        net.assert_drained();
+    }
+
+    /// A sender that states one size and sends another is refused.
+    #[test]
+    fn a_stated_size_that_disagrees_is_refused() {
+        let file = payload(10);
+        let client = at(BOARD, 1902);
+        let stated = Options {
+            transfer_size: Some(20),
+            ..Options::default()
+        };
+        let mut steps = listening();
+        steps.push(arrive(0, client, tftp::write_request("up.bin", &stated)));
+        steps.extend(transfer_socket(1, client));
+        steps.push(send(1, client, tftp::option_ack(&stated)));
+        steps.push(arrive(1, client, tftp::data(1, &file)));
+        steps.push(send(1, client, tftp::ack(1)));
+        steps.push(NetStep::Silence { socket: 1 });
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, _) = run_receive(&mut net, "up.bin");
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+        net.assert_drained();
+    }
+
+    /// A receiver serves nothing, and takes a write of its own name alone.
+    #[test]
+    fn a_receiver_refuses_reads_and_other_names() {
+        let file = payload(10);
+        let client = at(BOARD, 1903);
+        let mut steps = listening();
+        steps.push(arrive(
+            0,
+            client,
+            tftp::read_request("up.bin", &Options::default()),
+        ));
+        steps.push(bind(at([0, 0, 0, 0], 0), at([0, 0, 0, 0], 53_000)));
+        steps.push(send(
+            1,
+            client,
+            tftp::error(
+                ErrorCode::FileNotFound,
+                "this server serves nothing. It takes a write of \"up.bin\"",
+            ),
+        ));
+        steps.push(arrive(
+            0,
+            client,
+            tftp::write_request("other.bin", &Options::default()),
+        ));
+        steps.push(bind(at([0, 0, 0, 0], 0), at([0, 0, 0, 0], 53_001)));
+        steps.push(send(
+            2,
+            client,
+            tftp::error(
+                ErrorCode::AccessViolation,
+                "this server takes a write of \"up.bin\" and nothing else",
+            ),
+        ));
+        steps.push(arrive(
+            0,
+            client,
+            tftp::write_request("up.bin", &Options::default()),
+        ));
+        steps.extend(transfer_socket(3, client));
+        steps.push(send(3, client, tftp::ack(0)));
+        steps.push(arrive(3, client, tftp::data(1, &file)));
+        steps.push(send(3, client, tftp::ack(1)));
+        steps.push(NetStep::Silence { socket: 3 });
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, got) = run_receive(&mut net, "up.bin");
+        result.expect("the right write is received");
+        assert_eq!(got, file);
+        net.assert_drained();
+    }
+
+    /// What `tftpsrv` prints as it starts, after the echo of the command.
+    fn tftpsrv_started(command: &str) -> SerialStep {
+        SerialStep::Rx(
+            format!(
+                "{command}\r\nUsing virtio-net#32 device\r\n\
+                 Listening for TFTP transfer on 192.168.1.1\r\n\
+                 Load address: 0x40400000\r\nLoading: *\x08"
+            )
+            .into_bytes(),
+        )
+    }
+
+    /// What a line typed at the prompt answers, echo first.
+    fn answered(command: &str, output: &str) -> Vec<SerialStep> {
+        vec![
+            SerialStep::ExpectTx(format!("{command}\r").into_bytes()),
+            SerialStep::Rx(format!("{command}\r\n{output}{DEFAULT_PROMPT}").into_bytes()),
+        ]
+    }
+
+    /// The network half of a push to the U-Boot the serial half describes.
+    fn uboot_network(file: &[u8], name: &str) -> Vec<NetStep> {
+        let server = at(BOARD, 2305);
+        let mut steps = probe(0, at(BOARD, 69));
+        steps.push(bind(at(HOST, 0), at(HOST, 50_000)));
+        steps.push(send(
+            1,
+            at(BOARD, 69),
+            tftp::write_request(name, &push_options(file.len() as u64)),
+        ));
+        steps.push(arrive(1, server, tftp::ack(0)));
+        steps.push(connect(1, server, at(HOST, 50_000)));
+        steps.extend(lock_step(1, server, file, 512));
+        steps
+    }
+
+    fn run_uboot_push(
+        line: ScriptedSerial,
+        net: &mut ScriptedNetwork,
+        file: &[u8],
+        board: Option<IpAddr>,
+    ) -> (Result<Loaded>, ScriptedSerial) {
+        let mut uboot = UBoot::new(line);
+        let result = pollster::block_on(async {
+            let mut image = file.to_vec();
+            let (mut progress, mut events) = quiet();
+            push_through_uboot(
+                &mut uboot,
+                net,
+                &UBootPush {
+                    board,
+                    address: None,
+                    name: "payload.bin",
+                    bytes: file.len() as u64,
+                },
+                &mut image,
+                &mut progress,
+                &mut events,
+                &mut |_| {},
+                &Cancel::new(),
+            )
+            .await
+        });
+        (result, uboot.into_serial())
+    }
+
+    /// The push through U-Boot: `tftpsrv` at the prompt, the file pushed to the
+    /// address it says it listens on, its size read back, and `crc32` over the
+    /// load address and length compared with the file's.
+    #[test]
+    fn a_push_through_uboot_is_checked_with_its_crc32() {
+        let file = payload(1300);
+        let sum = crc32(&file);
+        let mut serial = answered("printenv ipaddr", "ipaddr=192.168.1.1\r\n");
+        serial.push(SerialStep::ExpectTx(b"tftpsrv\r".to_vec()));
+        serial.push(tftpsrv_started("tftpsrv"));
+        serial.push(SerialStep::Rx(
+            format!(
+                "#\r\n\t 2.2 MiB/s\r\ndone\r\nBytes transferred = 1300 (514 hex)\r\n\
+                 {DEFAULT_PROMPT}"
+            )
+            .into_bytes(),
+        ));
+        serial.extend(answered(
+            "crc32 40400000 514",
+            &format!("crc32 for 40400000 ... 40400513 ==> {sum:08x}\r\n"),
+        ));
+        let mut net = ScriptedNetwork::new(uboot_network(&file, "payload.bin"));
+
+        let (result, line) = run_uboot_push(
+            ScriptedSerial::new(serial),
+            &mut net,
+            &file,
+            Some(IpAddr::from(BOARD)),
+        );
+        let loaded = result.expect("the load is checked and agrees");
+        assert_eq!(loaded.address, 0x4040_0000);
+        assert_eq!(loaded.transfer.crc32, sum);
+        line.assert_drained();
+        net.assert_drained();
+    }
+
+    /// A board whose own address differs is given the named one for this session,
+    /// with `setenv`, and nothing is saved.
+    #[test]
+    fn a_board_at_another_address_is_given_this_one_for_the_session() {
+        let file = payload(10);
+        let sum = crc32(&file);
+        let mut serial = answered("printenv ipaddr", "ipaddr=10.0.0.1\r\n");
+        serial.extend(answered("setenv ipaddr 192.168.1.1", ""));
+        serial.push(SerialStep::ExpectTx(b"tftpsrv\r".to_vec()));
+        serial.push(tftpsrv_started("tftpsrv"));
+        serial.push(SerialStep::Rx(
+            format!("done\r\nBytes transferred = 10 (a hex)\r\n{DEFAULT_PROMPT}").into_bytes(),
+        ));
+        serial.extend(answered(
+            "crc32 40400000 a",
+            &format!("crc32 for 40400000 ... 40400009 ==> {sum:08x}\r\n"),
+        ));
+        let mut net = ScriptedNetwork::new(uboot_network(&file, "payload.bin"));
+
+        let (result, line) = run_uboot_push(
+            ScriptedSerial::new(serial),
+            &mut net,
+            &file,
+            Some(IpAddr::from(BOARD)),
+        );
+        result.expect("the load completes");
+        line.assert_drained();
+        net.assert_drained();
+    }
+
+    /// A board whose checksum differs from the file's is a load mismatch, carrying
+    /// both checksums.
+    #[test]
+    fn a_load_whose_checksum_disagrees_is_a_mismatch() {
+        let file = payload(10);
+        let mut serial = vec![SerialStep::ExpectTx(b"tftpsrv\r".to_vec())];
+        serial.push(tftpsrv_started("tftpsrv"));
+        serial.push(SerialStep::Rx(
+            format!("done\r\nBytes transferred = 10 (a hex)\r\n{DEFAULT_PROMPT}").into_bytes(),
+        ));
+        serial.extend(answered(
+            "crc32 40400000 a",
+            "crc32 for 40400000 ... 40400009 ==> deadbeef\r\n",
+        ));
+        let mut net = ScriptedNetwork::new(uboot_network(&file, "payload.bin"));
+
+        let (result, line) = run_uboot_push(ScriptedSerial::new(serial), &mut net, &file, None);
+        let Err(Error::LoadMismatch {
+            board, file: ours, ..
+        }) = result
+        else {
+            panic!("a checksum that disagrees is a mismatch: {result:?}");
+        };
+        assert_eq!(board, 0xdead_beef);
+        assert_eq!(ours, crc32(&file));
+        line.assert_drained();
+        net.assert_drained();
+    }
+
+    /// A push that fails leaves `tftpsrv` listening, so Ctrl-C returns the board to
+    /// its prompt, and the push's own failure is what is reported.
+    #[test]
+    fn a_failed_push_returns_the_board_to_its_prompt() {
+        let file = payload(10);
+        let mut serial = vec![SerialStep::ExpectTx(b"tftpsrv\r".to_vec())];
+        serial.push(tftpsrv_started("tftpsrv"));
+        serial.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
+        serial.push(SerialStep::Rx(
+            format!("\r\nAbort\r\n{DEFAULT_PROMPT}").into_bytes(),
+        ));
+        let mut steps = probe(0, at(BOARD, 69));
+        steps.push(bind(at(HOST, 0), at(HOST, 50_000)));
+        let request = tftp::write_request("payload.bin", &push_options(10));
+        for _ in 0..UBOOT_ATTEMPTS {
+            steps.push(send(1, at(BOARD, 69), request.clone()));
+            steps.push(NetStep::Silence { socket: 1 });
+        }
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, line) = run_uboot_push(ScriptedSerial::new(serial), &mut net, &file, None);
+        assert!(
+            matches!(result, Err(Error::Unanswered { .. })),
+            "{result:?}"
+        );
+        line.assert_drained();
+        net.assert_drained();
+    }
+}
