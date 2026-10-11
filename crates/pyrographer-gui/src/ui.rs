@@ -35,11 +35,11 @@ use pyrographer_core::verbs::{
 use crate::app::{App, AuthorSourceKind, FirmwareFileKind, Tab, Which};
 use crate::platform;
 use crate::state::{
-    self, Aim, AndroidJob, AndroidReport, AndroidTask, Chosen, Confirmation, Measured, Outcome,
-    Plan, Report, Stoppable, Table, Task,
+    self, Aim, AndroidJob, AndroidPlan, AndroidReport, AndroidTask, Chosen, Confirmation, Measured,
+    Outcome, Plan, Report, Stoppable, Table, Task,
 };
 use pyrographer_core::codec::fastboot::Variables;
-use pyrographer_core::fastboot::{self, RebootTarget};
+use pyrographer_core::fastboot::{self, RebootTarget, UnlockVia};
 
 use crate::app::{PortField, RecoveryFileKind, SerialRom};
 use pyrographer_core::codec::splhdr::Origin;
@@ -75,6 +75,11 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
         // The serial flow's gate, held to the same standard.
         if app.session.recovery.pending.is_some() {
             recovery_plan_screen(app, ui);
+            return;
+        }
+        // The Android gate, held to it too.
+        if app.session.android_pending.is_some() {
+            android_plan_screen(app, ui);
             return;
         }
         main_screen(app, ui);
@@ -537,12 +542,14 @@ enum Gate {
     Write,
     /// The serial flow's gate: a StarFive recovery.
     Recovery,
+    /// The Android gate: an unlock.
+    Android,
 }
 
 impl Gate {
     /// Both gates, so the main screen clears every flag instead of only the one it
     /// remembers.
-    const ALL: [Gate; 2] = [Gate::Write, Gate::Recovery];
+    const ALL: [Gate; 3] = [Gate::Write, Gate::Recovery, Gate::Android];
 
     /// This gate's focus flag.
     fn focus_id(self) -> egui::Id {
@@ -2206,6 +2213,133 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
             "A bootloader that does not know a target refuses it, and says so. fastbootd is the \
              fastboot in Android's userspace.",
         );
+
+        let column = Column::fit(ui, &["Image", "Slot", "Command"]);
+
+        heading(ui, "Boot from RAM", Level::Part);
+        column.row(ui, "Image", |ui| {
+            match &app.session.image {
+                Some(image) => {
+                    ui.monospace(&image.name);
+                    ui.weak(human_bytes(image.bytes));
+                }
+                None => {
+                    ui.weak("none chosen");
+                }
+            }
+            if ui
+                .add_enabled(free, egui::Button::new("Choose..."))
+                .named("Choose a boot image")
+                .explain_disabled(ANDROID_BUSY)
+                .clicked()
+            {
+                app.pick_image();
+            }
+        });
+        column.under(ui, |ui| {
+            if ui
+                .add_enabled(
+                    free && app.session.image.is_some(),
+                    egui::Button::new("Boot"),
+                )
+                .named("Boot the image from RAM")
+                .explain(
+                    "Stage the image and boot it, writing nothing to flash. Most bootloaders \
+                     refuse while locked.",
+                )
+                .explain_disabled("Choose a boot image first, and wait for any job to finish.")
+                .clicked()
+            {
+                app.boot_from_ram();
+            }
+        });
+
+        heading(ui, "Slot", Level::Part);
+        column.field(ui, "Slot", |ui| {
+            ui.add(egui::TextEdit::singleline(&mut app.android.slot).desired_width(SHORT_WIDTH))
+        });
+        column.under(ui, |ui| {
+            if ui
+                .add_enabled(free, egui::Button::new("Set active"))
+                .named("Make the slot active")
+                .explain("Make this slot the one an A/B device boots.")
+                .explain_disabled(ANDROID_BUSY)
+                .clicked()
+            {
+                app.set_active_slot();
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+        if disclosure(ui, "Unlock", app.android.show_unlock, Level::Part)
+            .explain("Unlock the bootloader. Unlocking erases the phone.")
+            .clicked()
+        {
+            app.android.show_unlock = !app.android.show_unlock;
+        }
+        if app.android.show_unlock {
+            guard(ui, fastboot::UNLOCK_WARNING);
+            prose(
+                ui,
+                "Phones differ in which command they take, and pyrographer sends only the one \
+                 chosen here. It never tries one after the other.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                for via in UnlockVia::ALL {
+                    ui.radio_value(&mut app.android.via, via, via.command());
+                }
+            });
+            if ui
+                .add_enabled(free, egui::Button::new("Plan unlock..."))
+                .named("Plan the unlock")
+                .explain(
+                    "Read the phone, and show what the unlock would send before anything is \
+                     sent.",
+                )
+                .explain_disabled(ANDROID_BUSY)
+                .clicked()
+            {
+                app.plan_unlock();
+            }
+        }
+
+        ui.add_space(6.0);
+        ui.separator();
+        if disclosure(ui, "Raw command", app.android.show_command, Level::Part)
+            .explain("Send one fastboot command as it is, with no plan and no confirmation.")
+            .clicked()
+        {
+            app.android.show_command = !app.android.show_command;
+        }
+        if app.android.show_command {
+            guard(
+                ui,
+                "This is ungated. The command goes as typed, with no plan and no \
+                 confirmation, and it reaches every command the actions above leave out, \
+                 locking included.",
+            );
+            column.field(ui, "Command", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.android.command)
+                        .hint_text("oem device-info")
+                        .desired_width(FIELD_WIDTH),
+                )
+            });
+            column.under(ui, |ui| {
+                if ui
+                    .add_enabled(
+                        free && !app.android.command.trim().is_empty(),
+                        egui::Button::new("Send"),
+                    )
+                    .named("Send the fastboot command")
+                    .explain_disabled("Type a command first, and wait for any job to finish.")
+                    .clicked()
+                {
+                    app.send_android_command();
+                }
+            });
+        }
     });
 }
 
@@ -2256,6 +2390,31 @@ fn android_report(report: &AndroidReport, ui: &mut egui::Ui) {
                 "The device leaves the bus as it reboots. When it comes back, it appears in the \
                  device list in its new mode.",
             );
+        }
+        AndroidReport::Booted { name, bytes } => {
+            ui.strong(format!(
+                "Booting {name} ({}) from RAM.",
+                human_bytes(*bytes)
+            ));
+            ui.weak("Nothing was written to flash. The phone runs the image until it reboots.");
+        }
+        // Drawn only if a plan ever lands here rather than on its gate, which the
+        // session does not do.
+        AndroidReport::UnlockPlanned(plan) => {
+            ui.strong(format!("An unlock would send `{}`.", plan.command()));
+        }
+        AndroidReport::Unlocked => {
+            ui.strong("The bootloader took the unlock.");
+            ui.weak("The phone erases its data, and usually reboots as it does.");
+        }
+        AndroidReport::SlotActive(slot) => {
+            ui.strong(format!("Slot {slot} is active."));
+        }
+        AndroidReport::Answered { command, answer } => {
+            ui.strong(format!("The device answered `{command}`."));
+            if !answer.is_empty() {
+                ui.monospace(answer);
+            }
         }
     }
 }
@@ -6000,6 +6159,153 @@ fn recovery_plan_screen(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+/// An Android plan, waiting for a person to agree to it: the unlock gate.
+///
+/// It takes the whole window, as the write gate does, because an unlock erases the
+/// phone. The device, the exact command, and the lock state the phone reports now
+/// come first, then the warning, then the act: the phone's coordinate typed back,
+/// or the phone picked again in a tab.
+fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
+    let Some((plan, device)) = app
+        .session
+        .android_pending
+        .as_ref()
+        .map(|pending| (pending.plan.clone(), pending.device.clone()))
+    else {
+        return;
+    };
+    let AndroidPlan::Unlock(plan) = &plan;
+
+    screen_header(
+        ui,
+        "This unlocks the bootloader",
+        "It erases everything on the phone.",
+        Tone::Danger,
+    );
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::Grid::new("android-plan")
+            .num_columns(2)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                ui.label("device");
+                ui.monospace(device_line(&Chosen::Usb(device.clone())));
+                ui.end_row();
+
+                ui.label("product");
+                ui.monospace(plan.variables.product().unwrap_or(fastboot::NOT_REPORTED));
+                ui.end_row();
+
+                ui.label("serial");
+                ui.monospace(plan.variables.serial().unwrap_or(fastboot::NOT_REPORTED));
+                ui.end_row();
+
+                ui.label("unlocked now");
+                ui.monospace(match plan.variables.unlocked() {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => fastboot::NOT_REPORTED,
+                });
+                ui.end_row();
+
+                ui.label("sends");
+                ui.monospace(plan.command());
+                ui.end_row();
+            });
+
+        ui.add_space(8.0);
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            egui::RichText::new(fastboot::UNLOCK_WARNING).strong(),
+        );
+
+        ui.add_space(8.0);
+        ui.separator();
+        android_confirmation(app, ui);
+    });
+}
+
+/// The act that turns an Android plan into the act itself.
+fn android_confirmation(app: &mut App, ui: &mut egui::Ui) {
+    #[allow(unused_mut, unused_assignments)]
+    let mut repick = false;
+
+    {
+        let Some(pending) = app.session.android_pending.as_mut() else {
+            return;
+        };
+        if let Some(refused) = &pending.refused {
+            guard(ui, format!("This unlock is refused: {refused}."));
+        } else {
+            match &mut pending.confirmation {
+                Confirmation::Typed { expected, typed } => {
+                    let asked = ui.label(format!("To confirm, type the device: {expected}"));
+                    let field = ui
+                        .add(
+                            egui::TextEdit::singleline(typed)
+                                .hint_text("003:12")
+                                .desired_width(SHORT_WIDTH),
+                        )
+                        .labelled_by(asked.id);
+                    place_gate_focus(ui, Gate::Android, &field);
+                }
+                Confirmation::Repicked { done } => {
+                    ui.label("To confirm, pick the phone again from the browser's chooser.");
+                    if *done {
+                        ui.colored_label(
+                            ui.visuals().hyperlink_color,
+                            "Picked, and it is this phone.",
+                        );
+                    } else {
+                        repick = ui.button("Pick the phone again...").clicked();
+                        if app.repick_missed() {
+                            ui.colored_label(
+                                ui.visuals().warn_fg_color,
+                                "That is not the phone this plan is for. Pick the same one \
+                                 again, or cancel and plan for the one you want.",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    if repick {
+        app.repick();
+    }
+    let _ = repick;
+
+    let can_confirm = app
+        .session
+        .android_pending
+        .as_ref()
+        .is_some_and(|pending| pending.can_confirm());
+
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.button("Cancel").clicked() {
+            app.session.android_pending = None;
+            return;
+        }
+        if ui
+            .add_enabled(
+                can_confirm,
+                egui::Button::new(egui::RichText::new("Unlock").strong()),
+            )
+            .named("Unlock the bootloader")
+            .explain_disabled(
+                "Confirm the device to continue. Type its coordinate here, or in a browser, pick \
+                 it again from the chooser.",
+            )
+            .clicked()
+        {
+            app.confirm_android();
+        }
+    });
+}
+
 /// The act that turns a recovery plan into a recovery.
 ///
 /// A recovery has no wrong-loader gate to refuse it, so this is the act alone. It
@@ -9523,6 +9829,8 @@ mod tests {
         };
         fastboot.session.devices_seen(vec![phone.clone()], 0.0);
         fastboot.session.select_target(phone.clone(), phone);
+        fastboot.android.show_unlock = true;
+        fastboot.android.show_command = true;
 
         vec![
             ("a disk's verb surface", flash),
@@ -10382,5 +10690,59 @@ mod tests {
             rebooted.contains("Rebooting to the bootloader."),
             "{rebooted}"
         );
+    }
+
+    /// The unlock gate takes the whole window, names the command and the warning,
+    /// and keeps its Unlock disabled until the phone's coordinate is typed back.
+    #[test]
+    fn the_unlock_gate_names_what_it_sends_and_waits_for_the_coordinate() {
+        let mut app = an_app();
+        let phone = DeviceInfo {
+            vendor: pyrographer_core::discovery::Vendor::Android,
+            vendor_id: 0x2a70,
+            product_id: 0x9011,
+            bcd_usb: 0x0200,
+            mode: Mode::Fastboot,
+            bus_id: "003".to_string(),
+            device_address: 21,
+        };
+        app.session.devices_seen(vec![phone.clone()], 0.0);
+        app.session.select_target(phone.clone(), phone.clone());
+        app.session.android_pending = Some(state::AndroidPending {
+            plan: AndroidPlan::Unlock(pyrographer_core::fastboot::UnlockPlan {
+                via: UnlockVia::Oem,
+                variables: Variables::from_lines(["product: dumpling", "unlocked: no"]),
+            }),
+            device: phone.clone(),
+            handle: phone.clone(),
+            confirmation: Confirmation::Typed {
+                expected: "003:21".to_string(),
+                typed: String::new(),
+            },
+            refused: None,
+        });
+
+        let seen = words(&mut app);
+        for wanted in [
+            "This unlocks the bootloader",
+            "oem unlock",
+            "dumpling",
+            fastboot::UNLOCK_WARNING,
+            "To confirm, type the device: 003:21",
+        ] {
+            assert!(seen.contains(wanted), "{wanted} is on the gate: {seen}");
+        }
+        assert!(
+            !seen.contains("Devices"),
+            "the gate takes the whole window: {seen}"
+        );
+
+        let gate = tree(|ui| draw(&mut app, ui));
+        let unlock = gate
+            .controls()
+            .into_iter()
+            .find(|node| gate.announced(node).as_deref() == Some("Unlock the bootloader"))
+            .expect("the gate has its Unlock");
+        assert!(unlock.is_disabled(), "nothing is typed, so Unlock is off");
     }
 }

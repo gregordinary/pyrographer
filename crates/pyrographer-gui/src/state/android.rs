@@ -7,21 +7,41 @@
 //! phone left in the slot holds no interface another program might want.
 
 use pyrographer_core::Error;
+use pyrographer_core::codec::android_image;
 use pyrographer_core::codec::fastboot::Variables;
-use pyrographer_core::fastboot::{Fastboot, RebootTarget};
+use pyrographer_core::fastboot::{
+    self, ConfirmedUnlock, Fastboot, RebootTarget, UnlockPlan, UnlockVia,
+};
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::transport::Transport;
 
 use super::job::{EndOnDrop, Failable, Measured, Stoppable};
-use crate::platform::{Handle, Shared, Wake, lock, share};
+use crate::platform::{BoxedReadAt, Handle, Shared, Wake, lock, share};
 
 /// What an Android action does.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The unlock carries a [`ConfirmedUnlock`], which only a plan a person agreed to
+/// can produce, so an unlock nobody agreed to cannot be made.
 pub enum AndroidTask {
     /// Read every variable a device in fastboot lists.
     Variables,
     /// Reboot a device in fastboot.
     Reboot(RebootTarget),
+    /// Stage a boot image and boot it from RAM, writing nothing.
+    Boot {
+        /// The image, read at any offset.
+        image: BoxedReadAt,
+        /// What to call it in the report.
+        name: String,
+    },
+    /// Read what an unlock would need to show before a person agrees to it.
+    PlanUnlock(UnlockVia),
+    /// Unlock the bootloader, as a person agreed to.
+    Unlock(ConfirmedUnlock),
+    /// Make a slot the active one.
+    SetActive(String),
+    /// Send one command as it is, ungated.
+    Command(String),
 }
 
 impl AndroidTask {
@@ -30,13 +50,18 @@ impl AndroidTask {
         match self {
             AndroidTask::Variables => "Reading fastboot variables",
             AndroidTask::Reboot(_) => "Rebooting",
+            AndroidTask::Boot { .. } => "Booting from RAM",
+            AndroidTask::PlanUnlock(_) => "Planning the unlock",
+            AndroidTask::Unlock(_) => "Unlocking",
+            AndroidTask::SetActive(_) => "Changing the active slot",
+            AndroidTask::Command(_) => "Sending a fastboot command",
         }
     }
 
     /// Whether the device leaves the bus when the action ends, so the slot that
     /// holds it names a device that is gone.
     pub fn device_leaves(&self) -> bool {
-        matches!(self, AndroidTask::Reboot(_))
+        matches!(self, AndroidTask::Reboot(_) | AndroidTask::Boot { .. })
     }
 }
 
@@ -47,6 +72,27 @@ pub enum AndroidReport {
     Variables(Variables),
     /// The device was told to reboot, and took the command.
     Rebooted(RebootTarget),
+    /// The device staged the image and is booting it from RAM.
+    Booted {
+        /// The image's name.
+        name: String,
+        /// How many bytes it was.
+        bytes: u64,
+    },
+    /// What an unlock would send, read from the device. This becomes a screen a
+    /// person answers rather than a report.
+    UnlockPlanned(UnlockPlan),
+    /// The bootloader took the unlock.
+    Unlocked,
+    /// The slot is active.
+    SlotActive(String),
+    /// A raw command's answer, and the lines the device sent first.
+    Answered {
+        /// The command as it was sent.
+        command: String,
+        /// The text of the device's `OKAY`.
+        answer: String,
+    },
 }
 
 /// What an Android action publishes, and the frame loop reads.
@@ -115,6 +161,7 @@ pub struct AndroidWork<T: Transport> {
     transport: T,
     task: AndroidTask,
     shared: Shared<AndroidPublished>,
+    cancel: Cancel,
     wake: Wake,
 }
 
@@ -133,18 +180,20 @@ impl<T: Transport> AndroidWork<T> {
             messages: Vec::new(),
             ended: None,
         });
+        let cancel = Cancel::new();
         let job = AndroidJob {
             started_at,
             label: task.label(),
             board,
             device_leaves: task.device_leaves(),
-            cancel: Cancel::new(),
+            cancel: cancel.clone(),
             shared: shared.clone(),
         };
         let work = Self {
             transport,
             task,
             shared,
+            cancel,
             wake,
         };
         (work, job)
@@ -157,6 +206,7 @@ impl<T: Transport> AndroidWork<T> {
             transport,
             task,
             shared,
+            cancel,
             wake,
         } = self;
 
@@ -167,18 +217,82 @@ impl<T: Transport> AndroidWork<T> {
              device",
         );
 
-        let mut fastboot = Fastboot::new(transport);
-        let outcome = match task {
-            AndroidTask::Variables => fastboot.variables().await.map(AndroidReport::Variables),
-            AndroidTask::Reboot(target) => fastboot
-                .reboot(target)
-                .await
-                .map(|()| AndroidReport::Rebooted(target)),
+        let outcome = {
+            let mut fastboot = Fastboot::new(transport);
+            let mut message = |line: &str| {
+                lock(&shared).messages.push(line.to_string());
+                guard.wake();
+            };
+            let mut progress = |event: Progress| {
+                lock(&shared).progress = Some(event);
+                guard.wake();
+            };
+            execute(&mut fastboot, task, &mut message, &mut progress, &cancel).await
         };
 
         guard.finish(move |published| {
             published.ended = Some(outcome);
         });
+    }
+}
+
+/// Run one Android action against a device in fastboot.
+async fn execute<T: Transport>(
+    fastboot: &mut Fastboot<T>,
+    task: AndroidTask,
+    message: &mut dyn FnMut(&str),
+    progress: &mut dyn FnMut(Progress),
+    cancel: &Cancel,
+) -> Result<AndroidReport, Error> {
+    match task {
+        AndroidTask::Variables => fastboot.variables().await.map(AndroidReport::Variables),
+        AndroidTask::Reboot(target) => fastboot
+            .reboot(target)
+            .await
+            .map(|()| AndroidReport::Rebooted(target)),
+        AndroidTask::Boot { mut image, name } => {
+            let bytes = image.size();
+            let mut first = vec![0u8; (bytes as usize).min(android_image::IDENTIFY_LEN)];
+            image.read_at(0, &mut first).await?;
+            let kind = android_image::identify(&first);
+            let variables = fastboot.variables().await?;
+            if let Some(why) = fastboot::boot_refusal(kind, bytes, &variables) {
+                return Err(Error::InvalidRequest(why));
+            }
+            progress(Progress::Started { total_bytes: bytes });
+            let mut done = 0;
+            fastboot
+                .boot(
+                    image.as_mut(),
+                    &mut |n| {
+                        done += n;
+                        progress(Progress::Advanced {
+                            done_bytes: done,
+                            total_bytes: bytes,
+                        });
+                    },
+                    cancel,
+                )
+                .await?;
+            progress(Progress::Finished { done_bytes: done });
+            Ok(AndroidReport::Booted { name, bytes })
+        }
+        AndroidTask::PlanUnlock(via) => fastboot
+            .plan_unlock(via)
+            .await
+            .map(AndroidReport::UnlockPlanned),
+        AndroidTask::Unlock(confirmed) => fastboot
+            .unlock(confirmed, message)
+            .await
+            .map(|()| AndroidReport::Unlocked),
+        AndroidTask::SetActive(slot) => fastboot
+            .set_active(&slot)
+            .await
+            .map(|()| AndroidReport::SlotActive(slot)),
+        AndroidTask::Command(command) => fastboot
+            .run(&command, fastboot::SLOW_REPLY, message)
+            .await
+            .map(|answer| AndroidReport::Answered { command, answer }),
     }
 }
 
@@ -191,17 +305,37 @@ mod tests {
         Box::new(|| {})
     }
 
+    fn write(text: &str) -> Step {
+        Step::ExpectWrite(text.as_bytes().to_vec())
+    }
+
+    fn reply(text: &str) -> Step {
+        Step::Reply(text.as_bytes().to_vec())
+    }
+
+    /// Run one action against a script, and hand back how it ended and what the
+    /// device said along the way.
+    fn run(
+        steps: Vec<Step>,
+        task: AndroidTask,
+    ) -> (Option<Result<AndroidReport, Error>>, Vec<String>) {
+        let (work, job) =
+            AndroidWork::new(ScriptedTransport::new(steps), task, None, 0.0, no_wake());
+        pollster::block_on(work.run());
+        (job.take_ended(), job.messages())
+    }
+
     #[test]
     fn reading_the_variables_reports_them() {
-        let transport = ScriptedTransport::new(vec![
-            Step::ExpectWrite(b"getvar:all".to_vec()),
-            Step::Reply(b"INFOproduct: hammerhead".to_vec()),
-            Step::Reply(b"OKAY".to_vec()),
-        ]);
-        let (work, job) = AndroidWork::new(transport, AndroidTask::Variables, None, 0.0, no_wake());
-        assert!(!job.device_leaves);
-        pollster::block_on(work.run());
-        match job.take_ended() {
+        let (ended, _) = run(
+            vec![
+                write("getvar:all"),
+                reply("INFOproduct: hammerhead"),
+                reply("OKAY"),
+            ],
+            AndroidTask::Variables,
+        );
+        match ended {
             Some(Ok(AndroidReport::Variables(variables))) => {
                 assert_eq!(variables.product(), Some("hammerhead"));
             }
@@ -211,42 +345,126 @@ mod tests {
 
     #[test]
     fn a_reboot_reports_its_target_and_leaves_the_bus() {
-        let transport = ScriptedTransport::new(vec![
-            Step::ExpectWrite(b"reboot-recovery".to_vec()),
-            Step::Disconnect,
-        ]);
-        let (work, job) = AndroidWork::new(
-            transport,
-            AndroidTask::Reboot(RebootTarget::Recovery),
-            None,
-            0.0,
-            no_wake(),
-        );
-        assert!(job.device_leaves);
-        pollster::block_on(work.run());
+        let task = AndroidTask::Reboot(RebootTarget::Recovery);
+        assert!(task.device_leaves());
+        let (ended, _) = run(vec![write("reboot-recovery"), Step::Disconnect], task);
         assert!(matches!(
-            job.take_ended(),
+            ended,
             Some(Ok(AndroidReport::Rebooted(RebootTarget::Recovery)))
         ));
     }
 
     #[test]
     fn a_refusal_is_the_ending() {
-        let transport = ScriptedTransport::new(vec![
-            Step::ExpectWrite(b"reboot-fastboot".to_vec()),
-            Step::Reply(b"FAILunknown command".to_vec()),
-        ]);
-        let (work, job) = AndroidWork::new(
-            transport,
+        let (ended, _) = run(
+            vec![write("reboot-fastboot"), reply("FAILunknown command")],
             AndroidTask::Reboot(RebootTarget::Fastboot),
-            None,
-            0.0,
-            no_wake(),
         );
-        pollster::block_on(work.run());
+        assert!(matches!(ended, Some(Err(Error::DeviceRefused { .. }))));
+    }
+
+    /// A RAM boot reads the device's limit, checks the file, and boots it.
+    #[test]
+    fn a_boot_image_is_checked_staged_and_booted() {
+        let image = b"ANDROID!kernel".to_vec();
+        let task = AndroidTask::Boot {
+            image: Box::new(image.clone()),
+            name: "recovery.img".to_string(),
+        };
+        assert!(task.device_leaves());
+        let (ended, _) = run(
+            vec![
+                write("getvar:all"),
+                reply("INFOmax-download-size: 0x1000"),
+                reply("OKAY"),
+                write("download:0000000e"),
+                reply("DATA0000000e"),
+                Step::ExpectWrite(image),
+                reply("OKAY"),
+                write("boot"),
+                reply("OKAY"),
+            ],
+            task,
+        );
+        match ended {
+            Some(Ok(AndroidReport::Booted { name, bytes })) => {
+                assert_eq!(name, "recovery.img");
+                assert_eq!(bytes, 14);
+            }
+            other => panic!("expected a boot, got {other:?}"),
+        }
+    }
+
+    /// A file that is not a boot image is refused before anything is staged.
+    #[test]
+    fn a_file_that_is_not_a_boot_image_is_not_booted() {
+        let (ended, _) = run(
+            vec![
+                write("getvar:all"),
+                reply("INFOmax-download-size: 0x1000"),
+                reply("OKAY"),
+            ],
+            AndroidTask::Boot {
+                image: Box::new(b"PK\x03\x04archive".to_vec()),
+                name: "lineage.zip".to_string(),
+            },
+        );
+        assert!(matches!(ended, Some(Err(Error::InvalidRequest(_)))));
+    }
+
+    #[test]
+    fn an_unlock_plan_is_reported_for_a_screen_and_a_confirmed_one_unlocks() {
+        let (ended, _) = run(
+            vec![
+                write("getvar:all"),
+                reply("INFOunlocked: no"),
+                reply("OKAY"),
+            ],
+            AndroidTask::PlanUnlock(UnlockVia::Oem),
+        );
+        let Some(Ok(AndroidReport::UnlockPlanned(plan))) = ended else {
+            panic!("expected a plan, got {ended:?}");
+        };
+        assert_eq!(plan.command(), "oem unlock");
+
+        let (ended, messages) = run(
+            vec![
+                write("oem unlock"),
+                reply("INFOConfirm on the device"),
+                reply("OKAY"),
+            ],
+            AndroidTask::Unlock(plan.confirm()),
+        );
+        assert!(matches!(ended, Some(Ok(AndroidReport::Unlocked))));
+        assert_eq!(messages, vec!["Confirm on the device".to_string()]);
+    }
+
+    #[test]
+    fn a_raw_command_reports_its_answer_and_the_lines_before_it() {
+        let (ended, messages) = run(
+            vec![
+                write("oem device-info"),
+                reply("INFODevice unlocked: false"),
+                reply("OKAYdone"),
+            ],
+            AndroidTask::Command("oem device-info".to_string()),
+        );
         assert!(matches!(
-            job.take_ended(),
-            Some(Err(Error::DeviceRefused { .. }))
+            ended,
+            Some(Ok(AndroidReport::Answered { ref answer, .. })) if answer == "done"
+        ));
+        assert_eq!(messages, vec!["Device unlocked: false".to_string()]);
+    }
+
+    #[test]
+    fn a_slot_change_reports_the_slot() {
+        let (ended, _) = run(
+            vec![write("set_active:a"), reply("OKAY")],
+            AndroidTask::SetActive("a".to_string()),
+        );
+        assert!(matches!(
+            ended,
+            Some(Ok(AndroidReport::SlotActive(ref slot))) if slot == "a"
         ));
     }
 }

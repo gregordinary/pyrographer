@@ -44,7 +44,7 @@
 
 use std::future::Future;
 
-use pyrographer_core::image::{ImageReader, ImageWriter};
+use pyrographer_core::image::{ImageReader, ImageWriter, ReadAt};
 use pyrographer_core::{Error, Result};
 
 /// The transport this build talks to a board over.
@@ -151,6 +151,17 @@ pub type BoxedReader = Box<dyn ImageReader + Send>;
 /// Where a write's bytes come from, once somebody has picked them.
 #[cfg(target_arch = "wasm32")]
 pub type BoxedReader = Box<dyn ImageReader>;
+
+/// An image read at any offset, once somebody has picked it: what a RAM boot, a
+/// fastboot flash and a sideload read.
+///
+/// `Send` natively, for the same reason [`BoxedReader`] is.
+#[cfg(not(target_arch = "wasm32"))]
+pub type BoxedReadAt = Box<dyn ReadAt + Send>;
+
+/// An image read at any offset, once somebody has picked it.
+#[cfg(target_arch = "wasm32")]
+pub type BoxedReadAt = Box<dyn ReadAt>;
 
 /// Where a dump's bytes go.
 #[cfg(not(target_arch = "wasm32"))]
@@ -363,7 +374,7 @@ pub struct PickedBlob {
 mod native {
     //! Acquiring a device, and picking a file, on a desktop.
 
-    use super::{BoxedReader, BoxedWriter, Handle, PickedBlob, PortHandle};
+    use super::{BoxedReadAt, BoxedReader, BoxedWriter, Handle, PickedBlob, PortHandle};
     use pyrographer_core::agent::{DfuAgent, FlashAgent, RockusbAgent};
     use pyrographer_core::codec::rkboot::{self, LoaderImage};
     use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
@@ -610,6 +621,11 @@ mod native {
                 .map_err(|e| Error::Io(format!("cannot open {}: {e}", self.path.display())))?;
             Ok(Box::new(SyncReader::new(BufReader::new(file))))
         }
+
+        /// The image, read at any offset.
+        pub fn read_at(&self) -> Result<BoxedReadAt> {
+            Ok(Box::new(pyrographer_core::image::FileAt::open(&self.path)?))
+        }
     }
 
     /// Somewhere somebody picked to put a dump, opened and ready.
@@ -798,14 +814,14 @@ mod web {
     //!
     //! **\[UNVERIFIED\]** against a real browser.
 
-    use super::{BoxedReader, BoxedWriter, Handle, PickedBlob, PortHandle};
+    use super::{BoxedReadAt, BoxedReader, BoxedWriter, Handle, PickedBlob, PortHandle};
     use js_sys::Uint8Array;
     use pyrographer_core::agent::{DfuAgent, FlashAgent, RockusbAgent};
     use pyrographer_core::codec::rkboot::{self, LoaderImage};
     use pyrographer_core::discovery::{
         self, DeviceInfo, Mode, USB_INTERFACE_FILTERS, USB_VENDOR_IDS, Vendor,
     };
-    use pyrographer_core::image::{BoxFuture, ImageReader, ImageWriter};
+    use pyrographer_core::image::{BoxFuture, ImageReader, ImageWriter, ReadAt};
     use pyrographer_core::transport::{self, WebSerialTransport, WebUsbTransport};
     use pyrographer_core::{Error, Result, verbs};
     use wasm_bindgen::{JsCast, JsValue};
@@ -1144,6 +1160,54 @@ mod web {
                 blob: self.blob.clone(),
                 at: 0.0,
             }))
+        }
+
+        /// The image, read at any offset.
+        pub fn read_at(&self) -> Result<BoxedReadAt> {
+            Ok(Box::new(BlobAt {
+                blob: self.blob.clone(),
+                size: self.bytes,
+            }))
+        }
+    }
+
+    /// Reads a `Blob` at any offset, by slicing it there.
+    ///
+    /// The counterpart of [`BlobReader`] for a reader that goes out of order. A
+    /// slice of a `Blob` reads only the bytes it covers, so the tab never holds
+    /// the whole image. **\[UNVERIFIED\]** in a browser.
+    struct BlobAt {
+        blob: Blob,
+        size: u64,
+    }
+
+    impl ReadAt for BlobAt {
+        fn size(&self) -> u64 {
+            self.size
+        }
+
+        fn read_at<'a>(&'a mut self, offset: u64, buf: &'a mut [u8]) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let start = offset as f64;
+                let end = start + buf.len() as f64;
+                let slice = self
+                    .blob
+                    .slice_with_f64_and_f64(start, end)
+                    .map_err(|e| Error::Io(format!("cannot slice the image: {}", describe(&e))))?;
+                let buffer = JsFuture::from(slice.array_buffer())
+                    .await
+                    .map_err(|e| Error::Io(format!("cannot read the image: {}", describe(&e))))?;
+                let array = Uint8Array::new(&buffer);
+                if array.length() as usize != buf.len() {
+                    return Err(Error::Io(format!(
+                        "the image gave {} of the {} bytes asked for at byte {offset}",
+                        array.length(),
+                        buf.len()
+                    )));
+                }
+                array.copy_to(buf);
+                Ok(())
+            })
         }
     }
 

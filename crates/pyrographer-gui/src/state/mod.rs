@@ -37,6 +37,7 @@ use pyrographer_core::bootstrap::{mediatek, starfive};
 use pyrographer_core::codec::ingenic_boot::CpuInfo;
 use pyrographer_core::codec::rkboot::LoaderImage;
 use pyrographer_core::discovery::DeviceInfo;
+use pyrographer_core::fastboot::{self, UnlockPlan};
 use pyrographer_core::partition::PartitionTable;
 use pyrographer_core::recovery::{self, ConfirmedRecovery, RecoveryPlan};
 use pyrographer_core::soc::Soc;
@@ -509,6 +510,48 @@ pub fn usb_coordinate(device: &DeviceInfo) -> String {
     format!("{}:{}", device.bus_id, device.device_address)
 }
 
+/// An Android plan: what an act on a phone would do, read from the phone.
+#[derive(Clone)]
+pub enum AndroidPlan {
+    /// An unlock, which erases the phone.
+    Unlock(UnlockPlan),
+}
+
+impl AndroidPlan {
+    /// Why this plan would be refused anyway, or `None`. Core gives the same
+    /// answer when the confirmed act runs.
+    fn refusal(&self) -> Option<String> {
+        match self {
+            AndroidPlan::Unlock(plan) => fastboot::unlock_refusal(plan),
+        }
+    }
+}
+
+/// An Android plan waiting for a person to agree to it.
+///
+/// It is the Android counterpart of [`Pending`], with the same confirmation: the
+/// phone's coordinate typed back natively, or the phone picked again in a tab.
+/// There is no agent to ask, so the refusal is the plan's own.
+pub struct AndroidPending {
+    /// What the act would do. This is the screen a person reads.
+    pub plan: AndroidPlan,
+    /// The phone the plan was read from.
+    pub device: DeviceInfo,
+    /// The handle the act opens the phone through.
+    pub handle: Handle,
+    /// What a person does to say yes.
+    pub confirmation: Confirmation,
+    /// Why the act would be refused anyway, or `None` if it would not.
+    pub refused: Option<String>,
+}
+
+impl AndroidPending {
+    /// Whether the button that says yes is live.
+    pub fn can_confirm(&self) -> bool {
+        self.refused.is_none() && self.confirmation.is_satisfied()
+    }
+}
+
 /// A plan waiting for a person to agree to it.
 ///
 /// **The dry run is this plan and nothing after it.** It is the write's own call,
@@ -834,6 +877,8 @@ pub struct Session<T: Transport> {
     /// [`job`](Self::job) because an Android device has no [`FlashAgent`] to lend
     /// or hand back: the action opens the device, runs, and drops it.
     pub android: Option<AndroidJob>,
+    /// An Android plan waiting to be agreed to: the gate for an act on a phone.
+    pub android_pending: Option<AndroidPending>,
     /// A plan waiting to be agreed to.
     pub pending: Option<Pending>,
     /// The StarFive recovery flow: files, plan, and the recovery in flight. It is a
@@ -871,6 +916,7 @@ impl<T: Transport> Session<T> {
             bootstrap: None,
             ingenic_bootstrap: None,
             android: None,
+            android_pending: None,
             pending: None,
             recovery: Recovery::default(),
             console: Console::default(),
@@ -1527,8 +1573,61 @@ impl<T: Transport> Session<T> {
         if left {
             self.forget_bootstrapped_board(board.as_ref());
         }
-        self.last = Some(outcome.map(Report::Android));
+        match outcome {
+            Ok(AndroidReport::UnlockPlanned(plan)) => {
+                self.awaiting_android(AndroidPlan::Unlock(plan), board.as_ref())
+            }
+            other => self.last = Some(other.map(Report::Android)),
+        }
         true
+    }
+
+    /// Make an Android plan the screen a person answers, if the slot still holds
+    /// the phone the plan was read from.
+    ///
+    /// A person can point the slot elsewhere while a plan is read. The plan is then
+    /// about a phone nobody is looking at, and it is dropped with a sentence rather
+    /// than shown against the wrong device.
+    fn awaiting_android(&mut self, plan: AndroidPlan, read_from: Option<&Handle>) {
+        let still = match (read_from, self.target.handle.as_ref()) {
+            (Some(read), Some(chosen)) => platform::same_board(read, chosen),
+            _ => false,
+        };
+        let device = self.target.device.as_ref().and_then(Chosen::usb).cloned();
+        let (true, Some(device), Some(handle)) = (still, device, self.target.handle.clone()) else {
+            self.last = Some(Err(Error::InvalidRequest(
+                "the device was changed while its plan was read, so the plan is not shown. Plan                  again for the device you mean"
+                    .to_string(),
+            )));
+            return;
+        };
+        let confirmation = Confirmation::asked_of(self.how, &Chosen::Usb(device.clone()));
+        let refused = plan.refusal();
+        self.android_pending = Some(AndroidPending {
+            plan,
+            device,
+            handle,
+            confirmation,
+            refused,
+        });
+    }
+
+    /// Turn the waiting Android plan into the act a person agreed to, with the
+    /// handle to open the phone through. `None` when nothing is waiting, or when
+    /// the confirmation is not satisfied, and the plan then stays.
+    pub fn confirm_android(&mut self) -> Option<(Handle, AndroidTask)> {
+        if !self
+            .android_pending
+            .as_ref()
+            .is_some_and(AndroidPending::can_confirm)
+        {
+            return None;
+        }
+        let pending = self.android_pending.take()?;
+        let task = match pending.plan {
+            AndroidPlan::Unlock(plan) => AndroidTask::Unlock(plan.confirm()),
+        };
+        Some((pending.handle, task))
     }
 
     /// Take back what a finished job left, if it has finished.

@@ -2920,3 +2920,108 @@ fn a_rebooted_phone_is_forgotten_and_the_bus_rescanned() {
     );
     assert!(session.wants_rescan(0.0), "and the bus is scanned again");
 }
+
+/// Plan an unlock against `phone` with the device answering `unlocked`, and
+/// harvest it.
+fn an_unlock_planned(session: &mut Session<ScriptedTransport>, phone: &DeviceInfo, unlocked: &str) {
+    let work = session
+        .start_android(
+            ScriptedTransport::new(vec![
+                Step::ExpectWrite(b"getvar:all".to_vec()),
+                Step::Reply(format!("INFOunlocked: {unlocked}").into_bytes()),
+                Step::Reply(b"OKAY".to_vec()),
+            ]),
+            AndroidTask::PlanUnlock(pyrographer_core::fastboot::UnlockVia::Oem),
+            Some(phone.clone()),
+            0.0,
+            no_wake(),
+        )
+        .expect("nothing else is running");
+    pollster::block_on(work.run());
+    assert!(session.harvest_android());
+}
+
+/// An unlock plan becomes the gate, not a report, and nothing confirms it but
+/// the phone's coordinate typed back.
+#[test]
+fn an_unlock_plan_is_a_gate_confirmed_by_the_phones_coordinate() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let phone = a_phone(21);
+    session.devices_seen(vec![phone.clone()], 0.0);
+    session.select_target(phone.clone(), phone.clone());
+
+    an_unlock_planned(&mut session, &phone, "no");
+    assert!(session.last.is_none(), "a plan is a screen, not a report");
+    let pending = session.android_pending.as_ref().expect("the gate is up");
+    assert!(pending.refused.is_none());
+    assert!(!pending.can_confirm(), "nothing is typed yet");
+    assert!(session.confirm_android().is_none());
+
+    if let Some(pending) = session.android_pending.as_mut()
+        && let Confirmation::Typed { typed, .. } = &mut pending.confirmation
+    {
+        *typed = "003:14".to_string();
+    }
+    assert!(
+        session.confirm_android().is_none(),
+        "another device's coordinate does not confirm"
+    );
+
+    if let Some(pending) = session.android_pending.as_mut()
+        && let Confirmation::Typed { typed, .. } = &mut pending.confirmation
+    {
+        *typed = "003:21".to_string();
+    }
+    let (handle, task) = session.confirm_android().expect("the coordinate confirms");
+    assert!(platform::same_board(&handle, &phone));
+    assert!(matches!(task, AndroidTask::Unlock(_)));
+    assert!(session.android_pending.is_none(), "the gate is spent");
+}
+
+/// A phone that reports itself unlocked gets the gate with the refusal on it,
+/// and no way to say yes.
+#[test]
+fn an_unlocked_phone_gets_a_refused_gate() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let phone = a_phone(21);
+    session.devices_seen(vec![phone.clone()], 0.0);
+    session.select_target(phone.clone(), phone.clone());
+
+    an_unlock_planned(&mut session, &phone, "yes");
+    let pending = session.android_pending.as_mut().expect("the gate is up");
+    assert!(pending.refused.is_some());
+    if let Confirmation::Typed { typed, .. } = &mut pending.confirmation {
+        *typed = "003:21".to_string();
+    }
+    assert!(!pending.can_confirm());
+    assert!(session.confirm_android().is_none());
+}
+
+/// A plan read while the slot was pointed elsewhere is dropped with a sentence,
+/// rather than shown against the wrong phone.
+#[test]
+fn a_plan_for_a_phone_no_longer_in_the_slot_is_dropped() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let phone = a_phone(21);
+    let other = a_phone(22);
+    session.devices_seen(vec![phone.clone(), other.clone()], 0.0);
+    session.select_target(phone.clone(), phone.clone());
+
+    let work = session
+        .start_android(
+            ScriptedTransport::new(vec![
+                Step::ExpectWrite(b"getvar:all".to_vec()),
+                Step::Reply(b"OKAY".to_vec()),
+            ]),
+            AndroidTask::PlanUnlock(pyrographer_core::fastboot::UnlockVia::Flashing),
+            Some(phone.clone()),
+            0.0,
+            no_wake(),
+        )
+        .expect("nothing else is running");
+    session.select_target(other.clone(), other);
+    pollster::block_on(work.run());
+    assert!(session.harvest_android());
+    assert!(session.android_pending.is_none());
+    assert!(matches!(session.last, Some(Err(Error::InvalidRequest(_)))));
+}

@@ -29,6 +29,7 @@ use crate::state::{
     Aim, AndroidTask, Board, Chosen, ConfirmBy, Confirmed, LayoutSource, Session, Task, lock,
 };
 use crate::ui;
+use pyrographer_core::fastboot::UnlockVia;
 
 // The two serial flows -- StarFive recovery and the bootloader console -- run in
 // both builds. Their *state* and their jobs are cross-platform and live on the
@@ -484,6 +485,34 @@ pub struct MaskromForm {
     pub show: bool,
 }
 
+/// The fastboot panel's form: the unlock's spelling, the slot to make active, and
+/// the raw command, with the two parts that stay shut until asked for.
+pub struct AndroidForm {
+    /// Which command unlocks this phone. Chosen, never tried in turn.
+    pub via: UnlockVia,
+    /// The slot to make active, as typed.
+    pub slot: String,
+    /// The raw command, as typed.
+    pub command: String,
+    /// Whether the unlock part is revealed. An unlock erases the phone, so it is
+    /// shut until somebody opens it, as the partition table tools are.
+    pub show_unlock: bool,
+    /// Whether the raw command part is revealed.
+    pub show_command: bool,
+}
+
+impl Default for AndroidForm {
+    fn default() -> Self {
+        Self {
+            via: UnlockVia::Flashing,
+            slot: "a".to_string(),
+            command: String::new(),
+            show_unlock: false,
+            show_command: false,
+        }
+    }
+}
+
 /// Which of the raw maskrom stages a file pick is for.
 ///
 /// One file dialog serves both, and the stage it is filling is remembered until
@@ -583,6 +612,8 @@ pub struct App {
     /// The bare 471/472 stage files chosen for a maskrom upload, where a container
     /// is not what is being uploaded. See [`MaskromForm`].
     pub maskrom: MaskromForm,
+    /// The fastboot panel's form. See [`AndroidForm`].
+    pub android: AndroidForm,
     /// Which flow the window is showing. See [`Tab`]: the window splits on what
     /// answers, the same rule the sections are grouped by.
     pub tab: Tab,
@@ -777,6 +808,7 @@ impl App {
             console: ConsoleForm::default(),
             ingenic: IngenicForm::default(),
             maskrom: MaskromForm::default(),
+            android: AndroidForm::default(),
             tab: Tab::default(),
             show_table_tools: false,
             firmware: FirmwareForm::default(),
@@ -1525,12 +1557,17 @@ impl App {
     /// waits for the kernel to let go of the interface. The action starts in
     /// `collect_android` once the transport is in hand, and drops it when it ends.
     pub fn run_android(&mut self, task: AndroidTask) {
-        if self.is_android_busy() || self.session.anything_running() {
-            return;
-        }
         let Some(handle) = self.session.target.handle.clone() else {
             return;
         };
+        self.run_android_on(handle, task);
+    }
+
+    /// Run an Android action on the device `handle` names.
+    fn run_android_on(&mut self, handle: platform::Handle, task: AndroidTask) {
+        if self.is_android_busy() || self.session.anything_running() {
+            return;
+        }
 
         let slot: Slot<AndroidOpen> = share(None);
         self.android_opening = Some(slot.clone());
@@ -1545,6 +1582,51 @@ impl App {
                 Ok((transport, task))
             },
         );
+    }
+
+    /// Boot the picked image from RAM. Nothing is written to flash, so nothing is
+    /// confirmed, as an upload to a maskrom board is not.
+    pub fn boot_from_ram(&mut self) {
+        let Some(image) = &self.session.image else {
+            return;
+        };
+        let name = image.name.clone();
+        match image.read_at() {
+            Ok(image) => self.run_android(AndroidTask::Boot { image, name }),
+            Err(error) => self.failed(error),
+        }
+    }
+
+    /// Read what an unlock would show, and put it on the gate.
+    pub fn plan_unlock(&mut self) {
+        self.run_android(AndroidTask::PlanUnlock(self.android.via));
+    }
+
+    /// Unlock, as the person at the gate agreed to.
+    pub fn confirm_android(&mut self) {
+        if let Some((handle, task)) = self.session.confirm_android() {
+            self.run_android_on(handle, task);
+        }
+    }
+
+    /// Make the typed slot the active one.
+    pub fn set_active_slot(&mut self) {
+        let slot = self.android.slot.trim().to_string();
+        if !pyrographer_core::fastboot::is_slot_name(&slot) {
+            return self.failed(Error::InvalidRequest(format!(
+                "`{slot}` is not a slot. A slot is one letter, as in a or b"
+            )));
+        }
+        self.run_android(AndroidTask::SetActive(slot));
+    }
+
+    /// Send the typed command as it is.
+    pub fn send_android_command(&mut self) {
+        let command = self.android.command.trim().to_string();
+        if command.is_empty() {
+            return;
+        }
+        self.run_android(AndroidTask::Command(command));
     }
 
     /// Start an Android action whose device has opened.
@@ -2863,6 +2945,12 @@ impl App {
             Ok(same) => {
                 self.repick_missed = !same;
                 if let Some(pending) = self.session.pending.as_mut()
+                    && let crate::state::Confirmation::Repicked { done } = &mut pending.confirmation
+                {
+                    *done = same;
+                }
+                // The Android gate confirms the same way: the phone is the target.
+                if let Some(pending) = self.session.android_pending.as_mut()
                     && let crate::state::Confirmation::Repicked { done } = &mut pending.confirmation
                 {
                     *done = same;
