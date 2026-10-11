@@ -31,13 +31,37 @@
 //!
 //! The transport claims its port as it opens it. [`SerialTransport`] says how, and
 //! why.
+//!
+//! # Finding a port again
+//!
+//! A port's path is not its identity. On Linux, an adapter that is unplugged and
+//! plugged back in can return as `ttyUSB1` where it was `ttyUSB0`. udev also names
+//! each USB-serial adapter by its USB identity, under `/dev/serial/by-id/`, and
+//! that name follows the adapter. **\[DOC\]**
+//!
+//! [`stable_name`] finds that name, and [`serial_ports`] lists every port with its
+//! name. A lost port is reopened by [`SerialTransport::reopen`] once it comes back.
+//! There is no such directory on macOS or Windows, so a port there is found again
+//! by its path.
 
 use serial2::SerialPort;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{DEFAULT_BAUD, READ_DEADLINE, Serial, Signal};
+use crate::progress::Cancel;
 use crate::{Error, Result};
+
+/// How often [`SerialTransport::reopen`] tries a port that has not come back.
+///
+/// An adapter plugged back in takes a moment to enumerate. udev then takes longer
+/// to hand its node to the `dialout` group. A quicker retry gains little.
+/// **\[WEAK\]**
+pub const REOPEN_EVERY: Duration = Duration::from_millis(250);
+
+/// Where udev keeps a stable name for each USB-serial adapter, on Linux.
+const BY_ID: &str = "/dev/serial/by-id";
 
 /// The longest a single write takes before it is abandoned.
 ///
@@ -117,6 +141,100 @@ impl SerialTransport {
             _claim: claim,
         })
     }
+
+    /// Open the port at `path` once it is there to be opened.
+    ///
+    /// It tries [`open_at`](Self::open_at) every [`REOPEN_EVERY`] until the port
+    /// opens or `cancel` is set. Every error is retried. A node that has only just
+    /// appeared belongs to root until udev gives it to its group. A port another
+    /// program has taken can be let go. After each failed try, `waiting` is told
+    /// why, so a front-end can say what it is waiting for and can stop the wait.
+    ///
+    /// A front-end passes the port's [`stable_name`] where it has one, which finds
+    /// the adapter under whatever name it comes back as.
+    ///
+    /// It blocks the thread between tries, as a read with a deadline does.
+    pub fn reopen(
+        path: &str,
+        baud: u32,
+        cancel: &Cancel,
+        waiting: &mut dyn FnMut(&Error),
+    ) -> Result<Self> {
+        loop {
+            if cancel.is_canceled() {
+                return Err(Error::Canceled);
+            }
+            match Self::open_at(path, baud) {
+                Ok(line) => return Ok(line),
+                Err(error) => waiting(&error),
+            }
+            if cancel.is_canceled() {
+                return Err(Error::Canceled);
+            }
+            std::thread::sleep(REOPEN_EVERY);
+        }
+    }
+}
+
+/// A serial port the operating system lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortName {
+    /// Where to open it: `/dev/ttyUSB0`, `/dev/cu.usbserial-1410`, or `COM3`.
+    pub path: String,
+    /// Its stable name, where it has one: the `/dev/serial/by-id/` link that points
+    /// at it, on Linux. A built-in UART has none, and neither has a port on macOS or
+    /// Windows.
+    pub by_id: Option<String>,
+}
+
+/// Every serial port the operating system lists, in order of path.
+///
+/// serial2 does the listing. It needs no privilege and opens nothing. On Linux it
+/// reads `/sys/class/tty`, on macOS `/dev`, and on Windows the registry.
+pub fn serial_ports() -> Result<Vec<PortName>> {
+    let listed = SerialPort::available_ports()
+        .map_err(|e| Error::Transport(format!("cannot list the serial ports: {e}")))?;
+    let mut ports: Vec<PortName> = listed
+        .iter()
+        .map(|path| PortName {
+            path: path.to_string_lossy().into_owned(),
+            by_id: link_to(Path::new(BY_ID), path),
+        })
+        .collect();
+    ports.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(ports)
+}
+
+/// The stable name of the port at `path`, where it has one.
+///
+/// On Linux it is the `/dev/serial/by-id/` link that points at the same device. A
+/// path that is already such a link is its own stable name. `None` for a port with
+/// no link, such as a built-in UART or a pseudo-terminal, and everywhere but Linux.
+pub fn stable_name(path: &str) -> Option<String> {
+    let path = Path::new(path);
+    if path.starts_with(BY_ID) && path.exists() {
+        return Some(path.to_string_lossy().into_owned());
+    }
+    link_to(Path::new(BY_ID), path)
+}
+
+/// The link in `dir` that resolves to the same file as `target`, if there is one.
+///
+/// Both sides are resolved, so `/dev/ttyUSB0` and a link to `../../ttyUSB0` meet.
+/// A directory that is not there holds no link.
+fn link_to(dir: &Path, target: &Path) -> Option<String> {
+    let target: PathBuf = std::fs::canonicalize(target).ok()?;
+    let mut links: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|link| std::fs::canonicalize(link).is_ok_and(|real| real == target))
+        .collect();
+    // One adapter can carry two links, one per interface name udev reads. The
+    // first in order is the same one every time.
+    links.sort();
+    links
+        .first()
+        .map(|link| link.to_string_lossy().into_owned())
 }
 
 /// Take the exclusive lock on an open port, or refuse a port another program has
@@ -361,6 +479,60 @@ mod tests {
             matches!(write, Err(Error::Disconnected)),
             "a write on a lost line: {write:?}"
         );
+    }
+
+    /// A link that points at a port is found from the port's own path, and from
+    /// itself. A directory that is not there, or holds no link to the port, gives
+    /// no name.
+    #[test]
+    fn a_ports_link_is_found_from_its_path() {
+        let dir = std::env::temp_dir().join(format!("pyrographer-by-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = dir.join("ttyFAKE0");
+        std::fs::write(&port, b"").unwrap();
+        let links = dir.join("by-id");
+        std::fs::create_dir(&links).unwrap();
+        std::os::unix::fs::symlink("../ttyFAKE0", links.join("usb-Maker_Adapter_A1-if00-port0"))
+            .unwrap();
+        std::fs::write(dir.join("ttyFAKE1"), b"").unwrap();
+
+        let found = link_to(&links, &port);
+        assert_eq!(
+            found.as_deref(),
+            links.join("usb-Maker_Adapter_A1-if00-port0").to_str()
+        );
+        assert_eq!(link_to(&links, &dir.join("ttyFAKE1")), None);
+        assert_eq!(link_to(&dir.join("absent"), &port), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A pseudo-terminal has no stable name, so a front-end reopens it by its path.
+    #[test]
+    fn a_pseudo_terminal_has_no_stable_name() {
+        let (_near, path) = pty();
+        assert_eq!(stable_name(&path), None);
+    }
+
+    /// A port that is there opens at the first try. A wait for one that is not
+    /// says why after each try, and ends when it is canceled.
+    #[test]
+    fn a_reopen_opens_a_port_that_is_there_and_stops_when_canceled() {
+        let (_near, path) = pty();
+        let mut tries = 0;
+        SerialTransport::reopen(&path, 115_200, &Cancel::new(), &mut |_| tries += 1)
+            .expect("the port is there");
+        assert_eq!(tries, 0);
+
+        let cancel = Cancel::new();
+        let mut why = Vec::new();
+        let gone = SerialTransport::reopen("/dev/pyrographer-absent", 115_200, &cancel, &mut |e| {
+            why.push(e.to_string());
+            cancel.cancel();
+        });
+        assert!(matches!(gone, Err(Error::Canceled)), "{:?}", gone.err());
+        assert_eq!(why.len(), 1);
+        assert!(why[0].contains("/dev/pyrographer-absent"), "{why:?}");
     }
 
     /// A port is claimed while it is open. A second open, here pyrographer's own,

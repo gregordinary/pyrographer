@@ -37,7 +37,7 @@ pub use usb::UsbTransport;
 mod serial;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use serial::SerialTransport;
+pub use serial::{PortName, REOPEN_EVERY, SerialTransport, serial_ports, stable_name};
 
 // The chunk buffer is Web Serial's, but it is portable and it is tested, so it is
 // compiled under `test` on every target as well as in the build that uses it. See
