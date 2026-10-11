@@ -20,9 +20,9 @@
 
 use std::time::Duration;
 
-use crate::codec::android_image::ImageKind;
+use crate::codec::android_image::{self, ImageKind};
 use crate::codec::fastboot::{self, MAX_REPLY_LEN, Reply, Variables};
-use crate::codec::sparse::Piece;
+use crate::codec::sparse::{self, Piece, SparseIndex, Split};
 use crate::image::ReadAt;
 use crate::progress::{Cancel, SentSink};
 use crate::transport::{BULK_DEADLINE, Transport};
@@ -167,10 +167,171 @@ pub fn boot_refusal(kind: ImageKind, size: u64, variables: &Variables) -> Option
     }
 }
 
+/// Which slot a flash aims at, on a partition that has slots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotChoice {
+    /// The active slot, which AOSP's host aims at unless told otherwise
+    /// **\[COMMUNITY\]**.
+    Active,
+    /// The slot that is not active, on a device with two.
+    Other,
+    /// A slot by its letter.
+    Named(String),
+}
+
+impl SlotChoice {
+    /// The choice a name means: `active`, `other`, or a slot's letter.
+    pub fn parse(name: &str) -> Option<SlotChoice> {
+        match name {
+            "active" => Some(SlotChoice::Active),
+            "other" => Some(SlotChoice::Other),
+            letter if is_slot_name(letter) => Some(SlotChoice::Named(letter.to_string())),
+            _ => None,
+        }
+    }
+}
+
+/// What a flash would write, read from the device and the file before anything
+/// is sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlashPlan {
+    /// The partition as the person named it.
+    pub partition: String,
+    /// The partition the device is sent: the name with its slot's suffix, on a
+    /// partition with slots.
+    pub target: String,
+    /// The slot the flash lands in, on a partition with slots.
+    pub slot: Option<String>,
+    /// What the file is, from its first bytes.
+    pub kind: ImageKind,
+    /// The file's length.
+    pub image_size: u64,
+    /// How many bytes the image lays down: a sparse image's expanded size, or a
+    /// raw image's length.
+    pub written_size: u64,
+    /// The partition's size, as the device reports it.
+    pub partition_size: Option<u64>,
+    /// The most one download stages, as the device reports it.
+    pub max_download: Option<u64>,
+    /// Whether the partition is a logical one, inside `super`.
+    pub is_logical: Option<bool>,
+    /// What the device reports it is.
+    pub product: Option<String>,
+    /// The product the person named, which the device must answer.
+    pub named_product: Option<String>,
+    /// Whether the bootloader is unlocked.
+    pub unlocked: Option<bool>,
+    /// Whether the slot choice named a slot on a partition that has none.
+    slot_without_slots: bool,
+    /// The downloads, in order.
+    splits: Vec<Split>,
+}
+
+impl FlashPlan {
+    /// The downloads the flash sends, each followed by `flash:`.
+    pub fn splits(&self) -> &[Split] {
+        &self.splits
+    }
+
+    /// Agree to this plan. The only way to make a [`ConfirmedFlash`].
+    pub fn confirm(self) -> ConfirmedFlash {
+        ConfirmedFlash(self)
+    }
+}
+
+/// A [`FlashPlan`] a person has agreed to, and the only thing
+/// [`Fastboot::flash`] takes.
+// Not `Clone`: one confirmation, one flash.
+#[derive(Debug)]
+pub struct ConfirmedFlash(FlashPlan);
+
+impl ConfirmedFlash {
+    /// The plan that was agreed to.
+    pub fn plan(&self) -> &FlashPlan {
+        &self.0
+    }
+}
+
+/// What a flash plan says about reading back, in one sentence both front-ends
+/// show.
+pub const NOT_READ_BACK: &str = "Fastboot reads no partition back. The device's OKAY says it \
+     took the image and wrote it, not that the partition holds it.";
+
+/// Why this flash would be refused, or `None`.
+///
+/// It is the check both front-ends show and [`Fastboot::flash`] enforces, from
+/// one function:
+///
+/// - The file against the partition, by [`android_image::refusal`]
+/// - The image's size against the partition's, where the device reports one
+/// - The product the person named against the device's own answer
+/// - A slot named for a partition that has none
+/// - A logical partition, which needs resizing before a flash, and pyrographer
+///   does not resize one
+pub fn flash_refusal(plan: &FlashPlan) -> Option<String> {
+    if let Some(why) = android_image::refusal(&plan.target, plan.kind) {
+        return Some(why);
+    }
+    if plan.slot_without_slots {
+        return Some(format!(
+            "`{}` has no slots, and a slot was named for it",
+            plan.partition
+        ));
+    }
+    if let Some(size) = plan.partition_size
+        && plan.written_size > size
+    {
+        return Some(format!(
+            "the image lays down {} bytes, and `{}` holds {size}",
+            plan.written_size, plan.target
+        ));
+    }
+    if let Some(named) = &plan.named_product {
+        match &plan.product {
+            Some(product) if product == named => {}
+            Some(product) => {
+                return Some(format!(
+                    "the flash names the product {named}, and the device says it is {product}"
+                ));
+            }
+            None => {
+                return Some(format!(
+                    "the flash names the product {named}, and the device reports no product to \
+                     check it against"
+                ));
+            }
+        }
+    }
+    if plan.is_logical == Some(true) {
+        return Some(format!(
+            "`{}` is a logical partition inside super, which needs resizing before a flash. \
+             pyrographer does not resize logical partitions",
+            plan.target
+        ));
+    }
+    None
+}
+
 /// Whether a slot name is one a device can be told to make active: one lower-case
 /// letter, as `a` and `b` are.
 pub fn is_slot_name(slot: &str) -> bool {
     slot.len() == 1 && slot.bytes().all(|byte| byte.is_ascii_lowercase())
+}
+
+/// Index a sparse image's chunks, reading each chunk header where the index
+/// says it lies.
+async fn index_sparse(image: &mut dyn ReadAt, header: sparse::Header) -> Result<SparseIndex> {
+    let size = image.size();
+    let mut index = SparseIndex::new(header, size);
+    let mut buffer = Vec::new();
+    while let Some(at) = index.next_offset() {
+        let len = (index.chunk_read_len() as u64).min(size.saturating_sub(at)) as usize;
+        buffer.resize(len, 0);
+        image.read_at(at, &mut buffer).await?;
+        index.push(&buffer)?;
+    }
+    index.finish()?;
+    Ok(index)
 }
 
 /// The variables asked one at a time when a device does not answer
@@ -495,6 +656,163 @@ impl<T: Transport> Fastboot<T> {
                 )))
             }
         }
+    }
+
+    /// Plan a flash of `image` to `partition`: ask the device and read the file,
+    /// sending nothing that writes.
+    ///
+    /// The slot is resolved the way AOSP's host resolves it. A partition whose
+    /// `has-slot` is `yes` takes the active slot's suffix, or the one `slot`
+    /// names. A sparse image is indexed, so its expanded size is checked against
+    /// the partition. An image larger than one download is planned as several,
+    /// each a sparse image under the device's limit. A device that reports no
+    /// limit is sent the image in one download, and refuses it if it cannot take
+    /// it.
+    pub async fn plan_flash(
+        &mut self,
+        image: &mut dyn ReadAt,
+        partition: &str,
+        slot: SlotChoice,
+        named_product: Option<String>,
+    ) -> Result<FlashPlan> {
+        let variables = self.variables().await?;
+        let has_slot = match variables.has_slot(partition) {
+            Some(answer) => Some(answer),
+            None => self
+                .getvar(&format!("has-slot:{partition}"))
+                .await?
+                .and_then(|value| fastboot::parse_yes_no(&value)),
+        };
+
+        let (target, resolved, slot_without_slots) = if has_slot == Some(true) {
+            let active = match variables.current_slot() {
+                Some(slot) => Some(slot.to_string()),
+                None => self
+                    .getvar("current-slot")
+                    .await?
+                    .map(|slot| slot.trim_start_matches('_').to_string()),
+            };
+            let chosen = match &slot {
+                SlotChoice::Named(letter) => letter.clone(),
+                SlotChoice::Active => active.ok_or_else(|| {
+                    Error::InvalidRequest(format!(
+                        "`{partition}` has slots, and the device reports no active one. Name a \
+                         slot"
+                    ))
+                })?,
+                SlotChoice::Other => match active.as_deref() {
+                    Some("a") => "b".to_string(),
+                    Some("b") => "a".to_string(),
+                    _ => {
+                        return Err(Error::InvalidRequest(format!(
+                            "`{partition}` has slots, and the device reports no active slot of a \
+                             and b to take the other of. Name a slot"
+                        )));
+                    }
+                },
+            };
+            (format!("{partition}_{chosen}"), Some(chosen), false)
+        } else {
+            (
+                partition.to_string(),
+                None,
+                matches!(slot, SlotChoice::Named(_) | SlotChoice::Other),
+            )
+        };
+
+        let partition_size = match variables.partition_size(&target) {
+            Some(size) => Some(size),
+            None => self
+                .getvar(&format!("partition-size:{target}"))
+                .await?
+                .and_then(|value| fastboot::parse_number(&value)),
+        };
+        let is_logical = match variables.is_logical(&target) {
+            Some(answer) => Some(answer),
+            None => self
+                .getvar(&format!("is-logical:{target}"))
+                .await?
+                .and_then(|value| fastboot::parse_yes_no(&value)),
+        };
+
+        let image_size = image.size();
+        let mut first = vec![0u8; (image_size as usize).min(sparse::FILE_HEADER_LEN)];
+        image.read_at(0, &mut first).await?;
+        let kind = android_image::identify(&first);
+        let index = match sparse::Header::parse(&first)? {
+            Some(header) => Some(index_sparse(image, header).await?),
+            None => None,
+        };
+        let written_size = index
+            .as_ref()
+            .map_or(image_size, |index| index.header().expanded_len());
+
+        let max_download = variables.max_download_size();
+        let splits = match (max_download, &index) {
+            (Some(limit), Some(index)) if image_size > limit => sparse::split_sparse(index, limit)?,
+            (Some(limit), None) if image_size > limit => {
+                sparse::split_raw(image_size, sparse::RAW_SPLIT_BLOCK_SIZE, limit)?
+            }
+            _ => vec![Split {
+                pieces: vec![Piece::Source {
+                    offset: 0,
+                    len: image_size,
+                }],
+                source_bytes: image_size,
+            }],
+        };
+
+        Ok(FlashPlan {
+            partition: partition.to_string(),
+            target,
+            slot: resolved,
+            kind,
+            image_size,
+            written_size,
+            partition_size,
+            max_download,
+            is_logical,
+            product: variables.product().map(str::to_string),
+            named_product,
+            unlocked: variables.unlocked(),
+            slot_without_slots,
+            splits,
+        })
+    }
+
+    /// Flash an image as a person agreed to: each planned download, then
+    /// `flash:` to the planned partition.
+    ///
+    /// The plan is checked again first, and an image whose length changed since
+    /// the plan is not sent. Each `flash:` is waited for as long as
+    /// [`SLOW_REPLY`], and the device's lines go to `messages`. Nothing is read
+    /// back, as [`NOT_READ_BACK`] says.
+    pub async fn flash(
+        &mut self,
+        confirmed: ConfirmedFlash,
+        image: &mut dyn ReadAt,
+        messages: MessageSink<'_>,
+        sent: SentSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let plan = confirmed.0;
+        if let Some(why) = flash_refusal(&plan) {
+            return Err(Error::InvalidRequest(why));
+        }
+        if image.size() != plan.image_size {
+            return Err(Error::InvalidRequest(format!(
+                "the image is {} bytes now, and it was {} when the flash was planned. Plan it \
+                 again",
+                image.size(),
+                plan.image_size
+            )));
+        }
+        let command = format!("flash:{}", plan.target);
+        for split in &plan.splits {
+            self.download(image, &split.pieces, sent, cancel).await?;
+            self.run(&command, SLOW_REPLY, messages).await?;
+        }
+        Ok(())
     }
 
     /// Stage a boot image and boot it from RAM. Nothing is written to flash.
@@ -1156,5 +1474,310 @@ mod tests {
         assert_eq!(plan.variables.unlocked(), Some(false));
         assert_eq!(plan.variables.product(), Some("dumpling"));
         assert!(unlock_refusal(&plan).is_none());
+    }
+
+    /// The `getvar:all` a plan reads, from a list of lines.
+    fn all(lines: &[&str]) -> Vec<Step> {
+        let mut steps = vec![write("getvar:all")];
+        steps.extend(lines.iter().map(|line| reply(&format!("INFO{line}"))));
+        steps.push(reply("OKAY"));
+        steps
+    }
+
+    /// A phone with no slots, whose `getvar:all` lists everything a plan reads.
+    fn slotless(extra: &[&str]) -> Vec<Step> {
+        let mut lines = vec![
+            "product: hammerhead",
+            "unlocked: yes",
+            "max-download-size: 0x10000",
+            "partition-size:recovery: 0x2000",
+            "has-slot:recovery: no",
+            "is-logical:recovery: no",
+        ];
+        lines.extend_from_slice(extra);
+        all(&lines)
+    }
+
+    fn plan_on(
+        steps: Vec<Step>,
+        image: &mut Vec<u8>,
+        partition: &str,
+        slot: SlotChoice,
+        product: Option<&str>,
+    ) -> (Result<FlashPlan>, Fastboot<ScriptedTransport>) {
+        let mut device = Fastboot::new(ScriptedTransport::new(steps));
+        let plan = pollster::block_on(device.plan_flash(
+            image,
+            partition,
+            slot,
+            product.map(str::to_string),
+        ));
+        (plan, device)
+    }
+
+    /// A raw image that fits goes in one download, then `flash:` to the
+    /// partition, and the device's lines reach the sink.
+    #[test]
+    fn a_raw_image_that_fits_is_planned_and_flashed_in_one_download() {
+        let mut image = [b"ANDROID!".as_slice(), &[7; 8]].concat();
+        let (plan, device) = plan_on(
+            slotless(&[]),
+            &mut image,
+            "recovery",
+            SlotChoice::Active,
+            None,
+        );
+        let plan = plan.unwrap();
+        assert_eq!(plan.target, "recovery");
+        assert_eq!(plan.slot, None);
+        assert_eq!(plan.kind, ImageKind::Boot);
+        assert_eq!(plan.written_size, 16);
+        assert_eq!(plan.partition_size, Some(0x2000));
+        assert_eq!(plan.splits().len(), 1);
+        assert!(flash_refusal(&plan).is_none());
+        device.into_transport().assert_drained();
+
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("download:00000010"),
+            reply("DATA00000010"),
+            Step::ExpectWrite(image.clone()),
+            reply("OKAY"),
+            write("flash:recovery"),
+            reply("INFOwriting 'recovery'..."),
+            reply("OKAY"),
+        ]));
+        let mut seen = Vec::new();
+        pollster::block_on(device.flash(
+            plan.confirm(),
+            &mut image,
+            &mut |line| seen.push(line.to_string()),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .unwrap();
+        assert_eq!(seen, vec!["writing 'recovery'..."]);
+        device.into_transport().assert_drained();
+    }
+
+    /// On a partition with slots, the active slot's suffix is taken, or the one
+    /// the person names.
+    #[test]
+    fn a_partition_with_slots_takes_the_active_slot_or_the_one_named() {
+        let lines = [
+            "current-slot: b",
+            "slot-count: 2",
+            "has-slot:boot: yes",
+            "max-download-size: 0x1000",
+            "partition-size:boot_a: 0x2000",
+            "partition-size:boot_b: 0x2000",
+            "is-logical:boot_a: no",
+            "is-logical:boot_b: no",
+        ];
+        let mut image = b"ANDROID!".to_vec();
+        for (choice, target) in [
+            (SlotChoice::Active, "boot_b"),
+            (SlotChoice::Other, "boot_a"),
+            (SlotChoice::Named("a".to_string()), "boot_a"),
+        ] {
+            let (plan, device) = plan_on(all(&lines), &mut image, "boot", choice, None);
+            let plan = plan.unwrap();
+            assert_eq!(plan.target, target);
+            assert!(flash_refusal(&plan).is_none());
+            device.into_transport().assert_drained();
+        }
+    }
+
+    /// A slot named for a partition with none is refused rather than ignored.
+    #[test]
+    fn a_slot_named_for_a_partition_without_slots_is_refused() {
+        let mut image = b"ANDROID!".to_vec();
+        let (plan, _) = plan_on(
+            slotless(&[]),
+            &mut image,
+            "recovery",
+            SlotChoice::Named("b".to_string()),
+            None,
+        );
+        assert!(flash_refusal(&plan.unwrap()).is_some());
+    }
+
+    /// A device that does not list the per-partition variables is asked for each.
+    #[test]
+    fn variables_left_out_of_getvar_all_are_asked_for() {
+        let mut steps = all(&["max-download-size: 0x1000"]);
+        steps.extend([
+            write("getvar:has-slot:recovery"),
+            reply("FAILunknown variable"),
+            write("getvar:partition-size:recovery"),
+            reply("OKAY0x2000"),
+            write("getvar:is-logical:recovery"),
+            reply("OKAY"),
+        ]);
+        let mut image = b"ANDROID!".to_vec();
+        let (plan, device) = plan_on(steps, &mut image, "recovery", SlotChoice::Active, None);
+        let plan = plan.unwrap();
+        assert_eq!(plan.partition_size, Some(0x2000));
+        assert_eq!(plan.is_logical, None);
+        device.into_transport().assert_drained();
+    }
+
+    #[test]
+    fn an_image_larger_than_its_partition_is_refused() {
+        let mut image = vec![0u8; 0x2001];
+        let (plan, _) = plan_on(
+            slotless(&[]),
+            &mut image,
+            "recovery",
+            SlotChoice::Active,
+            None,
+        );
+        let why = flash_refusal(&plan.unwrap()).unwrap();
+        assert!(why.contains("holds"), "{why}");
+    }
+
+    /// A raw image larger than one download is planned as several, each under
+    /// the device's limit.
+    #[test]
+    fn a_raw_image_larger_than_one_download_is_split() {
+        let lines = [
+            "max-download-size: 0x2000",
+            "partition-size:system: 0x100000",
+            "has-slot:system: no",
+            "is-logical:system: no",
+        ];
+        let mut image = vec![0x5au8; 0x5000];
+        let (plan, _) = plan_on(all(&lines), &mut image, "system", SlotChoice::Active, None);
+        let plan = plan.unwrap();
+        assert!(plan.splits().len() > 1);
+        assert!(plan.splits().iter().all(|split| split.len() <= 0x2000));
+        let carried: u64 = plan.splits().iter().map(|split| split.source_bytes).sum();
+        assert_eq!(carried, 0x5000);
+    }
+
+    /// A sparse image is checked by the size it expands to, not its length.
+    #[test]
+    fn a_sparse_image_is_measured_by_what_it_expands_to() {
+        // A header and one don't-care chunk of 16 blocks of 4096.
+        let mut image = Vec::new();
+        image.extend_from_slice(&sparse::MAGIC);
+        image.extend_from_slice(&1u16.to_le_bytes());
+        image.extend_from_slice(&0u16.to_le_bytes());
+        image.extend_from_slice(&28u16.to_le_bytes());
+        image.extend_from_slice(&12u16.to_le_bytes());
+        image.extend_from_slice(&4096u32.to_le_bytes());
+        image.extend_from_slice(&16u32.to_le_bytes());
+        image.extend_from_slice(&1u32.to_le_bytes());
+        image.extend_from_slice(&0u32.to_le_bytes());
+        image.extend_from_slice(&0xcac3u16.to_le_bytes());
+        image.extend_from_slice(&0u16.to_le_bytes());
+        image.extend_from_slice(&16u32.to_le_bytes());
+        image.extend_from_slice(&12u32.to_le_bytes());
+
+        let (plan, _) = plan_on(
+            slotless(&[]),
+            &mut image,
+            "recovery",
+            SlotChoice::Active,
+            None,
+        );
+        let plan = plan.unwrap();
+        assert_eq!(plan.kind, ImageKind::Sparse);
+        assert_eq!(plan.written_size, 16 * 4096);
+        let why = flash_refusal(&plan).unwrap();
+        assert!(why.contains("holds"), "{why}");
+    }
+
+    #[test]
+    fn a_named_product_must_be_the_one_the_device_answers() {
+        let mut image = b"ANDROID!".to_vec();
+        let (plan, _) = plan_on(
+            slotless(&[]),
+            &mut image,
+            "recovery",
+            SlotChoice::Active,
+            Some("dumpling"),
+        );
+        assert!(flash_refusal(&plan.unwrap()).is_some());
+        let (plan, _) = plan_on(
+            slotless(&[]),
+            &mut image,
+            "recovery",
+            SlotChoice::Active,
+            Some("hammerhead"),
+        );
+        assert!(flash_refusal(&plan.unwrap()).is_none());
+    }
+
+    #[test]
+    fn the_wrong_file_for_the_partition_is_refused() {
+        let mut zip = b"PK\x03\x04 an update package".to_vec();
+        let (plan, _) = plan_on(
+            slotless(&[]),
+            &mut zip,
+            "recovery",
+            SlotChoice::Active,
+            None,
+        );
+        assert!(flash_refusal(&plan.unwrap()).is_some());
+
+        let lines = [
+            "max-download-size: 0x1000",
+            "partition-size:vbmeta: 0x1000",
+            "has-slot:vbmeta: no",
+            "is-logical:vbmeta: no",
+        ];
+        let mut boot = b"ANDROID!".to_vec();
+        let (plan, _) = plan_on(all(&lines), &mut boot, "vbmeta", SlotChoice::Active, None);
+        assert!(flash_refusal(&plan.unwrap()).is_some());
+    }
+
+    #[test]
+    fn a_logical_partition_is_refused() {
+        let lines = [
+            "max-download-size: 0x10000",
+            "partition-size:system: 0x100000",
+            "has-slot:system: no",
+            "is-logical:system: yes",
+        ];
+        let mut image = vec![0u8; 16];
+        let (plan, _) = plan_on(all(&lines), &mut image, "system", SlotChoice::Active, None);
+        assert!(flash_refusal(&plan.unwrap()).unwrap().contains("logical"));
+    }
+
+    /// An image changed since the plan is not sent.
+    #[test]
+    fn an_image_changed_since_the_plan_is_not_sent() {
+        let mut image = b"ANDROID!".to_vec();
+        let (plan, _) = plan_on(
+            slotless(&[]),
+            &mut image,
+            "recovery",
+            SlotChoice::Active,
+            None,
+        );
+        let mut longer = b"ANDROID!!".to_vec();
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![]));
+        assert!(matches!(
+            pollster::block_on(device.flash(
+                plan.unwrap().confirm(),
+                &mut longer,
+                &mut |_| {},
+                &mut |_| {},
+                &Cancel::new()
+            )),
+            Err(Error::InvalidRequest(_))
+        ));
+        device.into_transport().assert_drained();
+    }
+
+    #[test]
+    fn a_slot_choice_reads_active_other_or_a_letter() {
+        assert_eq!(SlotChoice::parse("active"), Some(SlotChoice::Active));
+        assert_eq!(SlotChoice::parse("other"), Some(SlotChoice::Other));
+        assert_eq!(
+            SlotChoice::parse("b"),
+            Some(SlotChoice::Named("b".to_string()))
+        );
+        assert_eq!(SlotChoice::parse("B"), None);
     }
 }

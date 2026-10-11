@@ -107,6 +107,8 @@ COMMANDS:
     fastboot reboot [<target>]    Reboot an Android device from fastboot to its
                                   system, the bootloader, fastbootd or recovery
     fastboot boot <image>         Boot a boot image from RAM, writing nothing
+    fastboot flash <part> <image> Write an image to a named partition. Nothing
+                                  is read back.
     fastboot unlock --via <cmd>   Unlock the bootloader, which erases the phone
                                   (needs a typed confirmation)
     fastboot set-active <slot>    Make a slot the one the device boots
@@ -365,14 +367,20 @@ FASTBOOT OPTIONS (an Android device in fastboot):
     --wire-log <file>             Write every command and reply to <file>, stamped,
                                   in hex and ASCII
 
+    --slot active|other|<letter>  For flash: which slot of a partition with slots
+                                  (default active). Refused on a partition with
+                                  none.
+    --product <codename>          For flash: refuse unless the device answers this
+                                  product, as in `--product dumpling`.
     --via flashing|oem            For unlock: the command the phone takes.
                                   flashing sends `flashing unlock`, which current
                                   bootloaders take. oem sends `oem unlock`, which
                                   older ones take. Required: pyrographer never
                                   tries one after the other.
-    --yes                         For unlock: confirm without typing the device
-                                  back. Taken only with --device.
-    --dry-run                     For unlock: print the plan and stop.
+    --yes                         For flash: confirm without asking. For unlock:
+                                  confirm without typing the device back, taken
+                                  only with --device.
+    --dry-run                     For flash and unlock: print the plan and stop.
 
     reboot takes system (the default), bootloader, fastboot or recovery. fastboot
     is fastbootd, the fastboot in Android's userspace. A bootloader that does not
@@ -380,6 +388,13 @@ FASTBOOT OPTIONS (an Android device in fastboot):
 
     boot takes a boot image (it begins `ANDROID!`) that fits one download, and
     runs it without writing flash. Most bootloaders refuse it while locked.
+
+    flash writes an image to the partition the device names. The plan names the
+    partition and its slot, what the file is, what it lays down against what the
+    partition holds, and how many downloads it takes. It refuses a zip, a boot
+    image aimed at vbmeta and the like, an image larger than its partition, and a
+    logical partition. Warning: fastboot reads no partition back. The device's
+    OKAY says it took the image, not that the partition holds it.
 
     unlock erases everything on the phone. It prints the exact command, the lock
     state the phone reports, and a warning, then asks for the device to be typed

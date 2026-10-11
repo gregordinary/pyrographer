@@ -10,7 +10,9 @@ use pyrographer_core::adb::{self, Adb, PackageDevices, SideloadPlan};
 use pyrographer_core::codec::android_image::{self, IDENTIFY_LEN};
 use pyrographer_core::codec::fastboot::Variables;
 use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
-use pyrographer_core::fastboot::{self, Fastboot, RebootTarget, UnlockPlan, UnlockVia};
+use pyrographer_core::fastboot::{
+    self, Fastboot, FlashPlan, RebootTarget, SlotChoice, UnlockPlan, UnlockVia,
+};
 use pyrographer_core::image::{FileAt, ReadAt};
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::transport::UsbTransport;
@@ -34,6 +36,7 @@ pub(super) fn cmd_fastboot(mut args: pico_args::Arguments) -> Run {
         Some("unlock") => fastboot_unlock(args),
         Some("set-active") => fastboot_set_active(args),
         Some("cmd") => fastboot_cmd(args),
+        Some("flash") => fastboot_flash(args),
         Some(other) => Err(CliError::Usage(format!(
             "unknown fastboot action '{other}'. The actions are {FASTBOOT_ACTIONS}"
         ))),
@@ -44,7 +47,7 @@ pub(super) fn cmd_fastboot(mut args: pico_args::Arguments) -> Run {
 }
 
 /// Every `fastboot` action, for a usage message.
-const FASTBOOT_ACTIONS: &str = "info, getvar, reboot, boot, unlock, set-active and cmd";
+const FASTBOOT_ACTIONS: &str = "info, getvar, reboot, boot, flash, unlock, set-active and cmd";
 
 /// The Android device in `mode` to act on: the one named, or the only one there
 /// is.
@@ -353,6 +356,153 @@ fn typed_coordinate(yes: bool, expected: &str) -> std::result::Result<bool, CliE
         .read_line(&mut answer)
         .map_err(|e| Error::Io(format!("cannot read the answer: {e}")))?;
     Ok(answer.trim() == expected)
+}
+
+/// `fastboot flash <partition> <image>`: write an image to a named partition.
+///
+/// The plan comes first, and says what a fastboot write cannot promise: nothing
+/// is read back. It names the partition the image lands in, with its slot, what
+/// the file is, what it lays down against what the partition holds, and how many
+/// downloads it takes. A refusal is printed in place of the question.
+fn fastboot_flash(mut args: pico_args::Arguments) -> Run {
+    let selector = device_option(&mut args)?;
+    let wire = wire_log_option(&mut args)?;
+    let yes = args.contains("--yes");
+    let dry_run = args.contains("--dry-run");
+    let slot: Option<String> = args
+        .opt_value_from_str("--slot")
+        .map_err(|e| CliError::Usage(format!("--slot takes active, other, or a letter: {e}")))?;
+    let product: Option<String> = args
+        .opt_value_from_str("--product")
+        .map_err(|e| CliError::Usage(format!("--product takes the device's codename: {e}")))?;
+    let partition: String = args.free_from_str().map_err(|_| {
+        CliError::Usage(
+            "fastboot flash needs a partition and an image, as in `flash recovery twrp.img`".into(),
+        )
+    })?;
+    let path: String = args.free_from_str().map_err(|_| {
+        CliError::Usage(format!(
+            "fastboot flash needs the image to write to `{partition}`"
+        ))
+    })?;
+    no_more(args)?;
+    let slot = match slot.as_deref() {
+        None => SlotChoice::Active,
+        Some(name) => SlotChoice::parse(name).ok_or_else(|| {
+            CliError::Usage(format!(
+                "--slot takes active, other, or a slot's letter, and '{name}' is none of them"
+            ))
+        })?,
+    };
+
+    let mut image = FileAt::open(&path)?;
+    let device = choose_android(selector.as_ref(), Mode::Fastboot)?;
+    let transport = pollster::block_on(UsbTransport::open_android(&device))?;
+    tapped(transport, wire.as_deref(), |line| {
+        let mut fastboot = Fastboot::new(line);
+        let plan = pollster::block_on(fastboot.plan_flash(&mut image, &partition, slot, product))?;
+        print!("{}", render_flash_plan(&device, &path, &plan));
+        if let Some(why) = fastboot::flash_refusal(&plan) {
+            return Err(Error::InvalidRequest(why).into());
+        }
+        if dry_run {
+            return Ok(());
+        }
+        if !super::confirmed(yes)? {
+            println!("Nothing was written.");
+            return Ok(());
+        }
+
+        let total = plan.image_size;
+        let target = plan.target.clone();
+        let mut progress = ProgressRenderer::new("Sending", "Sent");
+        progress.render(Progress::Started { total_bytes: total });
+        let mut done = 0u64;
+        pollster::block_on(fastboot.flash(
+            plan.confirm(),
+            &mut image,
+            &mut |line| eprintln!("  {line}"),
+            &mut |n| {
+                done += n;
+                progress.render(Progress::Advanced {
+                    done_bytes: done.min(total),
+                    total_bytes: total,
+                });
+            },
+            &Cancel::new(),
+        ))?;
+        progress.render(Progress::Finished { done_bytes: done });
+        println!("Wrote `{target}`. {}", fastboot::NOT_READ_BACK);
+        Ok(())
+    })
+}
+
+/// The plan a fastboot flash prints before it asks for agreement.
+fn render_flash_plan(device: &DeviceInfo, path: &str, plan: &FlashPlan) -> String {
+    let mut out = format!(
+        "Device:       {:04x}:{:04x}  {} ({})\n",
+        device.vendor_id,
+        device.product_id,
+        coordinate(device),
+        device.mode.name()
+    );
+    out.push_str(&format!(
+        "Product:      {}{}\n",
+        plan.product.as_deref().unwrap_or(fastboot::NOT_REPORTED),
+        match &plan.named_product {
+            Some(named) => format!(" (named: {named})"),
+            None => String::new(),
+        }
+    ));
+    out.push_str(&format!(
+        "Unlocked:     {}\n",
+        match plan.unlocked {
+            Some(true) => "yes",
+            Some(false) => "no. A locked bootloader refuses a flash",
+            None => fastboot::NOT_REPORTED,
+        }
+    ));
+    out.push_str(&format!(
+        "Partition:    {}{}\n",
+        plan.target,
+        match &plan.slot {
+            Some(slot) => format!(" (slot {slot})"),
+            None => String::new(),
+        }
+    ));
+    out.push_str(&format!(
+        "Holds:        {}\n",
+        plan.partition_size
+            .map(human_bytes)
+            .unwrap_or_else(|| fastboot::NOT_REPORTED.to_string())
+    ));
+    out.push_str(&format!(
+        "Image:        {path} ({}), {}\n",
+        human_bytes(plan.image_size),
+        plan.kind.name()
+    ));
+    if plan.written_size != plan.image_size {
+        out.push_str(&format!(
+            "Lays down:    {}\n",
+            human_bytes(plan.written_size)
+        ));
+    }
+    out.push_str(&format!(
+        "Sends:        {}\n",
+        match (plan.splits().len(), plan.max_download) {
+            (1, _) => "one download".to_string(),
+            (n, Some(limit)) => format!(
+                "{n} downloads of up to {} each, as sparse images",
+                human_bytes(limit)
+            ),
+            (n, None) => format!("{n} downloads"),
+        }
+    ));
+    out.push_str(&format!(
+        "Read back:    no. {}\n\n",
+        fastboot::NOT_READ_BACK
+    ));
+    out
 }
 
 /// `fastboot set-active <slot>`: make a slot the one the device boots.
@@ -686,5 +836,44 @@ mod tests {
             render_sideload_plan(&adb_phone, "x.zip", &unread)
                 .contains("Package for:  not read: it is compressed")
         );
+    }
+
+    /// The flash plan names the partition, the image, the downloads, and that
+    /// nothing is read back.
+    #[test]
+    fn the_flash_plan_says_what_lands_where_and_that_it_is_not_read_back() {
+        let mut image = b"ANDROID!kernel".to_vec();
+        let mut device = Fastboot::new(
+            pyrographer_core::transport::testing::ScriptedTransport::new(vec![
+                pyrographer_core::transport::testing::Step::ExpectWrite(b"getvar:all".to_vec()),
+                pyrographer_core::transport::testing::Step::Reply(
+                    b"INFOproduct: hammerhead".to_vec(),
+                ),
+                pyrographer_core::transport::testing::Step::Reply(b"INFOunlocked: yes".to_vec()),
+                pyrographer_core::transport::testing::Step::Reply(
+                    b"INFOpartition-size:recovery: 0x1680000".to_vec(),
+                ),
+                pyrographer_core::transport::testing::Step::Reply(
+                    b"INFOhas-slot:recovery: no".to_vec(),
+                ),
+                pyrographer_core::transport::testing::Step::Reply(
+                    b"INFOis-logical:recovery: no".to_vec(),
+                ),
+                pyrographer_core::transport::testing::Step::Reply(b"OKAY".to_vec()),
+            ]),
+        );
+        let plan =
+            pollster::block_on(device.plan_flash(&mut image, "recovery", SlotChoice::Active, None))
+                .unwrap();
+        let shown = render_flash_plan(&phone(), "lineage-recovery.img", &plan);
+        assert!(shown.contains("Product:      hammerhead"), "{shown}");
+        assert!(shown.contains("Partition:    recovery\n"), "{shown}");
+        assert!(shown.contains("Holds:        22.50 MiB"), "{shown}");
+        assert!(
+            shown.contains("Image:        lineage-recovery.img (14 B), a boot image"),
+            "{shown}"
+        );
+        assert!(shown.contains("Sends:        one download"), "{shown}");
+        assert!(shown.contains("Read back:    no."), "{shown}");
     }
 }
