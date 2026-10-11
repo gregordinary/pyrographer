@@ -100,6 +100,91 @@ AOSP's own tool sends `[COMMUNITY]`, and a bootloader that does not know one ref
 own reason. A device that leaves the bus before it answers has rebooted, and the command
 succeeds.
 
+## Booting an image from RAM
+
+`fastboot boot` sends a boot image to the device and runs it, without writing flash:
+
+```sh
+pyrographer fastboot boot lineage-recovery.img
+```
+
+The file must be a boot image, which begins with `ANDROID!`. It must also fit one download, the
+limit `fastboot info` shows. A file of any other kind is refused before anything is sent, a zip
+archive among them. Nothing on the phone changes, so the command asks for no confirmation. Most
+bootloaders refuse `boot` while they are locked `[COMMUNITY]`.
+
+A recovery booted this way runs until the phone restarts, and can install an update package by
+sideload with the phone's recovery partition untouched.
+
+## Unlocking the bootloader
+
+`fastboot unlock` unlocks the bootloader. **The phone erases everything on it as it unlocks**:
+every app, account, photo and file `[DOC]`. The phone also asks on its own screen, usually
+answered with its volume and power keys `[COMMUNITY]`.
+
+Phones take one of two commands, and `--via` names which:
+
+| `--via` | Sends | Taken by |
+|---|---|---|
+| `flashing` | `flashing unlock` | Current bootloaders `[DOC]` |
+| `oem` | `oem unlock` | Older ones, the Nexus 5 and the OnePlus 5T among them `[COMMUNITY]` |
+
+pyrographer never tries one after the other. A second command sent after a refusal is a second
+destructive act, and nobody agreed to it.
+
+```sh
+pyrographer fastboot unlock --via oem
+```
+
+```text
+Device:       18d1:d00d  003:21 (fastboot)
+Product:      dumpling
+Serial:       not reported
+Unlocked now: no
+Sends:        oem unlock
+
+Unlocking erases everything on the phone: every app, account, photo and file. The phone also
+asks on its own screen, usually answered with its volume and power keys. A phone that was never
+set to allow unlocking refuses.
+
+Type the device (003:21) to unlock it, or anything else to stop:
+```
+
+Typing the coordinate agrees to one phone, where a keystroke agrees to whatever is on the screen.
+`--dry-run` prints the plan and stops. `--yes` answers the question only beside `--device`,
+which names the phone by another route. A bootloader that reports itself unlocked already is not
+sent the command.
+
+Many phones need a setting turned on before they take an unlock. On a OnePlus 5T, it is *OEM
+unlocking* in Developer options `[COMMUNITY]`. A phone that is not set to allow it refuses, with
+its own reason.
+
+Locking is not offered. Locking a bootloader over an image it does not trust can leave a phone
+that refuses to boot `[COMMUNITY]`.
+
+## Changing the active slot
+
+`fastboot set-active` makes a slot the one an A/B device boots:
+
+```sh
+pyrographer fastboot set-active b
+```
+
+A slot is one letter. `fastboot info` shows how many a device has, and which one is active.
+
+## Sending a raw command
+
+`fastboot cmd` sends one command as it is typed, and prints the device's lines and its answer:
+
+```sh
+pyrographer fastboot cmd "oem device-info"
+```
+
+**This command is ungated.** It has no plan and no confirmation, and it reaches every command the
+other actions gate or leave out, locking included. It is there for what a maker adds, such as an
+unlock that takes a code: `oem unlock <code>` `[COMMUNITY]`. A command over 64 bytes is refused,
+because older bootloaders read no more.
+
 ## Seeing the wire
 
 Each fastboot command takes `--wire-log <file>`, and writes every command and reply to that file,

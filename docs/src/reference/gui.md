@@ -206,9 +206,26 @@ offers what fastboot can do:
 - *System*, *Bootloader*, *fastbootd* and *Recovery* under **Reboot** reboot the device to that
   target. A bootloader that does not know a target refuses it, and the window shows its reason.
 
+- **Boot from RAM** boots a boot image without writing flash. *Choose...* picks the image, and
+  *Boot* sends it. A file that is not a boot image, or does not fit one download, is refused.
+- **Slot** makes the typed slot the one an A/B device boots.
+- **Unlock** is shut until you open it, because unlocking erases the phone. Choose the command
+  the phone takes, `flashing unlock` or `oem unlock`, and press *Plan unlock...*. The phone is
+  read, and the unlock gate takes the window.
+- **Raw command** is shut until you open it. It sends one command as you type it, with no plan
+  and no confirmation, and says so.
+
 Each action opens the phone, runs, and lets it go, so the window holds no interface between
 actions. A phone that reboots leaves the bus. The window forgets it and scans the bus again, and
 the phone appears in its new mode when it comes back.
+
+### The unlock gate
+
+The gate names the device, its product and serial, whether it reports itself unlocked now, and
+the exact command the unlock sends. Below them is the warning that the phone is erased. *Unlock*
+stays disabled until you type the device's coordinate, or in a tab until you pick the phone
+again. A phone that reports itself unlocked already gets the gate with the refusal on it, and no
+way to continue. The phone asks on its own screen once the command arrives.
 
 Every Android action is `[UNVERIFIED]` against a phone.
 
