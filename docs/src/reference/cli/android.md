@@ -116,6 +116,56 @@ bootloaders refuse `boot` while they are locked `[COMMUNITY]`.
 A recovery booted this way runs until the phone restarts, and can install an update package by
 sideload with the phone's recovery partition untouched.
 
+## Writing a partition
+
+`fastboot flash` writes an image to a partition the device names:
+
+```sh
+pyrographer fastboot flash recovery lineage-recovery.img
+```
+
+```text
+Device:       18d1:4ee0  003:21 (fastboot)
+Product:      hammerhead
+Unlocked:     yes
+Partition:    recovery
+Holds:        22.50 MiB
+Image:        lineage-recovery.img (16.00 MiB), a boot image
+Sends:        one download
+Read back:    no. Fastboot reads no partition back. The device's OKAY says it took the image
+and wrote it, not that the partition holds it.
+
+Proceed? [y/N]
+```
+
+**A fastboot write is not read back.** Fastboot has no way to read a partition, so pyrographer
+cannot check what landed. The device's `OKAY` says it took the image and wrote it. Every plan says
+so, and so does the line printed when the write ends.
+
+The plan is made before anything is written, and it checks what it can:
+
+| Check | Refused when |
+|---|---|
+| The file against the partition | A zip, or an image whose magic names another kind than the partition holds, such as a boot image aimed at `vbmeta` |
+| The size | The image lays down more than the partition holds. A sparse image is measured by what it expands to. |
+| The product | `--product` names a codename the device does not answer |
+| The slot | `--slot` names a slot for a partition that has none |
+| A logical partition | The partition lies inside `super`. It needs resizing first, and pyrographer does not resize one. |
+
+On a partition with slots, the flash aims at the active slot, and the plan names it:
+`boot_b (slot b)`. `--slot other` aims at the slot that is not active, and `--slot a` names one.
+That is how AOSP's own tool aims a flash `[COMMUNITY]`.
+
+`--product dumpling` makes the flash refuse unless the device answers that product. It is the
+codename a build is made for, and `fastboot info` shows it.
+
+An image larger than one download goes as several sparse images, each under the device's limit.
+The device lays each part down where it belongs `[COMMUNITY]`. The plan says how many. A
+device that reports no limit is sent the image whole, and refuses it if it cannot take it.
+
+A locked bootloader refuses a flash itself, and the plan shows the lock state before you agree.
+`--dry-run` prints the plan and stops, and `--yes` answers the question.
+
 ## Unlocking the bootloader
 
 `fastboot unlock` unlocks the bootloader. **The phone erases everything on it as it unlocks**:

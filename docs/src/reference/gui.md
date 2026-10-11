@@ -206,9 +206,14 @@ offers what fastboot can do:
 - *System*, *Bootloader*, *fastbootd* and *Recovery* under **Reboot** reboot the device to that
   target. A bootloader that does not know a target refuses it, and the window shows its reason.
 
-- **Boot from RAM** boots a boot image without writing flash. *Choose...* picks the image, and
-  *Boot* sends it. A file that is not a boot image, or does not fit one download, is refused.
-- **Slot** makes the typed slot the one an A/B device boots.
+- **Image** holds the file the next two parts use. *Choose...* picks it, and *Boot from RAM*
+  boots it without writing flash. A file that is not a boot image, or does not fit one
+  download, is refused.
+- **Flash** writes the image to a partition. Name the partition, the slot (`active`, `other`
+  or a letter), and, if you like, the product the device must answer. *Plan flash...* reads the
+  device and the image, and the plan takes the Android gate. A fastboot write is not read back,
+  and the panel and the gate both say so.
+- **Active slot** makes the typed slot the one an A/B device boots.
 - **Unlock** is shut until you open it, because unlocking erases the phone. Choose the command
   the phone takes, `flashing unlock` or `oem unlock`, and press *Plan unlock...*. The phone is
   read, and the unlock gate takes the window.
@@ -228,9 +233,11 @@ Android gate.
 For an unlock, the gate names the device, its product and serial, whether it reports itself
 unlocked now, and the exact command the unlock sends. Below them is the warning that the phone is
 erased. For a sideload, it names the state the phone connected in, the device it says it is, the
-package, and the devices the package names.
+package, and the devices the package names. For a flash, it names the partition, its slot and
+what it holds. It names the image, what it is, and how many downloads it takes, and says the
+write is not read back.
 
-*Unlock* or *Sideload* stays disabled until you type the device's coordinate, or in a tab until
+*Unlock*, *Sideload* or *Flash* stays disabled until you type the device's coordinate, or in a tab until
 you pick the phone again. The phone asks on its own screen once an unlock arrives.
 
 Three plans get the gate with the refusal on it, and no way to continue:
@@ -238,6 +245,8 @@ Three plans get the gate with the refusal on it, and no way to continue:
 - An unlock of a phone that reports itself unlocked already
 - A sideload to a phone that is not in recovery's sideload
 - A sideload of a package for another device
+- A flash of the wrong file for the partition, or of an image too large for it
+- A flash to a device that does not answer the product named, or to a logical partition
 
 Every Android action is `[UNVERIFIED]` against a phone.
 

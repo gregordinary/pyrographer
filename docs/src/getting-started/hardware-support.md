@@ -60,6 +60,7 @@ device. The bench phones are a Nexus 5 and a OnePlus 5T.
 | `fastboot info`, `fastboot getvar` | `[UNVERIFIED]` |
 | `fastboot reboot` | `[UNVERIFIED]` |
 | `fastboot boot` | `[UNVERIFIED]` |
+| `fastboot flash` | `[UNVERIFIED]`. Not read back on any device, because fastboot cannot read a partition. |
 | `fastboot unlock` | `[UNVERIFIED]` |
 | `fastboot set-active`, `fastboot cmd` | `[UNVERIFIED]` |
 | `sideload` | `[UNVERIFIED]` |

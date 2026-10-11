@@ -9,7 +9,7 @@
 > run on a real one.
 
 pyrographer is a flashing and recovery toolkit for embedded devices, such as single-board
-computers and IP cameras, written entirely in safe Rust. It comprises a command-line tool, a
+computers, IP cameras and Android phones, written entirely in safe Rust. It comprises a command-line tool, a
 desktop application and a Rust library, built on the same core.
 
 pyrographer provides four core operations:
@@ -24,7 +24,7 @@ presents a plan of the changes and proceeds only on explicit confirmation.
 
 ## Supported devices
 
-pyrographer supports four SoC families, and block devices on Linux:
+pyrographer supports four SoC families, Android devices, and block devices on Linux:
 
 - **Rockchip**, over USB. Reading is verified on a real RK3576, byte for byte against
   rkdeveloptool, Rockchip's own tool. Reading and writing are verified on a real RK3588S.
@@ -36,6 +36,10 @@ pyrographer supports four SoC families, and block devices on Linux:
 - **Ingenic XBurst**, over USB. These SoCs are found in IP cameras such as the Wyze Cam v3.
   pyrographer brings the boot ROM up to DFU, then reads the device's flash. Writing is built,
   and refused until an Ingenic SoC is pinned against real hardware.
+- **Android devices**, over USB, on any maker's vendor ID. pyrographer drives fastboot and
+  sends an update package to recovery by sideload. Fastboot cannot read a partition, so a
+  fastboot write is not read back. Recovery checks a sideloaded package's own signature. Every
+  Android command is `[UNVERIFIED]`.
 - **Block devices**, on Linux, such as an SD card in a reader or a board that presents its
   storage as USB mass storage. pyrographer takes exclusive use of the disk. It refuses every
   disk the running system depends on, with no override.
@@ -79,6 +83,12 @@ Two commands work with a board's bootloader prompt over a serial line:
 - `uboot` drives a U-Boot prompt. It can present the board's storage over USB, boot from
   another source once, or send a single command.
 
+The `fastboot` commands drive an Android device in fastboot. They read its variables, reboot
+it, boot an image from RAM, write a named partition, unlock the bootloader and change the
+active slot. `sideload` sends an update package to recovery. A fastboot write and an unlock each
+run a plan and a confirmation first. An unlock erases the phone, and is confirmed by typing the
+device back.
+
 `chipver`, `capability`, `storage` and `reset` query or reset a running Rockchip loader. The
 [command-line reference](https://gregordinary.github.io/pyrographer/reference/cli/index.html)
 documents every command and option.
@@ -95,7 +105,8 @@ documents every command and option.
   pure function of bytes. The tests run each codec, operation and backend against scripted
   devices.
 - **Gated writes.** Every write runs plan, confirmation, write and read-back, in that order.
-  The plan names each partition the write touches. On a Rockchip board, the write is refused
+  StarFive recovery and a fastboot write cannot read back, and their plans say so. The plan
+  names each partition the write touches. On a Rockchip board, the write is refused
   unless the loader identifies the SoC you named. In the library, a write without a
   confirmation does not compile.
 

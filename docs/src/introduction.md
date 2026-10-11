@@ -8,13 +8,13 @@
 > a feature that passes its tests against scripted devices and has not yet run on a real one.
 
 pyrographer is a flashing and recovery toolkit for embedded devices, such as single-board
-computers and IP cameras, written entirely in safe Rust. It comprises a command-line tool, a
+computers, IP cameras and Android phones, written entirely in safe Rust. It comprises a command-line tool, a
 desktop application and a Rust library, built on the same core. The desktop application also
 builds for the browser as the web flasher, which is `[UNVERIFIED]`.
 
 ## Supported devices
 
-pyrographer supports four SoC families, and block devices on Linux:
+pyrographer supports four SoC families, Android devices, and block devices on Linux:
 
 - **Rockchip**, over USB, through the SoC's boot and recovery modes.
 - **StarFive JH7110**, over serial, through the SoC's UART recovery mode.
@@ -22,6 +22,7 @@ pyrographer supports four SoC families, and block devices on Linux:
   writes nothing.
 - **Ingenic XBurst**, over USB. These SoCs are found in IP cameras such as the Wyze Cam v3.
   pyrographer brings the boot ROM up to DFU, then reads the device's flash.
+- **Android devices**, over USB, through fastboot and recovery's sideload.
 - **Block devices**, on Linux, such as an SD card in a reader or a board that presents its
   storage as USB mass storage.
 
@@ -60,6 +61,13 @@ Four commands speak a vendor's own boot protocol:
 - `recover` writes a bootloader to a StarFive board's flash over serial. The recovery mode cannot
   read flash, so the write is not read back.
 - `uartboot` boots a StarFive or MediaTek board into U-Boot over serial, and writes nothing.
+
+## Android devices
+
+The `fastboot` commands drive an Android device's bootloader. They read its variables, reboot
+it, boot an image from RAM, write a named partition, and unlock it. `sideload` sends an update
+package to recovery. Fastboot cannot read a partition, so a fastboot write is not read back, and
+its plan says so. [Android devices](reference/cli/android.md) covers each command.
 
 ## Bootloader prompts
 

@@ -74,6 +74,21 @@ The console connects the USB and serial halves. A bootstrap loads U-Boot into DR
 maskrom bootstrap over USB, or the StarFive one over the serial line. The console then instructs
 that U-Boot, at its own prompt, to answer on the bus.
 
+## Android drivers
+
+Two drivers consume the `Transport` seam directly, and have no `FlashAgent` either. Fastboot
+writes named partitions and reads none back, so the one write loop would refuse every fastboot
+write. ADB reaches no flash at all, and carries recovery's sideload.
+
+`fastboot::Fastboot` sends commands and reads their replies, and plans each act that changes the
+phone: a flash, an unlock. Each plan has a refusal function the front-ends ask and the act
+enforces, and each act takes a confirmed plan, as a write does. A flash plan says it is not read
+back. `adb::Adb` connects, and opens one stream at a time with the protocol's flow control. During a
+sideload it answers recovery's block requests from an image read at any offset.
+
+An Android device is found by the interface it presents rather than by its vendor ID, because
+each phone maker uses its own. Discovery asks the interface first, on every vendor ID.
+
 ## Codecs
 
 Every byte layout is a pure, sans-I/O codec, unit-tested without hardware. This covers both the
