@@ -78,8 +78,9 @@ These results come from
 | Writing the eMMC through either gadget | `[UNVERIFIED]` |
 | Booting from USB | `[UNVERIFIED]` |
 
-The U-Boot commands in these steps ran from a terminal program. `console` and `uboot`, which
-drive the same prompt, are `[UNVERIFIED]` against hardware.
+The U-Boot commands in these steps ran from a terminal program. `console`, `uboot` and `term`,
+which drive the same prompt, are `[UNVERIFIED]` against hardware. All three have run against
+mainline U-Boot in QEMU.
 
 ## Ingenic XBurst
 

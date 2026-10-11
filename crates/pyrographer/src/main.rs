@@ -43,6 +43,7 @@ use pyrographer_core::verbs::{
 use pyrographer_core::{Error, Result, verbs};
 
 mod android;
+mod term;
 
 const HELP: &str = "\
 pyrographer - flashing and recovery for embedded devices
@@ -101,6 +102,8 @@ COMMANDS:
                                   rockusb or mass-storage gadget, boot from somewhere
                                   else for one boot, or type one command (see UBOOT
                                   OPTIONS)
+    term --port <path>            Type at a serial console yourself, as a
+                                  terminal program does (see TERM OPTIONS)
     fastboot info                 Read every variable an Android device in
                                   fastboot lists, and lay out its partitions
     fastboot getvar <name>        Read one fastboot variable
@@ -361,6 +364,29 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
     appears. Ctrl-C stops a countdown and closes a boot menu without running an
     entry. On a board already at a prompt it only produces another prompt.
 
+TERM OPTIONS (type at a serial console):
+    --port <path>                 The serial port, e.g. /dev/ttyUSB0 or COM3
+    --baud <rate>                 Its rate (default 115200)
+    --enter cr|lf|crlf            What Enter sends (default cr, which U-Boot and
+                                  StarFive's recovery agent read)
+    --hex                         Show every byte each way in hex and ASCII, as the
+                                  wire log lays it out, in place of the text
+    --timestamps                  Start each line with the time it arrived
+    --send-xmodem <file>          The file Ctrl-] then s sends by XMODEM, once a
+    --send-ymodem <file>          receiver asks for it, such as U-Boot's loadx or
+                                  loady typed at the prompt. Give one.
+    --verbose                     Print each step of a file transfer
+    --wire-log <file>             Write every byte sent and received to <file>,
+                                  stamped, in hex and ASCII
+
+    Keys go to the board as you press them, Ctrl-C included. Ctrl-] is the
+    escape: then q leaves, b sends a break, d and r toggle DTR and RTS, s sends
+    the file, a second Ctrl-] sends one, and ? lists them. Warning: this is
+    ungated. U-Boot runs whatever it is sent, `saveenv` included, with no plan and
+    no confirmation. When the port is lost, term waits for it to come back, by its
+    /dev/serial/by-id name where it has one. On Windows, term reads a line at a
+    time and Enter sends it. A line that starts with Ctrl-] is a command there.
+
 FASTBOOT OPTIONS (an Android device in fastboot):
     --device <bus>:<address>      Which device, as `list` prints it. Needed only
                                   when more than one is in fastboot.
@@ -617,6 +643,7 @@ fn run() -> Run {
         Some("uartboot") => cmd_uartboot(args),
         Some("console") => cmd_console(args),
         Some("uboot") => cmd_uboot(args),
+        Some("term") => term::cmd_term(args),
         Some("fastboot") => android::cmd_fastboot(args),
         Some("sideload") => android::cmd_sideload(args),
         Some("help") => {
@@ -3820,7 +3847,7 @@ fn uartboot_jh7110(
     );
     println!(
         "Run `pyrographer uboot --port {port} --gadget ums` to hand its eMMC to this machine as a \
-         disk."
+         disk, or `pyrographer term --port {port}` to type at the prompt yourself."
     );
     Ok(())
 }
@@ -3871,6 +3898,10 @@ fn uartboot_mediatek(
         "U-Boot answers on {port} at {} baud, where `pyrographer uboot --port {port} --prompt \
          '{prompt}'` drives it.",
         chip.console_baud()
+    );
+    println!(
+        "Run `pyrographer term --port {port}{}` to type at the prompt yourself.",
+        baud_flag(chip.console_baud())
     );
     Ok(())
 }
@@ -4365,8 +4396,13 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
             UbootAction::Command(command) => {
                 let output = pollster::block_on(uboot.run(&command, &mut echo_console, &cancel))?;
                 // The answer goes to stdout, where a script reads it; the transcript
-                // went to stderr on the way past.
+                // went to stderr on the way past, and so does the next step.
                 println!("{}", console_codec::text(&output));
+                eprintln!(
+                    "The board is at its prompt. `pyrographer term --port {}{}` types at it.",
+                    line.port,
+                    baud_flag(line.baud)
+                );
                 Ok(())
             }
 
@@ -4408,6 +4444,16 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
             }
         }
     })
+}
+
+/// The `--baud` a command line needs to open a port at `baud`: nothing for the
+/// default rate.
+fn baud_flag(baud: u32) -> String {
+    if baud == DEFAULT_BAUD {
+        String::new()
+    } else {
+        format!(" --baud {baud}")
+    }
 }
 
 /// Render a [`BootPlan`] for a person about to change what a board boots from.

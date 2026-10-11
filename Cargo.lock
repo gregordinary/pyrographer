@@ -2533,6 +2533,7 @@ dependencies = [
  "pico-args",
  "pollster 1.0.1",
  "pyrographer-core",
+ "serial2",
 ]
 
 [[package]]

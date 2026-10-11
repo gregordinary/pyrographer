@@ -17,6 +17,13 @@ pico-args.workspace = true
 # a `block_on`, and pollster is exactly that.
 pollster.workspace = true
 
+# `term` switches the person's own terminal raw through serial2 on /dev/tty, and
+# back. Setting a terminal's mode is termios, the same platform FFI serial2 already
+# carries for a serial port, so this adds no crate to the tree. Unix only: serial2
+# cannot set a Windows console's mode, and `term` reads lines there.
+[target.'cfg(unix)'.dependencies]
+serial2.workspace = true
+
 [dev-dependencies]
 # The scripted serial line, so a test can drive a StarFive RAM boot through the
 # wire log `--wire-log` writes, with no board. It is a dev-dependency alone, as

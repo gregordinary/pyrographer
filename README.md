@@ -77,11 +77,13 @@ Four commands speak a vendor's own boot protocol:
 - `recover` writes a bootloader to a StarFive board's flash over serial.
 - `uartboot` boots a StarFive or MediaTek board into U-Boot over serial, and writes nothing.
 
-Two commands work with a board's bootloader prompt over a serial line:
+Three commands work with a board's bootloader prompt over a serial line:
 
 - `console` watches a board's console for the text that marks success or failure.
 - `uboot` drives a U-Boot prompt. It can present the board's storage over USB, boot from
   another source once, or send a single command.
+- `term` hands the console to you, as a terminal program does. It sends a file to U-Boot's
+  `loadx` or `loady`, and waits for an adapter that is unplugged to come back.
 
 The `fastboot` commands drive an Android device in fastboot. They read its variables, reboot
 it, boot an image from RAM, write a named partition, unlock the bootloader and change the

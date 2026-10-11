@@ -1,9 +1,9 @@
 # Serial lines
 
-Four commands work over a serial line rather than over USB. `recover` writes a bootloader to a
+Five commands work over a serial line rather than over USB. `recover` writes a bootloader to a
 StarFive board's flash, and `uartboot` boots a StarFive or MediaTek board into U-Boot without
 writing anything. `console` watches what a board prints on its serial console, and `uboot`
-drives a bootloader prompt.
+drives a bootloader prompt. `term` hands the console to you, as a terminal program does.
 
 ## The serial port
 
@@ -26,9 +26,10 @@ against tio and picocom, and on Windows.
 
 ## Seeing the wire
 
-Each of the four commands takes `--wire-log <file>`, and writes every byte sent and received to
+Each of the five commands takes `--wire-log <file>`, and writes every byte sent and received to
 that file. Each event is stamped with the seconds since the port opened, and shown in hex and in
-ASCII. `>` marks bytes sent to the board, `<` bytes read from it, and `=` a change of rate:
+ASCII. `>` marks bytes sent to the board and `<` bytes read from it. `=` marks a change the host
+made to the line: its rate, a control line, or a break.
 
 ```text
     0.000030 > 03                                                |.|
@@ -436,12 +437,132 @@ Capacity: 58.2 GiB
 ```
 
 **`--cmd` is ungated.** U-Boot runs exactly what you type, `saveenv` included, with no plan and
-no confirmation. A `saveenv` writes U-Boot's environment to the board's storage. `--cmd` is the
-one command in pyrographer that works this way, and its help text says so.
+no confirmation. A `saveenv` writes U-Boot's environment to the board's storage. `--cmd`, `term`
+and `fastboot cmd` are the commands in pyrographer that work this way, and the help text of each
+says so.
 
 `--prompt` names the prompt of a board whose prompt is not `=> `, such as `U-Boot> `, or whatever
 `CONFIG_SYS_PROMPT` was built with. The trailing space is part of the prompt. pyrographer keeps
 no catalog of board prompts, so give the one the transcript shows.
+
+## Typing at a serial console
+
+`term` hands a board's serial console to you, as a terminal program such as tio or picocom does:
+
+```sh
+pyrographer term --port /dev/ttyUSB0
+```
+
+```text
+Connected to /dev/ttyUSB0 at 115200 baud. Ctrl-] then q leaves, and Ctrl-] then ? lists the
+other keys.
+What you type goes to the board as you type it, Ctrl-C included. This is ungated: U-Boot runs
+whatever it is sent, saveenv included, with no plan and no confirmation.
+```
+
+Keys go to the board as you press them, Ctrl-C and the arrow keys included. A boot menu is
+therefore driven with the arrow keys and Enter. Enter sends a carriage return, which U-Boot and
+StarFive's recovery agent read. `--enter lf` or `--enter crlf` sends another line ending.
+`--baud` sets the rate, as for `console`.
+
+**`term` is ungated**, as `--cmd` is. The board receives whatever you type.
+
+Ctrl-] is the escape key. The key you press after it is a command to pyrographer, not a key for
+the board:
+
+| Key | What it does |
+|---|---|
+| `q` | Leaves the terminal |
+| `b` | Holds the line in break for 250 ms |
+| `d` | Raises or drops DTR |
+| `r` | Raises or drops RTS |
+| `s` | Sends the file `--send-xmodem` or `--send-ymodem` names |
+| Ctrl-] | Sends one Ctrl-] to the board |
+| `?` | Lists these keys |
+
+Opening a port on Linux and macOS raises DTR and RTS. Most ESP32 and Arduino-style boards reset
+when those lines move, so such a board resets when any program opens its port. `[COMMUNITY]` A
+port with no control lines refuses `d` and `r` and says so, and the terminal stays open.
+
+`term` reads your keys from a terminal. A script drives a prompt with `uboot --cmd` instead.
+
+### Sending a file
+
+To send a file to U-Boot, name it when you start `term`. Type the receiver's command at the
+prompt, then press Ctrl-] and then `s`:
+
+```sh
+pyrographer term --port /dev/ttyUSB0 --send-xmodem payload.bin
+```
+
+```text
+=> loadx
+## Ready for binary (xmodem) download to 0x40200000 at 115200 bps...
+C
+[pyrographer: waiting for the receiver to ask for payload.bin by XMODEM. U-Boot's loadx at the prompt starts one]
+[pyrographer: sent 3000 of 3000 bytes, 100%]
+
+[pyrographer: sent payload.bin, 3000 bytes, by XMODEM]
+## Total Size      = 0x00000bb8 = 3000 Bytes
+## Start Addr      = 0x40200000
+```
+
+`loadx` receives by XMODEM and `loady` by YMODEM. `term` sends nothing until the receiver asks for
+the file. A receiver asks with a `C`, or with a `NAK` when it is an older receiver that wants
+XMODEM's original checksum. A `C` at the start of a line of text is not taken for a request,
+because the rest of the line follows it. YMODEM has no checksum mode, so a YMODEM send to a
+receiver that asks with a `NAK` is refused.
+
+When no receiver asks within about 30 seconds of quiet, the send is refused, and the refusal
+names the command to type. The file is read when you press the key, so a file rebuilt since
+`term` started goes as it is now. A file can be at most 64 MiB. `--verbose` prints each block of
+the transfer and the receiver's answer to it.
+
+### Timestamps and hex
+
+`--timestamps` starts each line with the time it arrived, in seconds since the port opened:
+
+```text
+[     0.912] U-Boot 2026.10 (Oct 11 2026 - 15:44:25 -0400)
+```
+
+`--hex` shows every byte each way in hex and ASCII, as [the wire log](#seeing-the-wire) lays it
+out, in place of the text. `--wire-log` writes the same to a file, alongside the text.
+
+### A lost port
+
+When the port goes away, for example when its adapter is unplugged, `term` waits for it to come
+back, then carries on:
+
+```text
+[pyrographer: the port is gone. Waiting for /dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A50285BI-if00-port0 to come back. Ctrl-] then q leaves]
+```
+
+On Linux, `term` waits under the adapter's name in `/dev/serial/by-id/`. That name follows the
+adapter, so an adapter that comes back as `/dev/ttyUSB1` is still found. Ctrl-] then `q` leaves
+while it waits.
+
+### Your terminal
+
+On Linux and macOS, `term` switches your terminal to raw mode, so each key goes to the board as
+you press it. It switches the terminal back as it leaves, after a crash too. A signal that kills
+`term` leaves the terminal raw, and `stty sane` restores it.
+
+On Windows, `term` reads a line at a time, and Enter sends it. A line that starts with Ctrl-] is
+a command there: Ctrl-] `q` leaves. The window is the full terminal on Windows. `term` on
+Windows is `[UNVERIFIED]`.
+
+When `uartboot` or `uboot --cmd` leaves a board at its prompt, its last line names the `term`
+command for the same port.
+
+`term` has run against mainline U-Boot in QEMU, through a pseudo-terminal, and these held:
+
+- A boot menu closed with Ctrl-C, and commands typed at the prompt ran.
+- A file sent by `loadx`, and one sent by `loady`, arrived whole. U-Boot's CRC-32 of each matched
+  the file's.
+- With QEMU stopped, `term` waited for the port, and Ctrl-] then `q` left.
+
+It is `[UNVERIFIED]` against hardware.
 
 The window has the same console flow, as [The serial console](../gui.md#the-serial-console)
 describes.
