@@ -30,6 +30,7 @@ pub use job::{
 pub(crate) use crate::platform::lock;
 
 use pyrographer_core::Error;
+use pyrographer_core::adb::{self, ConfirmedSideload, SideloadPlan};
 use pyrographer_core::agent::{Caps, FlashAgent, FlashInfo};
 use pyrographer_core::block::BlockDevice;
 use pyrographer_core::bootstrap::ingenic::IngenicLoader;
@@ -37,7 +38,7 @@ use pyrographer_core::bootstrap::{mediatek, starfive};
 use pyrographer_core::codec::ingenic_boot::CpuInfo;
 use pyrographer_core::codec::rkboot::LoaderImage;
 use pyrographer_core::discovery::DeviceInfo;
-use pyrographer_core::fastboot::{self, UnlockPlan};
+use pyrographer_core::fastboot::{self, ConfirmedUnlock, UnlockPlan};
 use pyrographer_core::partition::PartitionTable;
 use pyrographer_core::recovery::{self, ConfirmedRecovery, RecoveryPlan};
 use pyrographer_core::soc::Soc;
@@ -515,6 +516,8 @@ pub fn usb_coordinate(device: &DeviceInfo) -> String {
 pub enum AndroidPlan {
     /// An unlock, which erases the phone.
     Unlock(UnlockPlan),
+    /// A sideload, which installs an update package.
+    Sideload(SideloadPlan),
 }
 
 impl AndroidPlan {
@@ -523,8 +526,27 @@ impl AndroidPlan {
     fn refusal(&self) -> Option<String> {
         match self {
             AndroidPlan::Unlock(plan) => fastboot::unlock_refusal(plan),
+            AndroidPlan::Sideload(plan) => adb::sideload_refusal(plan),
         }
     }
+
+    /// Agree to the plan.
+    fn confirm(self) -> AndroidConfirmed {
+        match self {
+            AndroidPlan::Unlock(plan) => AndroidConfirmed::Unlock(plan.confirm()),
+            AndroidPlan::Sideload(plan) => AndroidConfirmed::Sideload(plan.confirm()),
+        }
+    }
+}
+
+/// An Android plan a person agreed to: the only thing an unlock or a sideload
+/// job is made from.
+pub enum AndroidConfirmed {
+    /// An unlock.
+    Unlock(ConfirmedUnlock),
+    /// A sideload. The job reads the package again, through the image the person
+    /// chose, and core refuses one whose length changed since the plan.
+    Sideload(ConfirmedSideload),
 }
 
 /// An Android plan waiting for a person to agree to it.
@@ -1577,6 +1599,9 @@ impl<T: Transport> Session<T> {
             Ok(AndroidReport::UnlockPlanned(plan)) => {
                 self.awaiting_android(AndroidPlan::Unlock(plan), board.as_ref())
             }
+            Ok(AndroidReport::SideloadPlanned(plan)) => {
+                self.awaiting_android(AndroidPlan::Sideload(plan), board.as_ref())
+            }
             other => self.last = Some(other.map(Report::Android)),
         }
         true
@@ -1612,10 +1637,10 @@ impl<T: Transport> Session<T> {
         });
     }
 
-    /// Turn the waiting Android plan into the act a person agreed to, with the
-    /// handle to open the phone through. `None` when nothing is waiting, or when
+    /// Turn the waiting Android plan into what a person agreed to, with the handle
+    /// to open the phone through. `None` when nothing is waiting, or when
     /// the confirmation is not satisfied, and the plan then stays.
-    pub fn confirm_android(&mut self) -> Option<(Handle, AndroidTask)> {
+    pub fn confirm_android(&mut self) -> Option<(Handle, AndroidConfirmed)> {
         if !self
             .android_pending
             .as_ref()
@@ -1624,10 +1649,7 @@ impl<T: Transport> Session<T> {
             return None;
         }
         let pending = self.android_pending.take()?;
-        let task = match pending.plan {
-            AndroidPlan::Unlock(plan) => AndroidTask::Unlock(plan.confirm()),
-        };
-        Some((pending.handle, task))
+        Some((pending.handle, pending.plan.confirm()))
     }
 
     /// Take back what a finished job left, if it has finished.

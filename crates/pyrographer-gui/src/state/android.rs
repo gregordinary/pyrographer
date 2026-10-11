@@ -7,6 +7,7 @@
 //! phone left in the slot holds no interface another program might want.
 
 use pyrographer_core::Error;
+use pyrographer_core::adb::{self, Adb, ConfirmedSideload, SideloadPlan};
 use pyrographer_core::codec::android_image;
 use pyrographer_core::codec::fastboot::Variables;
 use pyrographer_core::fastboot::{
@@ -42,6 +43,19 @@ pub enum AndroidTask {
     SetActive(String),
     /// Send one command as it is, ungated.
     Command(String),
+    /// Read what a sideload would show before a person agrees to it: the phone's
+    /// banner, and the devices the package names.
+    PlanSideload {
+        /// The package, read at any offset.
+        image: BoxedReadAt,
+    },
+    /// Send an update package to recovery's sideload, as a person agreed to.
+    Sideload {
+        /// The plan the person agreed to.
+        confirmed: ConfirmedSideload,
+        /// The package, read at any offset.
+        image: BoxedReadAt,
+    },
 }
 
 impl AndroidTask {
@@ -55,6 +69,8 @@ impl AndroidTask {
             AndroidTask::Unlock(_) => "Unlocking",
             AndroidTask::SetActive(_) => "Changing the active slot",
             AndroidTask::Command(_) => "Sending a fastboot command",
+            AndroidTask::PlanSideload { .. } => "Planning the sideload",
+            AndroidTask::Sideload { .. } => "Sideloading",
         }
     }
 
@@ -92,6 +108,13 @@ pub enum AndroidReport {
         command: String,
         /// The text of the device's `OKAY`.
         answer: String,
+    },
+    /// What a sideload would send. This becomes a screen a person answers.
+    SideloadPlanned(SideloadPlan),
+    /// Recovery reported the install done.
+    Sideloaded {
+        /// How many bytes were sent, counting each time recovery asked again.
+        sent: u64,
     },
 }
 
@@ -218,7 +241,6 @@ impl<T: Transport> AndroidWork<T> {
         );
 
         let outcome = {
-            let mut fastboot = Fastboot::new(transport);
             let mut message = |line: &str| {
                 lock(&shared).messages.push(line.to_string());
                 guard.wake();
@@ -227,7 +249,7 @@ impl<T: Transport> AndroidWork<T> {
                 lock(&shared).progress = Some(event);
                 guard.wake();
             };
-            execute(&mut fastboot, task, &mut message, &mut progress, &cancel).await
+            execute(transport, task, &mut message, &mut progress, &cancel).await
         };
 
         guard.finish(move |published| {
@@ -236,14 +258,51 @@ impl<T: Transport> AndroidWork<T> {
     }
 }
 
-/// Run one Android action against a device in fastboot.
+/// Run one Android action: a fastboot one over a fastboot interface, or a
+/// sideload over recovery's ADB.
 async fn execute<T: Transport>(
-    fastboot: &mut Fastboot<T>,
+    transport: T,
     task: AndroidTask,
     message: &mut dyn FnMut(&str),
     progress: &mut dyn FnMut(Progress),
     cancel: &Cancel,
 ) -> Result<AndroidReport, Error> {
+    let task = match task {
+        AndroidTask::PlanSideload { mut image } => {
+            let adb = Adb::connect(transport).await?;
+            return adb::plan_sideload(&adb, image.as_mut())
+                .await
+                .map(AndroidReport::SideloadPlanned);
+        }
+        AndroidTask::Sideload {
+            confirmed,
+            mut image,
+        } => {
+            let mut adb = Adb::connect(transport).await?;
+            // Recovery reads the package to verify it and again to install it, so
+            // progress is measured against twice its size.
+            let total = confirmed.plan().size * 2;
+            progress(Progress::Started { total_bytes: total });
+            let mut sent = 0u64;
+            adb.sideload(
+                confirmed,
+                image.as_mut(),
+                &mut |n| {
+                    sent += n;
+                    progress(Progress::Advanced {
+                        done_bytes: sent.min(total),
+                        total_bytes: total,
+                    });
+                },
+                cancel,
+            )
+            .await?;
+            progress(Progress::Finished { done_bytes: sent });
+            return Ok(AndroidReport::Sideloaded { sent });
+        }
+        fastboot_task => fastboot_task,
+    };
+    let fastboot = &mut Fastboot::new(transport);
     match task {
         AndroidTask::Variables => fastboot.variables().await.map(AndroidReport::Variables),
         AndroidTask::Reboot(target) => fastboot
@@ -293,6 +352,9 @@ async fn execute<T: Transport>(
             .run(&command, fastboot::SLOW_REPLY, message)
             .await
             .map(|answer| AndroidReport::Answered { command, answer }),
+        AndroidTask::PlanSideload { .. } | AndroidTask::Sideload { .. } => {
+            unreachable!("a sideload runs over ADB, above")
+        }
     }
 }
 
@@ -465,6 +527,94 @@ mod tests {
         assert!(matches!(
             ended,
             Some(Ok(AndroidReport::SlotActive(ref slot))) if slot == "a"
+        ));
+    }
+
+    /// A sideload is planned over ADB from the package's metadata and the phone's
+    /// banner, and the confirmed plan sends the package recovery asks for.
+    #[test]
+    fn a_sideload_is_planned_then_sent() {
+        use pyrographer_core::codec::adb::{
+            A_CLSE, A_CNXN, A_OKAY, A_OPEN, A_WRTE, HOST_BANNER, HOST_MAX_PAYLOAD, VERSION, header,
+            service, sideload_service,
+        };
+        fn out(command: u32, arg0: u32, arg1: u32, payload: &[u8]) -> Vec<Step> {
+            let mut steps = vec![Step::ExpectWrite(header(command, arg0, arg1, payload))];
+            if !payload.is_empty() {
+                steps.push(Step::ExpectWrite(payload.to_vec()));
+            }
+            steps
+        }
+        fn back(command: u32, arg0: u32, arg1: u32, payload: &[u8]) -> Vec<Step> {
+            let mut steps = vec![Step::Reply(header(command, arg0, arg1, payload))];
+            if !payload.is_empty() {
+                steps.push(Step::Reply(payload.to_vec()));
+            }
+            steps
+        }
+        let connect = || {
+            [
+                out(A_CNXN, VERSION, HOST_MAX_PAYLOAD, HOST_BANNER.as_bytes()),
+                back(
+                    A_CNXN,
+                    VERSION,
+                    4096,
+                    b"sideload::ro.product.device=dumpling;",
+                ),
+            ]
+            .concat()
+        };
+
+        // Not a zip, so the plan refuses it as a package.
+        let (ended, _) = run(
+            connect(),
+            AndroidTask::PlanSideload {
+                image: Box::new(b"ANDROID!".to_vec()),
+            },
+        );
+        assert!(matches!(ended, Some(Err(Error::InvalidRequest(_)))));
+
+        // A package with no metadata still plans, and says so.
+        let mut package = b"PK\x03\x04".to_vec();
+        package.extend_from_slice(&[0; 8]);
+        package.extend_from_slice(b"PK\x05\x06");
+        package.extend_from_slice(&[0; 18]);
+        let (ended, _) = run(
+            connect(),
+            AndroidTask::PlanSideload {
+                image: Box::new(package.clone()),
+            },
+        );
+        let Some(Ok(AndroidReport::SideloadPlanned(plan))) = ended else {
+            panic!("expected a plan, got {ended:?}");
+        };
+        assert_eq!(plan.banner.device(), Some("dumpling"));
+
+        let size = package.len() as u64;
+        let opened = service(&sideload_service(size));
+        let steps = [
+            connect(),
+            out(A_OPEN, 1, 0, &opened),
+            back(A_OKAY, 7, 1, &[]),
+            back(A_WRTE, 7, 1, b"00000000"),
+            out(A_OKAY, 1, 7, &[]),
+            out(A_WRTE, 1, 7, &package),
+            back(A_OKAY, 7, 1, &[]),
+            back(A_WRTE, 7, 1, b"DONEDONE"),
+            out(A_OKAY, 1, 7, &[]),
+            out(A_CLSE, 1, 7, &[]),
+        ]
+        .concat();
+        let (ended, _) = run(
+            steps,
+            AndroidTask::Sideload {
+                confirmed: plan.confirm(),
+                image: Box::new(package),
+            },
+        );
+        assert!(matches!(
+            ended,
+            Some(Ok(AndroidReport::Sideloaded { sent })) if sent == size
         ));
     }
 }

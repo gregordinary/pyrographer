@@ -26,7 +26,8 @@ use crate::platform::{
     self, PickedBlob, PickedImage, PickedSink, SerialWire, Shared, Wake, Wire, share,
 };
 use crate::state::{
-    Aim, AndroidTask, Board, Chosen, ConfirmBy, Confirmed, LayoutSource, Session, Task, lock,
+    Aim, AndroidConfirmed, AndroidTask, Board, Chosen, ConfirmBy, Confirmed, LayoutSource, Session,
+    Task, lock,
 };
 use crate::ui;
 use pyrographer_core::fastboot::UnlockVia;
@@ -1602,11 +1603,41 @@ impl App {
         self.run_android(AndroidTask::PlanUnlock(self.android.via));
     }
 
-    /// Unlock, as the person at the gate agreed to.
-    pub fn confirm_android(&mut self) {
-        if let Some((handle, task)) = self.session.confirm_android() {
-            self.run_android_on(handle, task);
+    /// Plan a sideload of the chosen package, and put the plan on the gate.
+    pub fn plan_sideload(&mut self) {
+        let Some(image) = &self.session.image else {
+            return;
+        };
+        match image.read_at() {
+            Ok(image) => self.run_android(AndroidTask::PlanSideload { image }),
+            Err(error) => self.failed(error),
         }
+    }
+
+    /// Run what the person at the Android gate agreed to: an unlock, or a
+    /// sideload of the package they chose.
+    pub fn confirm_android(&mut self) {
+        let Some((handle, confirmed)) = self.session.confirm_android() else {
+            return;
+        };
+        let task = match confirmed {
+            AndroidConfirmed::Unlock(confirmed) => AndroidTask::Unlock(confirmed),
+            AndroidConfirmed::Sideload(confirmed) => {
+                let image = match self.session.image.as_ref().map(PickedImage::read_at) {
+                    Some(Ok(image)) => image,
+                    Some(Err(error)) => return self.failed(error),
+                    None => {
+                        return self.failed(Error::InvalidRequest(
+                            "the package was set aside after the sideload was planned. Choose it \
+                             and plan again"
+                                .to_string(),
+                        ));
+                    }
+                };
+                AndroidTask::Sideload { confirmed, image }
+            }
+        };
+        self.run_android_on(handle, task);
     }
 
     /// Make the typed slot the active one.

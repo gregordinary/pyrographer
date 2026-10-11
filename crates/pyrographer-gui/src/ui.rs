@@ -38,6 +38,7 @@ use crate::state::{
     self, Aim, AndroidJob, AndroidPlan, AndroidReport, AndroidTask, Chosen, Confirmation, Measured,
     Outcome, Plan, Report, Stoppable, Table, Task,
 };
+use pyrographer_core::adb::PackageDevices;
 use pyrographer_core::codec::fastboot::Variables;
 use pyrographer_core::fastboot::{self, RebootTarget, UnlockVia};
 
@@ -906,8 +907,9 @@ fn flash_tab(app: &mut App, ui: &mut egui::Ui) {
         } else if mode == Some(Mode::Fastboot) {
             fastboot_panel(app, ui);
             ui.add_space(8.0);
-        } else if mode.is_some_and(|mode| mode.interface().is_some()) {
-            // An ADB device: its actions come with sideload.
+        } else if mode == Some(Mode::Adb) {
+            adb_panel(app, ui);
+            ui.add_space(8.0);
         } else if connection.is_idle()
             || connection.is_desynchronized()
             || app.session.job.is_some()
@@ -2343,6 +2345,57 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 
+/// What a phone serving ADB can be sent: an update package, to recovery's
+/// sideload.
+fn adb_panel(app: &mut App, ui: &mut egui::Ui) {
+    let free = !app.session.anything_running() && !app.is_android_busy() && !app.is_picking();
+    ui.group(|ui| {
+        heading(ui, "Sideload", Level::Part);
+        prose(
+            ui,
+            "On the phone, in recovery, choose Apply update, then Apply from ADB. Recovery then \
+             takes an update package from here, checks its signature, and installs it.",
+        );
+        let column = Column::fit(ui, &["Package"]);
+        column.row(ui, "Package", |ui| {
+            match &app.session.image {
+                Some(image) => {
+                    ui.monospace(&image.name);
+                    ui.weak(human_bytes(image.bytes));
+                }
+                None => {
+                    ui.weak("none chosen");
+                }
+            }
+            if ui
+                .add_enabled(free, egui::Button::new("Choose..."))
+                .named("Choose an update package")
+                .explain_disabled(ANDROID_BUSY)
+                .clicked()
+            {
+                app.pick_image();
+            }
+        });
+        column.under(ui, |ui| {
+            if ui
+                .add_enabled(
+                    free && app.session.image.is_some(),
+                    egui::Button::new("Plan sideload..."),
+                )
+                .named("Plan the sideload")
+                .explain(
+                    "Read the phone and the package, and show what the sideload would send \
+                     before anything is sent.",
+                )
+                .explain_disabled("Choose a package first, and wait for any job to finish.")
+                .clicked()
+            {
+                app.plan_sideload();
+            }
+        });
+    });
+}
+
 /// Why an Android action cannot start now.
 const ANDROID_BUSY: &str = "Unavailable while a job runs.";
 
@@ -2415,6 +2468,18 @@ fn android_report(report: &AndroidReport, ui: &mut egui::Ui) {
             if !answer.is_empty() {
                 ui.monospace(answer);
             }
+        }
+        // Drawn only if a plan ever lands here rather than on its gate.
+        AndroidReport::SideloadPlanned(plan) => {
+            ui.strong(format!("A sideload would send {}.", human_bytes(plan.size)));
+        }
+        AndroidReport::Sideloaded { sent } => {
+            ui.strong("Recovery reports the install done.");
+            ui.weak(format!(
+                "{} was sent, counting each time recovery asked for a block again. Recovery \
+                 checked the package's signature before it installed it.",
+                human_bytes(*sent)
+            ));
         }
     }
 }
@@ -6174,16 +6239,24 @@ fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
     else {
         return;
     };
-    let AndroidPlan::Unlock(plan) = &plan;
 
-    screen_header(
-        ui,
-        "This unlocks the bootloader",
-        "It erases everything on the phone.",
-        Tone::Danger,
-    );
+    match &plan {
+        AndroidPlan::Unlock(_) => screen_header(
+            ui,
+            "This unlocks the bootloader",
+            "It erases everything on the phone.",
+            Tone::Danger,
+        ),
+        AndroidPlan::Sideload(_) => screen_header(
+            ui,
+            "This installs an update package",
+            "Recovery replaces what the package names.",
+            Tone::Danger,
+        ),
+    }
 
     egui::ScrollArea::vertical().show(ui, |ui| {
+        let not_reported = fastboot::NOT_REPORTED;
         egui::Grid::new("android-plan")
             .num_columns(2)
             .spacing([16.0, 6.0])
@@ -6192,32 +6265,76 @@ fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
                 ui.monospace(device_line(&Chosen::Usb(device.clone())));
                 ui.end_row();
 
-                ui.label("product");
-                ui.monospace(plan.variables.product().unwrap_or(fastboot::NOT_REPORTED));
-                ui.end_row();
+                match &plan {
+                    AndroidPlan::Unlock(plan) => {
+                        ui.label("product");
+                        ui.monospace(plan.variables.product().unwrap_or(not_reported));
+                        ui.end_row();
 
-                ui.label("serial");
-                ui.monospace(plan.variables.serial().unwrap_or(fastboot::NOT_REPORTED));
-                ui.end_row();
+                        ui.label("serial");
+                        ui.monospace(plan.variables.serial().unwrap_or(not_reported));
+                        ui.end_row();
 
-                ui.label("unlocked now");
-                ui.monospace(match plan.variables.unlocked() {
-                    Some(true) => "yes",
-                    Some(false) => "no",
-                    None => fastboot::NOT_REPORTED,
-                });
-                ui.end_row();
+                        ui.label("unlocked now");
+                        ui.monospace(match plan.variables.unlocked() {
+                            Some(true) => "yes",
+                            Some(false) => "no",
+                            None => not_reported,
+                        });
+                        ui.end_row();
 
-                ui.label("sends");
-                ui.monospace(plan.command());
-                ui.end_row();
+                        ui.label("sends");
+                        ui.monospace(plan.command());
+                        ui.end_row();
+                    }
+                    AndroidPlan::Sideload(plan) => {
+                        ui.label("state");
+                        ui.monospace(if plan.banner.state.is_empty() {
+                            not_reported
+                        } else {
+                            &plan.banner.state
+                        });
+                        ui.end_row();
+
+                        ui.label("phone says");
+                        ui.monospace(plan.banner.device().unwrap_or(not_reported));
+                        ui.end_row();
+
+                        ui.label("package");
+                        ui.monospace(match &app.session.image {
+                            Some(image) => format!("{} ({})", image.name, human_bytes(plan.size)),
+                            None => human_bytes(plan.size),
+                        });
+                        ui.end_row();
+
+                        ui.label("package for");
+                        ui.monospace(match &plan.package {
+                            PackageDevices::Named(devices) => devices.join(", "),
+                            PackageDevices::NoneNamed => "no device named".to_string(),
+                            PackageDevices::Unreadable(why) => format!("not read: {why}"),
+                        });
+                        ui.end_row();
+                    }
+                }
             });
 
         ui.add_space(8.0);
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            egui::RichText::new(fastboot::UNLOCK_WARNING).strong(),
-        );
+        match &plan {
+            AndroidPlan::Unlock(_) => {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    egui::RichText::new(fastboot::UNLOCK_WARNING).strong(),
+                );
+            }
+            AndroidPlan::Sideload(_) => {
+                prose(
+                    ui,
+                    "Recovery checks the package's signature before it installs it, and asks on \
+                     its own screen about one it cannot check. A sideload is not read back: \
+                     recovery's own checks are what stand behind it.",
+                );
+            }
+        }
 
         ui.add_space(8.0);
         ui.separator();
@@ -6235,7 +6352,7 @@ fn android_confirmation(app: &mut App, ui: &mut egui::Ui) {
             return;
         };
         if let Some(refused) = &pending.refused {
-            guard(ui, format!("This unlock is refused: {refused}."));
+            guard(ui, format!("This is refused: {refused}."));
         } else {
             match &mut pending.confirmation {
                 Confirmation::Typed { expected, typed } => {
@@ -6289,12 +6406,16 @@ fn android_confirmation(app: &mut App, ui: &mut egui::Ui) {
             app.session.android_pending = None;
             return;
         }
+        let (act, named) = match app.session.android_pending.as_ref().map(|p| &p.plan) {
+            Some(AndroidPlan::Sideload(_)) => ("Sideload", "Send the update package"),
+            _ => ("Unlock", "Unlock the bootloader"),
+        };
         if ui
             .add_enabled(
                 can_confirm,
-                egui::Button::new(egui::RichText::new("Unlock").strong()),
+                egui::Button::new(egui::RichText::new(act).strong()),
             )
-            .named("Unlock the bootloader")
+            .named(named)
             .explain_disabled(
                 "Confirm the device to continue. Type its coordinate here, or in a browser, pick \
                  it again from the chooser.",
@@ -9832,6 +9953,20 @@ mod tests {
         fastboot.android.show_unlock = true;
         fastboot.android.show_command = true;
 
+        let mut sideload = an_app();
+        sideload.tab = Tab::Flash;
+        let recovery = DeviceInfo {
+            vendor: pyrographer_core::discovery::Vendor::Android,
+            vendor_id: 0x18d1,
+            product_id: 0xd001,
+            bcd_usb: 0x0200,
+            mode: Mode::Adb,
+            bus_id: "003".to_string(),
+            device_address: 15,
+        };
+        sideload.session.devices_seen(vec![recovery.clone()], 0.0);
+        sideload.session.select_target(recovery.clone(), recovery);
+
         vec![
             ("a disk's verb surface", flash),
             ("the serial flows", serial),
@@ -9839,6 +9974,7 @@ mod tests {
             ("a board in maskrom", maskrom),
             ("a board in a boot ROM", boot_rom),
             ("a phone in fastboot", fastboot),
+            ("a phone in recovery's sideload", sideload),
         ]
     }
 
@@ -10744,5 +10880,71 @@ mod tests {
             .find(|node| gate.announced(node).as_deref() == Some("Unlock the bootloader"))
             .expect("the gate has its Unlock");
         assert!(unlock.is_disabled(), "nothing is typed, so Unlock is off");
+    }
+
+    /// A phone serving ADB gets the sideload panel, and a sideload plan takes the
+    /// gate with both ends' devices on it.
+    #[test]
+    fn a_phone_in_sideload_gets_the_panel_and_the_gate() {
+        let mut app = an_app();
+        app.tab = Tab::Flash;
+        let phone = DeviceInfo {
+            vendor: pyrographer_core::discovery::Vendor::Android,
+            vendor_id: 0x18d1,
+            product_id: 0xd001,
+            bcd_usb: 0x0200,
+            mode: Mode::Adb,
+            bus_id: "003".to_string(),
+            device_address: 22,
+        };
+        app.session.devices_seen(vec![phone.clone()], 0.0);
+        app.session.select_target(phone.clone(), phone.clone());
+
+        let panel = tree(|ui| draw(&mut app, ui));
+        let names: Vec<String> = panel
+            .controls()
+            .iter()
+            .filter_map(|node| panel.announced(node))
+            .collect();
+        for wanted in ["Choose an update package", "Plan the sideload"] {
+            assert!(
+                names.iter().any(|name| name == wanted),
+                "{wanted} is offered: {names:?}"
+            );
+        }
+
+        app.session.android_pending = Some(state::AndroidPending {
+            plan: AndroidPlan::Sideload(pyrographer_core::adb::SideloadPlan {
+                size: 1 << 30,
+                banner: pyrographer_core::codec::adb::Banner::parse(
+                    b"sideload::ro.product.device=dumpling;",
+                ),
+                package: PackageDevices::Named(vec!["dumpling".to_string()]),
+            }),
+            device: phone.clone(),
+            handle: phone,
+            confirmation: Confirmation::Typed {
+                expected: "003:22".to_string(),
+                typed: String::new(),
+            },
+            refused: None,
+        });
+        let seen = words(&mut app);
+        for wanted in [
+            "This installs an update package",
+            "sideload",
+            "dumpling",
+            "1.00 GiB",
+            "A sideload is not read back",
+        ] {
+            assert!(seen.contains(wanted), "{wanted} is on the gate: {seen}");
+        }
+        let gate = tree(|ui| draw(&mut app, ui));
+        assert!(
+            gate.controls()
+                .iter()
+                .any(|node| gate.announced(node).as_deref() == Some("Send the update package")),
+            "the gate's act is named for what it does"
+        );
     }
 }

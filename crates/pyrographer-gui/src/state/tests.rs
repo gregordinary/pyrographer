@@ -2972,9 +2972,9 @@ fn an_unlock_plan_is_a_gate_confirmed_by_the_phones_coordinate() {
     {
         *typed = "003:21".to_string();
     }
-    let (handle, task) = session.confirm_android().expect("the coordinate confirms");
+    let (handle, confirmed) = session.confirm_android().expect("the coordinate confirms");
     assert!(platform::same_board(&handle, &phone));
-    assert!(matches!(task, AndroidTask::Unlock(_)));
+    assert!(matches!(confirmed, AndroidConfirmed::Unlock(_)));
     assert!(session.android_pending.is_none(), "the gate is spent");
 }
 
@@ -3024,4 +3024,52 @@ fn a_plan_for_a_phone_no_longer_in_the_slot_is_dropped() {
     assert!(session.harvest_android());
     assert!(session.android_pending.is_none());
     assert!(matches!(session.last, Some(Err(Error::InvalidRequest(_)))));
+}
+
+/// A sideload plan becomes the gate, and the coordinate typed back confirms a
+/// sideload of it.
+#[test]
+fn a_sideload_plan_is_a_gate_confirmed_by_the_phones_coordinate() {
+    use pyrographer_core::codec::adb::{A_CNXN, HOST_BANNER, HOST_MAX_PAYLOAD, VERSION, header};
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let mut phone = a_phone(23);
+    phone.mode = Mode::Adb;
+    session.devices_seen(vec![phone.clone()], 0.0);
+    session.select_target(phone.clone(), phone.clone());
+
+    let banner = b"sideload::ro.product.device=dumpling;";
+    let mut package = b"PK\x03\x04".to_vec();
+    package.extend_from_slice(&[0; 8]);
+    package.extend_from_slice(b"PK\x05\x06");
+    package.extend_from_slice(&[0; 18]);
+    let work = session
+        .start_android(
+            ScriptedTransport::new(vec![
+                Step::ExpectWrite(header(
+                    A_CNXN,
+                    VERSION,
+                    HOST_MAX_PAYLOAD,
+                    HOST_BANNER.as_bytes(),
+                )),
+                Step::ExpectWrite(HOST_BANNER.as_bytes().to_vec()),
+                Step::Reply(header(A_CNXN, VERSION, 4096, banner)),
+                Step::Reply(banner.to_vec()),
+            ]),
+            AndroidTask::PlanSideload {
+                image: Box::new(package),
+            },
+            Some(phone.clone()),
+            0.0,
+            no_wake(),
+        )
+        .expect("nothing else is running");
+    pollster::block_on(work.run());
+    assert!(session.harvest_android());
+    let pending = session.android_pending.as_mut().expect("the gate is up");
+    assert!(pending.refused.is_none(), "{:?}", pending.refused);
+    if let Confirmation::Typed { typed, .. } = &mut pending.confirmation {
+        *typed = "003:23".to_string();
+    }
+    let (_, confirmed) = session.confirm_android().expect("the coordinate confirms");
+    assert!(matches!(confirmed, AndroidConfirmed::Sideload(_)));
 }
