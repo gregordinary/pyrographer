@@ -16,6 +16,11 @@
 # ~/.cache/pyrographer-bench. Everything the harness prints is teed to
 # bench/reports/.
 #
+# The TFTP passes need a network. Where the host lets an unprivileged user make a
+# network namespace, the harness runs inside one (unshare -rn), as root of a
+# network nobody else can see, and makes a tap device there for QEMU. Where it does
+# not, the script says so and the harness runs the other passes.
+#
 # **It exits non-zero if any check failed**, and `pipefail` is what carries the
 # harness's own status out through the `tee`.
 
@@ -124,6 +129,17 @@ BASE="$(build base "$HERE/bench/uboot/base.config")" || die "the base image did 
 MENU="$(build bootmenu "$HERE/bench/uboot/base.config" "$HERE/bench/uboot/bootmenu.config")" ||
     die "the boot-menu image did not build"
 
+# The TFTP passes run where an unprivileged network namespace can be made.
+WRAP=()
+NET=()
+if command -v ip >/dev/null && unshare -rn true 2>/dev/null; then
+    WRAP=(unshare -rn)
+    NET=(--net)
+else
+    echo "this host refuses an unprivileged network namespace, or has no ip command," >&2
+    echo "so the TFTP passes will not run" >&2
+fi
+
 echo "building pyrographer and the harness"
 (
     cd "$HERE" &&
@@ -139,6 +155,6 @@ echo "building pyrographer and the harness"
     echo "qemu:   $(qemu-system-aarch64 --version | head -1)"
     echo "rustc:  $(rustc --version)"
     echo
-    "$HERE/target/release/examples/ubootbench" \
-        --cli "$HERE/target/release/pyrographer" --base "$BASE" --menu "$MENU"
+    "${WRAP[@]}" "$HERE/target/release/examples/ubootbench" \
+        --cli "$HERE/target/release/pyrographer" --base "$BASE" --menu "$MENU" "${NET[@]}"
 } 2>&1 | tee "$LOG"

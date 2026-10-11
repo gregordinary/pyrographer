@@ -1,0 +1,703 @@
+# U-Boot bench, 2026-10-11-173135
+
+host:   Linux 7.1.5-76070105-generic
+u-boot: v2026.10 (5508406582f6f7120dce0c4b3059819a41788db2), qemu_arm64 with bench/uboot/*.config
+qemu:   QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+rustc:  rustc 1.99.0 (b940084d7 2026-09-28)
+
+== pass 1: the base build, interrupted during its boot ==
+  board: QEMU with build-v2026.10-base/u-boot.bin, console /dev/pts/6, powered off
+  board: powered on
+  board: first output, before the CLI started: ""
+  $ pyrographer uboot --cmd version --port /dev/pts/6
+    | 
+    | 
+    | U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+    | 
+    | DRAM:  1 GiB
+    | using memory 0x7e44d000-0x7f48d000 for malloc()
+    | Core:  51 devices, 14 uclasses, devicetree: board
+    | Flash: 64 MiB
+    | Loading Environment from Flash...*** Warning - bad CRC, using default environment
+    | 
+    | In:    serial,usbkbd
+    | Out:   serial,vidconsole
+    | Err:   serial,vidconsole
+    | No USB controllers found
+    | Net:   No ethernet found.
+    | .[?25h
+    | .[2KHit any key to stop autoboot: 2.[2KHit any key to stop autoboot: 0
+    | => 
+    | At the prompt.
+    | <INTERRUPT>
+    | => version
+    | U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+    | 
+    | aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+    | GNU ld (GNU Binutils for Ubuntu) 2.42
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+  stdout> 
+  stdout> aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+  stdout> GNU ld (GNU Binutils for Ubuntu) 2.42
+  [ok] uboot reaches the prompt from partway through the boot: exit status: 0, U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+  [ok] and answers with U-Boot's version: U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+  [ok] the countdown was stopped, not run out: the banner is in the transcript, and no boot was attempted
+
+== pass 2: a prompt inside command output ==
+  $ pyrographer uboot --cmd crc32 0x40000000 0x100 --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | crc32 0x40000000 0x100
+    | crc32 for 40000000 ... 400000ff ==> e417ec0a
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> crc32 for 40000000 ... 400000ff ==> e417ec0a
+  [ok] crc32's `==> ` line comes back whole: crc32 for 40000000 ... 400000ff ==> e417ec0a
+  $ pyrographer uboot --cmd echo after-crc32 --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | echo after-crc32
+    | after-crc32
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> after-crc32
+  [ok] the next command reads its own output: after-crc32
+
+== pass 3: the port is claimed ==
+  $ pyrographer console --expect NEVER-PRINTED --reads 15 --port /dev/pts/6
+  $ pyrographer uboot --cmd version --port /dev/pts/6
+    | error: device is busy: serial port /dev/pts/6 is in use: another program holds its lock. A terminal such as tio or picocom holds the port for as long as it is open. Close it, then try again.
+    | 
+    | hint: another program or a kernel driver holds the device. Close any other terminal or flashing tool that has it open. A USB board that a kernel driver holds can need replugging.
+  [ok] a second pyrographer is refused: error: device is busy: serial port /dev/pts/6 is in use: another program holds its lock. A terminal such as tio or picocom holds the port for as long as it is open. Close it, then try again.
+  [ok] another program's lock is refused too: an independent flock on the port would block
+  $ pyrographer uboot --cmd version --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | version
+    | U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+    | 
+    | aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+    | GNU ld (GNU Binutils for Ubuntu) 2.42
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+  stdout> 
+  stdout> aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+  stdout> GNU ld (GNU Binutils for Ubuntu) 2.42
+  [ok] the port is free once the holder ends: exit status: 0, U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+
+== pass 4: a carriage return at a boot menu ==
+  board: QEMU with build-v2026.10-bootmenu/u-boot.bin, console /dev/pts/6, powered off
+  board: powered on
+    | 
+    | 
+    | U-Boot 2026.10 (Oct 11 2026 - 17:31:40 -0400)
+    | 
+    | DRAM:  1 GiB
+    | using memory 0x7e44c000-0x7f48c000 for malloc()
+    | Core:  51 devices, 14 uclasses, devicetree: board
+    | Flash: 64 MiB
+    | Loading Environment from Flash...*** Warning - bad CRC, using default environment
+    | 
+    | In:    serial,usbkbd
+    | Out:   serial,vidconsole
+    | Err:   serial,vidconsole
+    | No USB controllers found
+    | Net:   No ethernet found.
+    | .[?25h
+    | .7.[r.[999;999H.[6n.8Cannot persist EFI variables without system partition
+    | Missing TPMv2 device for EFI_TCG_PROTOCOL
+    | Missing RNG device for EFI_RNG_PROTOCOL
+    | .[?25l.[2J.[1;1H.[1;1H.[2K.[2;3H*** U-Boot Boot Menu ***.[0K.[3;1H.[2K.[8;1H.[2K.[9;3HPress UP/DOWN to move, ENTER to select, ESC to quit.[0K.[10;1H.[2K.[4;7H.[7m1. Run default boot command..[0m.[5;7H2. Danger install to NAND..[6;7H0. Exit.[8;3HHit any key to stop autoboot: 5 .[8;1H.[2K.[?25h.[2J.[1;1HDEFAULT-RAN
+  [ok] a carriage return runs the menu's default entry: at once, before the countdown moved. This is the keystroke uboot no longer sends
+
+== pass 5: Ctrl-C at a boot menu ==
+  board: QEMU with build-v2026.10-bootmenu/u-boot.bin, console /dev/pts/6, powered off
+  board: powered on
+  board: first output, before the CLI started: ""
+  $ pyrographer uboot --cmd echo at-the-prompt --port /dev/pts/6
+    | 
+    | 
+    | U-Boot 2026.10 (Oct 11 2026 - 17:31:40 -0400)
+    | 
+    | DRAM:  1 GiB
+    | using memory 0x7e44c000-0x7f48c000 for malloc()
+    | Core:  51 devices, 14 uclasses, devicetree: board
+    | Flash: 64 MiB
+    | Loading Environment from Flash...*** Warning - bad CRC, using default environment
+    | 
+    | In:    serial,usbkbd
+    | Out:   serial,vidconsole
+    | Err:   serial,vidconsole
+    | No USB controllers found
+    | Net:   No ethernet found.
+    | .[?25h
+    | .7.[r.[999;999H.[6n.8Cannot persist EFI variables without system partition
+    | Missing TPMv2 device for EFI_TCG_PROTOCOL
+    | Missing RNG device for EFI_RNG_PROTOCOL
+    | .[?25l.[2J.[1;1H.[1;1H.[2K.[2;3H*** U-Boot Boot Menu ***.[0K.[3;1H.[2K.[8;1H.[2K.[9;3HPress UP/DOWN to move, ENTER to select, ESC to quit.[0K.[10;1H.[2K.[4;7H.[7m1. Run default boot command..[0m.[5;7H2. Danger install to NAND..[6;7H0. Exit.[8;3HHit any key to stop autoboot: 5 .[8;1H.[2K.[?25h.[2J.[1;1H=> 
+    | At the prompt.
+    | echo at-the-prompt
+    | at-the-prompt
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> at-the-prompt
+  [ok] uboot reaches the prompt through the boot menu: exit status: 0, at-the-prompt
+  [ok] the menu was on the screen: its statusline is in the transcript
+  [ok] and no entry ran: neither entry's marker is in the transcript
+
+== pass 6: a person at the boot menu, with term ==
+  board: QEMU with build-v2026.10-bootmenu/u-boot.bin, console /dev/pts/6, powered off
+  board: powered on
+  board: first output, before the CLI started: ""
+  $ script -qec "stty -g; pyrographer term --port /dev/pts/6 --send-ymodem payload.bin; stty -g" /dev/null
+  [ok] term shows the boot menu, and Ctrl-C closes it to the prompt: the menu's statusline, then the prompt
+  [ok] a file term sends to loady arrives whole: U-Boot's crc32 ac00c4d0, the file's ac00c4d0
+  [ok] Ctrl-] then q leaves, with the terminal's settings restored: exit status: 0, settings before and after alike: true
+
+== the network: tap0 at 192.168.1.254/24, the board at 192.168.1.1 ==
+  board: QEMU with build-v2026.10-base/u-boot.bin, console /dev/pts/6, powered off
+
+== pass 7: a push through U-Boot's prompt ==
+  board: powered on
+  board: first output, before the CLI started: ""
+  $ pyrographer tftp push payload.bin --port /dev/pts/6
+    | 
+    | 
+    | U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+    | 
+    | DRAM:  1 GiB
+    | using memory 0x7e44d000-0x7f48d000 for malloc()
+    | Core:  51 devices, 14 uclasses, devicetree: board
+    | Flash: 64 MiB
+    | Loading Environment from Flash...*** Warning - bad CRC, using default environment
+    | 
+    | In:    serial,usbkbd
+    | Out:   serial,vidconsole
+    | Err:   serial,vidconsole
+    | No USB controllers found
+    | Net:   eth0: virtio-net#32
+    | .[?25h
+    | .[2KHit any key to stop autoboot: 2.[2KHit any key to stop autoboot: 0
+    | => 
+    | At the prompt.
+    | <INTERRUPT>
+    | => tftpsrv
+    | Using virtio-net#32 device
+    | Listening for TFTP transfer on 192.168.1.1
+    | Load address: 0x40200000
+    | Loading: 
+    | Sending 3.00 MiB...
+    | Sent 3.00 MiB in 0.1s.
+    | *.#################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 ###############################  0 Bytes
+    | 	 13.4 MiB/s
+    | done
+    | Bytes transferred = 3150049 (3010e1 hex)
+    | => crc32 40200000 3010e1
+    | crc32 for 40200000 ... 405010e0 ==> bae51297
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> Loaded payload.bin into the board's RAM at 0x40200000: 3.00 MiB in 512-byte blocks in lock-step. U-Boot's crc32 agrees with the file's, bae51297.
+  stdout> Nothing was written to the board's storage.
+  [ok] tftp push types tftpsrv, loads the file, and U-Boot's crc32 agrees: exit status: 0, Loaded payload.bin into the board's RAM at 0x40200000: 3.00 MiB in 512-byte blocks in lock-step. U-Boot's crc32 agrees with the file's, bae51297.
+  $ pyrographer uboot --cmd crc32 $fileaddr $filesize --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | crc32 $fileaddr $filesize
+    | crc32 for 40200000 ... 405010e0 ==> bae51297
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> crc32 for 40200000 ... 405010e0 ==> bae51297
+  [ok] U-Boot's own crc32 of what it loaded is the file's: U-Boot's crc32 bae51297, the file's bae51297
+
+== pass 8: a push to tftpsrv with no console ==
+  $ pyrographer uboot --cmd tftpsrv 0x40400000 --port /dev/pts/6
+  $ pyrographer tftp push payload.bin --to 192.168.1.1:69 --yes
+    | Asking 192.168.1.1:69 to take the file. Start the board's TFTP server now, if it is not running.
+    | Sending 3.00 MiB...
+    | Sent 3.00 MiB in 0.1s.
+  stdout> This will send a file by TFTP to the server at 192.168.1.1:69.
+  stdout> 
+  stdout>   file   payload.bin, 3.00 MiB
+  stdout>   name   "payload.bin", the name the server is told
+  stdout>   from   192.168.1.254, the address this machine faces 192.168.1.1 from
+  stdout>   asks   once a second, for up to 30 seconds, until the server answers
+  stdout> 
+  stdout> Warning: TFTP carries no checksum the board checks, and with no console nothing can ask the board what it received. A completed transfer says the board took every block, not what it did with them.
+  stdout> A board in a recovery mode can write what it receives to its flash.
+  stdout> 
+  stdout> Sent "payload.bin" to 192.168.1.1:1352: 3.00 MiB in 512-byte blocks in lock-step. Its CRC-32 is bae51297.
+  stdout> TFTP carries no checksum the board checks, and with no console nothing can ask the board what it received. A completed transfer says the board took every block, not what it did with them.
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | tftpsrv 0x40400000
+    | Using virtio-net#32 device
+    | Listening for TFTP transfer on 192.168.1.1
+    | Load address: 0x40400000
+    | Loading: *.#################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 #################################################################
+    | 	 ###############################  0 Bytes
+    | 	 12.9 MiB/s
+    | done
+    | Bytes transferred = 3150049 (3010e1 hex)
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> Using virtio-net#32 device
+  stdout> Listening for TFTP transfer on 192.168.1.1
+  stdout> Load address: 0x40400000
+  stdout> Loading: *.#################################################################
+  stdout> 	 #################################################################
+  stdout> 	 #################################################################
+  stdout> 	 #################################################################
+  stdout> 	 #################################################################
+  stdout> 	 #################################################################
+  stdout> 	 #################################################################
+  stdout> 	 #################################################################
+  stdout> 	 #################################################################
+  stdout> 	 ###############################  0 Bytes
+  stdout> 	 12.9 MiB/s
+  stdout> done
+  stdout> Bytes transferred = 3150049 (3010e1 hex)
+  [ok] tftp push with no console is answered by tftpsrv, in 512-byte lock-step: Sent "payload.bin" to 192.168.1.1:1352: 3.00 MiB in 512-byte blocks in lock-step. Its CRC-32 is bae51297.
+  [ok] tftpsrv took every byte: Bytes transferred = 3150049 (3010e1 hex)
+  $ pyrographer uboot --cmd crc32 $fileaddr $filesize --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | crc32 $fileaddr $filesize
+    | crc32 for 40400000 ... 407010e0 ==> bae51297
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> crc32 for 40400000 ... 407010e0 ==> bae51297
+  [ok] and U-Boot's crc32 of it is the file's: U-Boot's crc32 bae51297, the file's bae51297
+
+== pass 9: a pull, after a name nobody serves ==
+  $ pyrographer tftp serve payload.bin --bind 192.168.1.254 --yes --verbose
+  $ pyrographer uboot --cmd tftpboot 0x40400000 wrong.bin --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | tftpboot 0x40400000 wrong.bin
+    | Using virtio-net#32 device
+    | TFTP from server 192.168.1.254; our IP address is 192.168.1.1
+    | Filename 'wrong.bin'.
+    | Load address: 0x40400000
+    | Loading: *.
+    | TFTP error: 'this server serves "payload.bin" and nothing else' (1)
+    | Not retrying...
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> Using virtio-net#32 device
+  stdout> TFTP from server 192.168.1.254; our IP address is 192.168.1.1
+  stdout> Filename 'wrong.bin'.
+  stdout> Load address: 0x40400000
+  stdout> Loading: *.
+  stdout> TFTP error: 'this server serves "payload.bin" and nothing else' (1)
+  stdout> Not retrying...
+  [ok] a name nobody serves is refused, and U-Boot does not retry it: TFTP error: 'this server serves "payload.bin" and nothing else' (1)
+  $ pyrographer uboot --cmd setenv tftpwindowsize 16; tftpboot 0x40400000 payload.bin --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | setenv tftpwindowsize 16; tftpboot 0x40400000 payload.bin
+    | Using virtio-net#32 device
+    | TFTP from server 192.168.1.254; our IP address is 192.168.1.1
+    | Filename 'payload.bin'.
+    | Load address: 0x40400000
+    | Loading: *.##################################################  3 MiB
+    | 	 166.9 MiB/s
+    | done
+    | Bytes transferred = 3150049 (3010e1 hex)
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> Using virtio-net#32 device
+  stdout> TFTP from server 192.168.1.254; our IP address is 192.168.1.1
+  stdout> Filename 'payload.bin'.
+  stdout> Load address: 0x40400000
+  stdout> Loading: *.##################################################  3 MiB
+  stdout> 	 166.9 MiB/s
+  stdout> done
+  stdout> Bytes transferred = 3150049 (3010e1 hex)
+    | Waiting for a board to ask for "payload.bin" on 192.168.1.254:69. Press Ctrl-C to stop.
+    |   listening on 192.168.1.254:69, and sending nothing from it
+    |   192.168.1.1:1575 asks to read "wrong.bin"
+    |   refused 192.168.1.1:1575's request for "wrong.bin": this server serves "payload.bin" and nothing else
+    |   192.168.1.1:1625 asks to read "payload.bin"
+    |   192.168.1.1:1625 agreed to 1468-byte blocks, in windows of 16
+    | Serving 3.00 MiB...
+    |   sent blocks 1-16
+    |   acknowledged through block 16
+    |   sent blocks 17-32
+    |   acknowledged through block 32
+    |   sent blocks 33-48
+    |   acknowledged through block 48
+    |   sent blocks 49-64
+    |   acknowledged through block 64
+    |   sent blocks 65-80
+    |   acknowledged through block 80
+    |   sent blocks 81-96
+    |   acknowledged through block 96
+    |   sent blocks 97-112
+    |   acknowledged through block 112
+    |   sent blocks 113-128
+    |   acknowledged through block 128
+    |   sent blocks 129-144
+    |   acknowledged through block 144
+    |   sent blocks 145-160
+    |   acknowledged through block 160
+    |   sent blocks 161-176
+    |   acknowledged through block 176
+    |   sent blocks 177-192
+    |   acknowledged through block 192
+    |   sent blocks 193-208
+    |   acknowledged through block 208
+    |   sent blocks 209-224
+    |   acknowledged through block 224
+    |   sent blocks 225-240
+    |   acknowledged through block 240
+    |   sent blocks 241-256
+    |   acknowledged through block 256
+    |   sent blocks 257-272
+    |   acknowledged through block 272
+    |   sent blocks 273-288
+    |   acknowledged through block 288
+    |   sent blocks 289-304
+    |   acknowledged through block 304
+    |   sent blocks 305-320
+    |   acknowledged through block 320
+    |   sent blocks 321-336
+    |   acknowledged through block 336
+    |   sent blocks 337-352
+    |   acknowledged through block 352
+    |   sent blocks 353-368
+    |   acknowledged through block 368
+    |   sent blocks 369-384
+    |   acknowledged through block 384
+    |   sent blocks 385-400
+    |   acknowledged through block 400
+    |   sent blocks 401-416
+    |   acknowledged through block 416
+    |   sent blocks 417-432
+    |   acknowledged through block 432
+    |   sent blocks 433-448
+    |   acknowledged through block 448
+    |   sent blocks 449-464
+    |   acknowledged through block 464
+    |   sent blocks 465-480
+    |   acknowledged through block 480
+    |   sent blocks 481-496
+    |   acknowledged through block 496
+    |   sent blocks 497-512
+    |   acknowledged through block 512
+    |   sent blocks 513-528
+    |   acknowledged through block 528
+    |   sent blocks 529-544
+    |   acknowledged through block 544
+    |   sent blocks 545-560
+    |   acknowledged through block 560
+    |   sent blocks 561-576
+    |   acknowledged through block 576
+    |   sent blocks 577-592
+    |   acknowledged through block 592
+    |   sent blocks 593-608
+    |   acknowledged through block 608
+    |   sent blocks 609-624
+    |   acknowledged through block 624
+    |   sent blocks 625-640
+    |   acknowledged through block 640
+    |   sent blocks 641-656
+    |   acknowledged through block 656
+    |   sent blocks 657-672
+    |   acknowledged through block 672
+    |   sent blocks 673-688
+    |   acknowledged through block 688
+    |   sent blocks 689-704
+    |   acknowledged through block 704
+    |   sent blocks 705-720
+    |   acknowledged through block 720
+    |   sent blocks 721-736
+    |   acknowledged through block 736
+    |   sent blocks 737-752
+    |   acknowledged through block 752
+    |   sent blocks 753-768
+    |   acknowledged through block 768
+    |   sent blocks 769-784
+    |   acknowledged through block 784
+    |   sent blocks 785-800
+    |   acknowledged through block 800
+    |   sent blocks 801-816
+    |   acknowledged through block 816
+    |   sent blocks 817-832
+    |   acknowledged through block 832
+    |   sent blocks 833-848
+    |   acknowledged through block 848
+    |   sent blocks 849-864
+    |   acknowledged through block 864
+    |   sent blocks 865-880
+    |   acknowledged through block 880
+    |   sent blocks 881-896
+    |   acknowledged through block 896
+    |   sent blocks 897-912
+    |   acknowledged through block 912
+    |   sent blocks 913-928
+    |   acknowledged through block 928
+    |   sent blocks 929-944
+    |   acknowledged through block 944
+    |   sent blocks 945-960
+    |   acknowledged through block 960
+    |   sent blocks 961-976
+    |   acknowledged through block 976
+    |   sent blocks 977-992
+    |   acknowledged through block 992
+    |   sent blocks 993-1008
+    |   acknowledged through block 1008
+    |   sent blocks 1009-1024
+    |   acknowledged through block 1024
+    |   sent blocks 1025-1040
+    |   acknowledged through block 1040
+    |   sent blocks 1041-1056
+    |   acknowledged through block 1056
+    |   sent blocks 1057-1072
+    |   acknowledged through block 1072
+    |   sent blocks 1073-1088
+    |   acknowledged through block 1088
+    |   sent blocks 1089-1104
+    |   acknowledged through block 1104
+    |   sent blocks 1105-1120
+    |   acknowledged through block 1120
+    |   sent blocks 1121-1136
+    |   acknowledged through block 1136
+    |   sent blocks 1137-1152
+    |   acknowledged through block 1152
+    |   sent blocks 1153-1168
+    |   acknowledged through block 1168
+    |   sent blocks 1169-1184
+    |   acknowledged through block 1184
+    |   sent blocks 1185-1200
+    |   acknowledged through block 1200
+    |   sent blocks 1201-1216
+    |   acknowledged through block 1216
+    |   sent blocks 1217-1232
+    |   acknowledged through block 1232
+    |   sent blocks 1233-1248
+    |   acknowledged through block 1248
+    |   sent blocks 1249-1264
+    |   acknowledged through block 1264
+    |   sent blocks 1265-1280
+    |   acknowledged through block 1280
+    |   sent blocks 1281-1296
+    |   acknowledged through block 1296
+    |   sent blocks 1297-1312
+    |   acknowledged through block 1312
+    |   sent blocks 1313-1328
+    |   acknowledged through block 1328
+    |   sent blocks 1329-1344
+    |   acknowledged through block 1344
+    |   sent blocks 1345-1360
+    |   acknowledged through block 1360
+    |   sent blocks 1361-1376
+    |   acknowledged through block 1376
+    |   sent blocks 1377-1392
+    |   acknowledged through block 1392
+    |   sent blocks 1393-1408
+    |   acknowledged through block 1408
+    |   sent blocks 1409-1424
+    |   acknowledged through block 1424
+    |   sent blocks 1425-1440
+    |   acknowledged through block 1440
+    |   sent blocks 1441-1456
+    |   acknowledged through block 1456
+    |   sent blocks 1457-1472
+    |   acknowledged through block 1472
+    |   sent blocks 1473-1488
+    |   acknowledged through block 1488
+    |   sent blocks 1489-1504
+    |   acknowledged through block 1504
+    |   sent blocks 1505-1520
+    |   acknowledged through block 1520
+    |   sent blocks 1521-1536
+    |   acknowledged through block 1536
+    |   sent blocks 1537-1552
+    |   acknowledged through block 1552
+    |   sent blocks 1553-1568
+    |   acknowledged through block 1568
+    |   sent blocks 1569-1584
+    |   acknowledged through block 1584
+    |   sent blocks 1585-1600
+    |   acknowledged through block 1600
+    |   sent blocks 1601-1616
+    |   acknowledged through block 1616
+    |   sent blocks 1617-1632
+    |   acknowledged through block 1632
+    |   sent blocks 1633-1648
+    |   acknowledged through block 1648
+    |   sent blocks 1649-1664
+    |   acknowledged through block 1664
+    |   sent blocks 1665-1680
+    |   acknowledged through block 1680
+    |   sent blocks 1681-1696
+    |   acknowledged through block 1696
+    |   sent blocks 1697-1712
+    |   acknowledged through block 1712
+    |   sent blocks 1713-1728
+    |   acknowledged through block 1728
+    |   sent blocks 1729-1744
+    |   acknowledged through block 1744
+    |   sent blocks 1745-1760
+    |   acknowledged through block 1760
+    |   sent blocks 1761-1776
+    |   acknowledged through block 1776
+    |   sent blocks 1777-1792
+    |   acknowledged through block 1792
+    |   sent blocks 1793-1808
+    |   acknowledged through block 1808
+    |   sent blocks 1809-1824
+    |   acknowledged through block 1824
+    |   sent blocks 1825-1840
+    |   acknowledged through block 1840
+    |   sent blocks 1841-1856
+    |   acknowledged through block 1856
+    |   sent blocks 1857-1872
+    |   acknowledged through block 1872
+    |   sent blocks 1873-1888
+    |   acknowledged through block 1888
+    |   sent blocks 1889-1904
+    |   acknowledged through block 1904
+    |   sent blocks 1905-1920
+    |   acknowledged through block 1920
+    |   sent blocks 1921-1936
+    |   acknowledged through block 1936
+    |   sent blocks 1937-1952
+    |   acknowledged through block 1952
+    |   sent blocks 1953-1968
+    |   acknowledged through block 1968
+    |   sent blocks 1969-1984
+    |   acknowledged through block 1984
+    |   sent blocks 1985-2000
+    |   acknowledged through block 2000
+    |   sent blocks 2001-2016
+    |   acknowledged through block 2016
+    |   sent blocks 2017-2032
+    |   acknowledged through block 2032
+    |   sent blocks 2033-2048
+    |   acknowledged through block 2048
+    |   sent blocks 2049-2064
+    |   acknowledged through block 2064
+    |   sent blocks 2065-2080
+    |   acknowledged through block 2080
+    |   sent blocks 2081-2096
+    |   acknowledged through block 2096
+    |   sent blocks 2097-2112
+    |   acknowledged through block 2112
+    |   sent blocks 2113-2128
+    |   acknowledged through block 2128
+    |   sent blocks 2129-2144
+    |   acknowledged through block 2144
+    |   sent blocks 2145-2146
+    |   acknowledged through block 2146
+    | Served 3.00 MiB in 0.0s.
+  stdout> This will serve a file by TFTP to the first board that asks for it.
+  stdout> 
+  stdout>   file      payload.bin, 3.00 MiB
+  stdout>   name      "payload.bin", the only name served
+  stdout>   listens   on 192.168.1.254:69. Every other name asked for is refused and reported.
+  stdout>   ends      after one complete transfer
+  stdout> 
+  stdout> Warning: TFTP carries no checksum the board checks, and with no console nothing can ask the board what it received. A completed transfer says the board took every block, not what it did with them.
+  stdout> A board in a recovery mode can write what it fetches to its flash.
+  stdout> 
+  stdout> Served "payload.bin" to 192.168.1.1:1625: 3.00 MiB in 1468-byte blocks in windows of 16. Its CRC-32 is bae51297.
+  stdout> TFTP carries no checksum the board checks, and with no console nothing can ask the board what it received. A completed transfer says the board took every block, not what it did with them.
+  [ok] tftp serve reports the name it does not serve, and refuses it: 192.168.1.1:1575 asks to read "wrong.bin"
+  [ok] and serves the right name in the window tftpboot asks for: Served "payload.bin" to 192.168.1.1:1625: 3.00 MiB in 1468-byte blocks in windows of 16. Its CRC-32 is bae51297.
+  [ok] tftpboot took every byte: Bytes transferred = 3150049 (3010e1 hex)
+  $ pyrographer uboot --cmd crc32 $fileaddr $filesize --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | crc32 $fileaddr $filesize
+    | crc32 for 40400000 ... 407010e0 ==> bae51297
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> crc32 for 40400000 ... 407010e0 ==> bae51297
+  [ok] and U-Boot's crc32 of it is the file's: U-Boot's crc32 bae51297, the file's bae51297
+
+== pass 10: an upload with tftpput ==
+  $ pyrographer tftp receive uploaded.bin --name up.bin --bind 192.168.1.254
+  $ pyrographer uboot --cmd tftpput 0x40400000 3010e1 up.bin --port /dev/pts/6
+    | <INTERRUPT>
+    | => 
+    | At the prompt.
+    | tftpput 0x40400000 3010e1 up.bin
+    | Using virtio-net#32 device
+    | TFTP to server 192.168.1.254; our IP address is 192.168.1.1
+    | Filename 'up.bin'.
+    | Save address: 0x40400000
+    | Save size:    0x3010e1
+    | Saving: *.##################################################  3 MiB
+    | 	 57.8 MiB/s
+    | done
+    | Bytes transferred = 3150049 (3010e1 hex)
+    | => The board is at its prompt. `pyrographer term --port /dev/pts/6` types at it.
+  stdout> Using virtio-net#32 device
+  stdout> TFTP to server 192.168.1.254; our IP address is 192.168.1.1
+  stdout> Filename 'up.bin'.
+  stdout> Save address: 0x40400000
+  stdout> Save size:    0x3010e1
+  stdout> Saving: *.##################################################  3 MiB
+  stdout> 	 57.8 MiB/s
+  stdout> done
+  stdout> Bytes transferred = 3150049 (3010e1 hex)
+    | Waiting on 192.168.1.254:69 for a board to write "up.bin". Press Ctrl-C to stop.
+    |   192.168.1.1:1747 asks to write "up.bin"
+    | Receiving 3.00 MiB...
+    | Received 3.00 MiB in 5.5s.
+  stdout> Received "up.bin" from 192.168.1.1:1747: 3.00 MiB into uploaded.bin. Its CRC-32 is bae51297.
+  stdout> Compare it with the board's own: crc32 <address> 3010e1 at the prompt.
+  [ok] tftp receive takes tftpput's upload, and it is the file byte for byte: exit status: 0, Received "up.bin" from 192.168.1.1:1747: 3.00 MiB into uploaded.bin. Its CRC-32 is bae51297., 3150049 bytes received
+  [ok] U-Boot sent every byte: Bytes transferred = 3150049 (3010e1 hex)
+  [ok] and the CRC-32 tftp receive reports is the file's: Received "up.bin" from 192.168.1.1:1747: 3.00 MiB into uploaded.bin. Its CRC-32 is bae51297.
+
+== summary ==
+ok    uboot reaches the prompt from partway through the boot: exit status: 0, U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+ok    and answers with U-Boot's version: U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+ok    the countdown was stopped, not run out: the banner is in the transcript, and no boot was attempted
+ok    crc32's `==> ` line comes back whole: crc32 for 40000000 ... 400000ff ==> e417ec0a
+ok    the next command reads its own output: after-crc32
+ok    a second pyrographer is refused: error: device is busy: serial port /dev/pts/6 is in use: another program holds its lock. A terminal such as tio or picocom holds the port for as long as it is open. Close it, then try again.
+ok    another program's lock is refused too: an independent flock on the port would block
+ok    the port is free once the holder ends: exit status: 0, U-Boot 2026.10 (Oct 11 2026 - 17:31:37 -0400)
+ok    a carriage return runs the menu's default entry: at once, before the countdown moved. This is the keystroke uboot no longer sends
+ok    uboot reaches the prompt through the boot menu: exit status: 0, at-the-prompt
+ok    the menu was on the screen: its statusline is in the transcript
+ok    and no entry ran: neither entry's marker is in the transcript
+ok    term shows the boot menu, and Ctrl-C closes it to the prompt: the menu's statusline, then the prompt
+ok    a file term sends to loady arrives whole: U-Boot's crc32 ac00c4d0, the file's ac00c4d0
+ok    Ctrl-] then q leaves, with the terminal's settings restored: exit status: 0, settings before and after alike: true
+ok    tftp push types tftpsrv, loads the file, and U-Boot's crc32 agrees: exit status: 0, Loaded payload.bin into the board's RAM at 0x40200000: 3.00 MiB in 512-byte blocks in lock-step. U-Boot's crc32 agrees with the file's, bae51297.
+ok    U-Boot's own crc32 of what it loaded is the file's: U-Boot's crc32 bae51297, the file's bae51297
+ok    tftp push with no console is answered by tftpsrv, in 512-byte lock-step: Sent "payload.bin" to 192.168.1.1:1352: 3.00 MiB in 512-byte blocks in lock-step. Its CRC-32 is bae51297.
+ok    tftpsrv took every byte: Bytes transferred = 3150049 (3010e1 hex)
+ok    and U-Boot's crc32 of it is the file's: U-Boot's crc32 bae51297, the file's bae51297
+ok    a name nobody serves is refused, and U-Boot does not retry it: TFTP error: 'this server serves "payload.bin" and nothing else' (1)
+ok    tftp serve reports the name it does not serve, and refuses it: 192.168.1.1:1575 asks to read "wrong.bin"
+ok    and serves the right name in the window tftpboot asks for: Served "payload.bin" to 192.168.1.1:1625: 3.00 MiB in 1468-byte blocks in windows of 16. Its CRC-32 is bae51297.
+ok    tftpboot took every byte: Bytes transferred = 3150049 (3010e1 hex)
+ok    and U-Boot's crc32 of it is the file's: U-Boot's crc32 bae51297, the file's bae51297
+ok    tftp receive takes tftpput's upload, and it is the file byte for byte: exit status: 0, Received "up.bin" from 192.168.1.1:1747: 3.00 MiB into uploaded.bin. Its CRC-32 is bae51297., 3150049 bytes received
+ok    U-Boot sent every byte: Bytes transferred = 3150049 (3010e1 hex)
+ok    and the CRC-32 tftp receive reports is the file's: Received "up.bin" from 192.168.1.1:1747: 3.00 MiB into uploaded.bin. Its CRC-32 is bae51297.
+
+28 checks, 0 failed

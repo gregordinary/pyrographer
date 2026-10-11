@@ -38,9 +38,19 @@
 //!
 //! # A person at a terminal
 //!
-//! `term` reads its keys from a terminal and refuses a pipe. The last pass gives it
-//! one with util-linux's `script`, which runs a command on a pseudo-terminal of its
-//! own and passes what the harness writes to it on as keys.
+//! `term` reads its keys from a terminal and refuses a pipe. Pass 6 gives it one
+//! with util-linux's `script`, which runs a command on a pseudo-terminal of its own
+//! and passes what the harness writes to it on as keys.
+//!
+//! # TFTP
+//!
+//! With `--net`, four more passes drive `tftp push`, `tftp serve` and `tftp receive`
+//! against the same U-Boot, over a network. The harness must then be root of a
+//! network namespace of its own, which `unshare -rn` gives an unprivileged user.
+//! It makes a tap device at `192.168.1.254/24`, the address OpenWrt's BPI-R3 U-Boot
+//! pulls from, and QEMU puts the board's NIC on it. Port 69 binds there with no
+//! privilege on the real machine. Every transfer is checked with U-Boot's own
+//! `crc32`, or byte for byte for an upload.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -81,6 +91,7 @@ fn main() {
     if let Err(message) = run(&args, &mut bench) {
         bench.record("the bench ran to its end", false, message);
     }
+    let _ = std::fs::remove_dir_all(&args.files);
     bench.report();
     std::process::exit(if bench.failed() { 1 } else { 0 });
 }
@@ -91,7 +102,7 @@ fn main() {
 
 fn run(args: &Args, bench: &mut Bench) -> Result<(), String> {
     println!("== pass 1: the base build, interrupted during its boot ==");
-    let mut board = Board::start(args, &args.base, "base")?;
+    let mut board = Board::start(args, &args.base, "base", false)?;
     let version = cli_from_boot(args, &mut board, &["uboot", "--cmd", "version"])?;
     bench.record(
         "uboot reaches the prompt from partway through the boot",
@@ -135,15 +146,30 @@ fn run(args: &Args, bench: &mut Bench) -> Result<(), String> {
     claim_pass(args, &board, bench)?;
     drop(board);
 
-    let Some(menu) = &args.menu else {
+    match &args.menu {
+        Some(menu) => menu_passes(args, menu, bench)?,
+        None => {
+            println!();
+            println!("no --menu: the boot-menu passes were not run.");
+        }
+    }
+    if args.net {
+        tftp_passes(args, bench)?;
+    } else {
         println!();
-        println!("no --menu: the boot-menu passes were not run.");
-        return Ok(());
-    };
+        println!(
+            "no --net: the TFTP passes were not run. They need a network namespace of their \
+             own, which run-uboot-bench.sh makes with unshare -rn where the host allows it."
+        );
+    }
+    Ok(())
+}
 
+/// Passes 4 to 6, against the build with a boot menu.
+fn menu_passes(args: &Args, menu: &Path, bench: &mut Bench) -> Result<(), String> {
     println!();
     println!("== pass 4: a carriage return at a boot menu ==");
-    let board = Board::start(args, menu, "menu")?;
+    let board = Board::start(args, menu, "menu", false)?;
     let ran = carriage_return_at_the_menu(&board)?;
     // The countdown starts at 5. Had it ticked to 4, the entry could have run
     // because time ran out rather than because of the keystroke.
@@ -156,7 +182,7 @@ fn run(args: &Args, bench: &mut Bench) -> Result<(), String> {
 
     println!();
     println!("== pass 5: Ctrl-C at a boot menu ==");
-    let mut board = Board::start(args, menu, "menu")?;
+    let mut board = Board::start(args, menu, "menu", false)?;
     let reached = cli_from_boot(args, &mut board, &["uboot", "--cmd", "echo at-the-prompt"])?;
     bench.record(
         "uboot reaches the prompt through the boot menu",
@@ -177,10 +203,249 @@ fn run(args: &Args, bench: &mut Bench) -> Result<(), String> {
 
     println!();
     println!("== pass 6: a person at the boot menu, with term ==");
-    let mut board = Board::start(args, menu, "menu")?;
+    let mut board = Board::start(args, menu, "menu", false)?;
     board.power_on_until_it_speaks()?;
     term_pass(args, &board, bench)?;
     Ok(())
+}
+
+/// The board's address on the bench network, from `bench/uboot/base.config`.
+const BOARD_IP: &str = "192.168.1.1";
+
+/// The host's address on the bench network, where the board's U-Boot pulls from.
+const HOST_IP: &str = "192.168.1.254";
+
+/// The file every TFTP pass moves, in the harness's working directory.
+const PAYLOAD: &str = "payload.bin";
+
+/// Its length: 3 MiB and some, a whole number of no block size, so every transfer
+/// ends on a short block.
+const PAYLOAD_LEN: usize = 3 * 1024 * 1024 + 4321;
+
+/// Passes 7 to 10: TFTP in every direction, over a tap device in this namespace.
+fn tftp_passes(args: &Args, bench: &mut Bench) -> Result<(), String> {
+    println!();
+    println!("== the network: tap0 at {HOST_IP}/24, the board at {BOARD_IP} ==");
+    let tap = [
+        &["link", "set", "lo", "up"][..],
+        &["tuntap", "add", "tap0", "mode", "tap"],
+        &["addr", "add", "192.168.1.254/24", "dev", "tap0"],
+        &["link", "set", "tap0", "up"],
+    ];
+    for words in tap {
+        let status = Command::new("ip")
+            .args(words)
+            .status()
+            .map_err(|e| format!("cannot run ip: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "ip {} failed with {status}. The TFTP passes need root of a network \
+                 namespace, as unshare -rn gives",
+                words.join(" ")
+            ));
+        }
+    }
+    let payload: Vec<u8> = (0..PAYLOAD_LEN as u32)
+        .map(|i| (i.wrapping_mul(2_246_822_519).rotate_left(13) >> 24) as u8)
+        .collect();
+    std::fs::write(args.files.join(PAYLOAD), &payload)
+        .map_err(|e| format!("cannot write the payload: {e}"))?;
+    let sum = format!("{:08x}", crc32(&payload));
+    let transferred = format!("Bytes transferred = {PAYLOAD_LEN}");
+
+    let mut board = Board::start(args, &args.base, "net", true)?;
+
+    println!();
+    println!("== pass 7: a push through U-Boot's prompt ==");
+    board.power_on_until_it_speaks()?;
+    let pushed = cli(args, &board.pty, &["tftp", "push", PAYLOAD])?;
+    bench.record(
+        "tftp push types tftpsrv, loads the file, and U-Boot's crc32 agrees",
+        pushed.status.success() && pushed.stdout.contains("U-Boot's crc32 agrees"),
+        pushed.verdict(),
+    );
+    let loaded = board_crc32(args, &board.pty)?;
+    bench.record(
+        "U-Boot's own crc32 of what it loaded is the file's",
+        loaded.as_deref() == Some(sum.as_str()),
+        crc_detail(&loaded, &sum),
+    );
+
+    println!();
+    println!("== pass 8: a push to tftpsrv with no console ==");
+    let mut listening =
+        Running::spawn(args, &board.pty, &["uboot", "--cmd", "tftpsrv 0x40400000"])?;
+    if !listening.wait_until_open(&board.pty) {
+        listening.stop();
+        return Err("the run typing tftpsrv never opened the port".to_string());
+    }
+    let to = format!("{BOARD_IP}:69");
+    let pushed =
+        Running::plain(args, &["tftp", "push", PAYLOAD, "--to", &to, "--yes"])?.finish()?;
+    let typed = listening.finish()?;
+    bench.record(
+        "tftp push with no console is answered by tftpsrv, in 512-byte lock-step",
+        pushed.status.success() && pushed.stdout.contains("512-byte blocks in lock-step"),
+        line_with(&pushed.stdout, "Sent \""),
+    );
+    bench.record(
+        "tftpsrv took every byte",
+        typed.status.success() && typed.stdout.contains(&transferred),
+        line_with(&typed.stdout, "Bytes transferred"),
+    );
+    let loaded = board_crc32(args, &board.pty)?;
+    bench.record(
+        "and U-Boot's crc32 of it is the file's",
+        loaded.as_deref() == Some(sum.as_str()),
+        crc_detail(&loaded, &sum),
+    );
+
+    println!();
+    println!("== pass 9: a pull, after a name nobody serves ==");
+    let mut serving = Running::plain(
+        args,
+        &[
+            "tftp",
+            "serve",
+            PAYLOAD,
+            "--bind",
+            HOST_IP,
+            "--yes",
+            "--verbose",
+        ],
+    )?;
+    if !wait_for_udp_port(69) {
+        serving.stop();
+        return Err("tftp serve never bound port 69".to_string());
+    }
+    let wrong = cli(
+        args,
+        &board.pty,
+        &["uboot", "--cmd", "tftpboot 0x40400000 wrong.bin"],
+    )?;
+    bench.record(
+        "a name nobody serves is refused, and U-Boot does not retry it",
+        wrong.stdout.contains("TFTP error") && wrong.stdout.contains("Not retrying"),
+        line_with(&wrong.stdout, "TFTP error"),
+    );
+    let pulled = cli(
+        args,
+        &board.pty,
+        &[
+            "uboot",
+            "--cmd",
+            "setenv tftpwindowsize 16; tftpboot 0x40400000 payload.bin",
+        ],
+    )?;
+    let served = serving.finish()?;
+    bench.record(
+        "tftp serve reports the name it does not serve, and refuses it",
+        served.stderr.contains("asks to read \"wrong.bin\"") && served.stderr.contains("refused"),
+        line_with(&served.stderr, "wrong.bin"),
+    );
+    bench.record(
+        "and serves the right name in the window tftpboot asks for",
+        served.status.success() && served.stdout.contains("in windows of 16"),
+        line_with(&served.stdout, "Served \""),
+    );
+    bench.record(
+        "tftpboot took every byte",
+        pulled.stdout.contains(&transferred),
+        line_with(&pulled.stdout, "Bytes transferred"),
+    );
+    let loaded = board_crc32(args, &board.pty)?;
+    bench.record(
+        "and U-Boot's crc32 of it is the file's",
+        loaded.as_deref() == Some(sum.as_str()),
+        crc_detail(&loaded, &sum),
+    );
+
+    println!();
+    println!("== pass 10: an upload with tftpput ==");
+    let _ = std::fs::remove_file(args.files.join("uploaded.bin"));
+    let mut receiving = Running::plain(
+        args,
+        &[
+            "tftp",
+            "receive",
+            "uploaded.bin",
+            "--name",
+            "up.bin",
+            "--bind",
+            HOST_IP,
+        ],
+    )?;
+    if !wait_for_udp_port(69) {
+        receiving.stop();
+        return Err("tftp receive never bound port 69".to_string());
+    }
+    let put = cli(
+        args,
+        &board.pty,
+        &[
+            "uboot",
+            "--cmd",
+            &format!("tftpput 0x40400000 {PAYLOAD_LEN:x} up.bin"),
+        ],
+    )?;
+    let received = receiving.finish()?;
+    let uploaded = std::fs::read(args.files.join("uploaded.bin")).unwrap_or_default();
+    bench.record(
+        "tftp receive takes tftpput's upload, and it is the file byte for byte",
+        received.status.success() && uploaded == payload,
+        format!("{}, {} bytes received", received.verdict(), uploaded.len()),
+    );
+    bench.record(
+        "U-Boot sent every byte",
+        put.stdout.contains(&transferred),
+        line_with(&put.stdout, "Bytes transferred"),
+    );
+    bench.record(
+        "and the CRC-32 tftp receive reports is the file's",
+        received.stdout.contains(&format!("CRC-32 is {sum}")),
+        line_with(&received.stdout, "CRC-32"),
+    );
+    Ok(())
+}
+
+/// U-Boot's own `crc32` over what the last load reported, through `uboot --cmd`.
+fn board_crc32(args: &Args, pty: &str) -> Result<Option<String>, String> {
+    let check = cli(args, pty, &["uboot", "--cmd", "crc32 $fileaddr $filesize"])?;
+    Ok(check
+        .stdout
+        .split("==> ")
+        .nth(1)
+        .map(|rest| rest.chars().take(8).collect()))
+}
+
+/// A checksum comparison, for the report.
+fn crc_detail(board: &Option<String>, file: &str) -> String {
+    format!(
+        "U-Boot's crc32 {}, the file's {file}",
+        board.as_deref().unwrap_or("never came")
+    )
+}
+
+/// Wait until a UDP socket in this namespace is bound to `port`, by `/proc/net/udp`.
+fn wait_for_udp_port(port: u16) -> bool {
+    let wanted = format!(":{port:04X} ");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let bound = std::fs::read_to_string("/proc/net/udp")
+            .unwrap_or_default()
+            .lines()
+            .skip(1)
+            .any(|line| {
+                line.split_whitespace()
+                    .nth(1)
+                    .is_some_and(|local| format!("{local} ").ends_with(&wanted))
+            });
+        if bound {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    false
 }
 
 /// Drive `term` as a person would: close the boot menu with Ctrl-C, send a file to
@@ -447,8 +712,9 @@ struct Board {
 }
 
 impl Board {
-    /// Start QEMU with `bios` and the CPU stopped, and find its console.
-    fn start(args: &Args, bios: &Path, name: &str) -> Result<Self, String> {
+    /// Start QEMU with `bios` and the CPU stopped, and find its console. With
+    /// `net`, the board's NIC is on `tap0`, which [`tftp_passes`] makes.
+    fn start(args: &Args, bios: &Path, name: &str, net: bool) -> Result<Self, String> {
         let qmp = args
             .work
             .join(format!("qmp-{name}-{}.sock", std::process::id()));
@@ -460,9 +726,20 @@ impl Board {
             ));
         }
         let _ = std::fs::remove_file(&qmp);
+        let nic: &[&str] = if net {
+            &[
+                "-netdev",
+                "tap,id=n0,ifname=tap0,script=no,downscript=no",
+                "-device",
+                "virtio-net-pci,netdev=n0",
+            ]
+        } else {
+            &["-nic", "none"]
+        };
         let mut child = Command::new(&args.qemu)
             .args(["-M", "virt", "-cpu", "cortex-a57", "-m", "1G"])
-            .args(["-display", "none", "-monitor", "none", "-nic", "none"])
+            .args(["-display", "none", "-monitor", "none"])
+            .args(nic)
             .args(["-serial", "pty", "-S"])
             .arg("-qmp")
             .arg(format!("unix:{},server=on,wait=off", qmp.display()))
@@ -629,9 +906,22 @@ impl Running {
     /// Start `pyrographer <words> --port <pty>`.
     fn spawn(args: &Args, pty: &str, words: &[&str]) -> Result<Self, String> {
         println!("  $ pyrographer {} --port {pty}", words.join(" "));
+        Self::start(args, words, &["--port", pty])
+    }
+
+    /// Start `pyrographer <words>`, for a command with no serial port.
+    fn plain(args: &Args, words: &[&str]) -> Result<Self, String> {
+        println!("  $ pyrographer {}", words.join(" "));
+        Self::start(args, words, &[])
+    }
+
+    /// Start the CLI in the harness's working directory, so a file named in a
+    /// command is the harness's own, and the transcript names it as a person would.
+    fn start(args: &Args, words: &[&str], more: &[&str]) -> Result<Self, String> {
         let mut child = Command::new(&args.cli)
             .args(words)
-            .args(["--port", pty])
+            .args(more)
+            .current_dir(&args.files)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -814,18 +1104,25 @@ struct Args {
     menu: Option<PathBuf>,
     qemu: String,
     work: PathBuf,
+    /// Run the TFTP passes, which need root of a network namespace.
+    net: bool,
+    /// Where the CLI runs, and where the files the passes move are kept.
+    files: PathBuf,
 }
 
 const USAGE: &str = "\
 usage: ubootbench --cli <pyrographer> --base <u-boot.bin> [--menu <u-boot.bin>]
-                  [--qemu <qemu-system-aarch64>] [--work <dir>]
+                  [--qemu <qemu-system-aarch64>] [--work <dir>] [--net]
 
     --cli <path>     the pyrographer binary to drive
     --base <path>    a qemu_arm64 U-Boot with a plain countdown
     --menu <path>    the same with AUTOBOOT_MENU_SHOW, whose default entry prints
                      DEFAULT-RAN and whose second prints DANGER-RAN
     --qemu <path>    the emulator (default qemu-system-aarch64)
-    --work <dir>     where QEMU's QMP sockets go (default the system's temp dir)";
+    --work <dir>     where QEMU's QMP sockets go (default the system's temp dir)
+    --net            run the TFTP passes too, on a tap device this makes. The
+                     harness must be root of a network namespace of its own, as
+                     unshare -rn makes one";
 
 impl Args {
     fn parse() -> Result<Self, String> {
@@ -834,6 +1131,7 @@ impl Args {
         let mut menu = None;
         let mut qemu = "qemu-system-aarch64".to_string();
         let mut work = std::env::temp_dir();
+        let mut net = false;
 
         let mut words = std::env::args().skip(1);
         while let Some(word) = words.next() {
@@ -848,16 +1146,22 @@ impl Args {
                 "--menu" => menu = Some(PathBuf::from(value()?)),
                 "--qemu" => qemu = value()?,
                 "--work" => work = PathBuf::from(value()?),
+                "--net" => net = true,
                 "--help" | "-h" => return Err(USAGE.to_string()),
                 other => return Err(format!("unknown option {other}\n\n{USAGE}")),
             }
         }
+        let files = work.join(format!("ubootbench-{}", std::process::id()));
+        std::fs::create_dir_all(&files)
+            .map_err(|e| format!("cannot make {}: {e}", files.display()))?;
         Ok(Self {
             cli: cli.ok_or_else(|| format!("--cli is required\n\n{USAGE}"))?,
             base: base.ok_or_else(|| format!("--base is required\n\n{USAGE}"))?,
             menu,
             qemu,
             work,
+            net,
+            files,
         })
     }
 }

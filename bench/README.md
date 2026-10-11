@@ -74,14 +74,14 @@ Run the bench with one command:
 
     ./bench/run-uboot-bench.sh
 
-The script fetches U-Boot v2026.10 into a cache directory, builds two images, and runs six
+The script fetches U-Boot v2026.10 into a cache directory, builds two images, and runs ten
 passes. It tees the transcript to `bench/reports/uboot-<timestamp>.log`, and it needs no
 privilege. The cache is `~/.cache/pyrographer-bench`, or `$PYROGRAPHER_BENCH_CACHE`. A first run
 takes a minute or two, and a later run reuses the build.
 
 U-Boot is licensed GPL-2.0, so this repository holds neither its source nor an image built from
 it. The two fragments in `bench/uboot/` are applied to U-Boot's own `qemu_arm64_defconfig`, and
-the script checks that each line survives. `base.config` adds TFTP in all three directions.
+the script checks that each line survives. `base.config` adds TFTP in all three directions, and the addresses OpenWrt's BPI-R3 U-Boot uses.
 `bootmenu.config` adds a boot menu in the shape OpenWrt's BPI-R3 U-Boot has, and its two entries
 only print markers.
 
@@ -93,6 +93,10 @@ only print markers.
 | 4. a carriage return at a boot menu | boot menu | that the keystroke the interrupt no longer sends runs the menu's default entry at once |
 | 5. Ctrl-C at a boot menu | boot menu | that `uboot` closes the menu and reaches the prompt with no entry run |
 | 6. a person at the boot menu, with `term` | boot menu | that Ctrl-C typed in `term` closes the menu to the prompt, that a file `term` sends to `loady` arrives whole by U-Boot's own `crc32`, and that Ctrl-] then `q` leaves with the terminal's settings restored |
+| 7. a push through U-Boot's prompt | base, on a network | that `tftp push --port` types `tftpsrv`, sends the file and checks it with U-Boot's `crc32`, and that the board's own `crc32` of what it loaded is the file's |
+| 8. a push with no console | base, on a network | that `tftp push --to` is answered by a `tftpsrv` another run typed, in 512-byte lock-step, and that U-Boot took every byte, by its `crc32` |
+| 9. a pull | base, on a network | that `tftp serve` reports and refuses a name it does not serve, which U-Boot does not ask for again, then serves its own name in the 16-block window `tftpboot` asks for, by U-Boot's `crc32` |
+| 10. an upload | base, on a network | that `tftp receive` takes `tftpput`'s upload byte for byte, and reports the file's CRC-32 |
 
 `term` reads its keys from a terminal and refuses a pipe. Pass 6 gives it one with util-linux's
 `script`, which runs the command on a pseudo-terminal of its own and passes on what the harness
@@ -100,6 +104,14 @@ types.
 
 Each check prints `ok` or `FAIL` as it runs, and again in a summary. If any check fails, the
 script exits non-zero.
+
+### The network the TFTP passes run on
+
+The TFTP passes need a network. The script runs the harness in an unprivileged user and network
+namespace (`unshare -rn`), where the harness is root of a network nobody else can see. It makes a
+tap device there at 192.168.1.254/24, the address the BPI-R3's U-Boot pulls from, and QEMU puts
+the board's NIC on it at 192.168.1.1. Port 69 binds in that namespace with no privilege on the
+real machine. If the host refuses the namespace, the script says so and runs passes 1 to 6.
 
 ### Host tools
 
@@ -110,6 +122,7 @@ The script checks for these, and names any that is missing:
 - A cross compiler, `aarch64-linux-gnu-gcc` by default
 - `bison` and `flex`
 - `script`, from util-linux
+- `unshare`, from util-linux, and `ip`, from iproute2, for the TFTP passes
 
 U-Boot's build also needs OpenSSL's headers. If bison and flex are missing and the host has
 `apt-get`, the script fetches them into the cache without root:
