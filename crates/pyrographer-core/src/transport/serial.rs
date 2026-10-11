@@ -322,6 +322,36 @@ fn io_error(err: io::Error, what: &'static str, waited: Duration) -> Error {
 #[cfg(unix)]
 const EIO: i32 = 5;
 
+/// `ENOTTY`, the answer to a terminal request a device does not take. It is 25 on
+/// every Unix pyrographer builds for.
+#[cfg(unix)]
+const ENOTTY: i32 = 25;
+
+/// Turn a refused control-line request into an error that says what was refused.
+///
+/// A pseudo-terminal has no control lines, and answers with `ENOTTY`. A driver that
+/// does not carry a line answers with `EINVAL`. Either is the port refusing a
+/// request, and the line is still there. Anything else is read as [`io_error`]
+/// reads it.
+fn control_error(err: io::Error, what: &str) -> Error {
+    #[cfg(unix)]
+    let refused = err.raw_os_error() == Some(ENOTTY);
+    #[cfg(not(unix))]
+    let refused = false;
+    if refused
+        || matches!(
+            err.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+        )
+    {
+        return Error::InvalidRequest(format!(
+            "this port cannot set {what}: {err}. A pseudo-terminal has no control lines, and \
+             some adapters do not carry them"
+        ));
+    }
+    io_error(err, "setting a control line", WRITE_TIMEOUT)
+}
+
 impl Serial for SerialTransport {
     async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
         // A read into no room is answered as the browser transport answers it, with
@@ -382,7 +412,7 @@ impl Serial for SerialTransport {
             Signal::Dtr => self.port.set_dtr(asserted),
             Signal::Rts => self.port.set_rts(asserted),
         };
-        set.map_err(|e| io_error(e, "setting a control line", WRITE_TIMEOUT))
+        set.map_err(|e| control_error(e, &signal.to_string()))
     }
 
     /// The hold blocks the thread, as a read with a deadline does. Under `pollster`
@@ -390,7 +420,7 @@ impl Serial for SerialTransport {
     async fn send_break(&mut self, hold: Duration) -> Result<()> {
         self.port
             .set_break(true)
-            .map_err(|e| io_error(e, "starting a break", WRITE_TIMEOUT))?;
+            .map_err(|e| control_error(e, "a break"))?;
         std::thread::sleep(hold);
         self.port
             .set_break(false)
@@ -533,6 +563,22 @@ mod tests {
         assert!(matches!(gone, Err(Error::Canceled)), "{:?}", gone.err());
         assert_eq!(why.len(), 1);
         assert!(why[0].contains("/dev/pyrographer-absent"), "{why:?}");
+    }
+
+    /// A pseudo-terminal has no control lines, and a request for one is refused as a
+    /// request, with the line still open. It does take a break.
+    #[test]
+    fn a_control_line_a_port_lacks_is_refused_as_a_request() {
+        let (_near, path) = pty();
+        let mut line = SerialTransport::open(&path).expect("the line opens");
+        for signal in [Signal::Dtr, Signal::Rts] {
+            let refused = pollster::block_on(line.set_signal(signal, false));
+            let Err(Error::InvalidRequest(message)) = refused else {
+                panic!("a pty has no {signal}: {refused:?}");
+            };
+            assert!(message.contains(&signal.to_string()), "{message}");
+        }
+        pollster::block_on(line.send_break(Duration::from_millis(1))).expect("a pty takes a break");
     }
 
     /// A port is claimed while it is open. A second open, here pyrographer's own,

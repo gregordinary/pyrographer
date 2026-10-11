@@ -18,11 +18,11 @@
 //! # How a session ends
 //!
 //! A person closes it by setting the [`Cancel`] it was given, and that is not an
-//! error: [`run`] returns `Ok`. A session also ends when the line fails, with
-//! [`Error::Disconnected`] or [`Error::Transport`], and the front-end decides
-//! whether to open the port again. A request that fails without the line failing is
-//! reported as [`Event::Refused`], and the session goes on. A receiver that cancels
-//! a transfer, or an adapter that cannot run a rate, has not lost the port.
+//! error: [`run`] returns `Ok`. A session also ends when the line fails, and the
+//! front-end decides whether to open the port again. A read or a write that fails
+//! is the line failing. A request that fails without the line failing is reported
+//! as [`Event::Refused`], and the session goes on. A receiver that cancels a
+//! transfer, or a port that has no DTR to set, has not lost the line.
 //!
 //! # Sending a file
 //!
@@ -255,7 +255,9 @@ pub fn is_lost(error: &Error) -> bool {
 
 /// Carry out one request, reporting what came of it.
 ///
-/// It returns an error only for a line that failed.
+/// It returns an error only for a line that failed. A request that writes to the
+/// line fails with the line. A control line, a break or a rate the port refuses
+/// is the request's failure, unless the port has gone.
 async fn carry_out<S: Serial>(
     serial: &mut S,
     request: Request,
@@ -263,6 +265,7 @@ async fn carry_out<S: Serial>(
     sink: TerminalSink<'_>,
     cancel: &Cancel,
 ) -> Result<()> {
+    let writes = matches!(request, Request::Send(_) | Request::SendFile(_));
     let outcome = match request {
         Request::Send(bytes) if bytes.is_empty() => Ok(None),
         Request::Send(bytes) => serial.write_all(&bytes).await.map(|()| None),
@@ -285,7 +288,9 @@ async fn carry_out<S: Serial>(
             Ok(())
         }
         Ok(None) => Ok(()),
-        Err(error) if is_lost(&error) => Err(error),
+        Err(error) if matches!(error, Error::Disconnected) || (writes && is_lost(&error)) => {
+            Err(error)
+        }
         Err(error) => {
             sink(Event::Refused(error));
             Ok(())
@@ -551,6 +556,73 @@ mod tests {
                 &Seen::Done(Done::Rate(921_600)),
             ]
         );
+    }
+
+    /// A line whose port refuses its control lines and its rate, as a
+    /// pseudo-terminal does. Everything else goes to the script.
+    struct NoLines(ScriptedSerial);
+
+    impl Serial for NoLines {
+        async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
+            self.0.read_within(buf, deadline).await
+        }
+        async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+            self.0.write_all(data).await
+        }
+        async fn set_baud(&mut self, _baud: u32) -> Result<()> {
+            Err(Error::Transport(
+                "cannot change the line's rate".to_string(),
+            ))
+        }
+        async fn set_signal(&mut self, _signal: Signal, _asserted: bool) -> Result<()> {
+            Err(Error::Transport(
+                "setting a control line: Inappropriate ioctl for device".to_string(),
+            ))
+        }
+        async fn send_break(&mut self, _hold: Duration) -> Result<()> {
+            Err(Error::InvalidRequest(
+                "this port cannot set a break".to_string(),
+            ))
+        }
+    }
+
+    /// A port that refuses a control line, a break or a rate has not lost the line.
+    /// Each refusal is reported, and the session reads on.
+    #[test]
+    fn a_refused_control_line_leaves_the_session_open() {
+        let mut serial = NoLines(ScriptedSerial::new(vec![SerialStep::Rx(b"=> ".to_vec())]));
+        let cancel = Cancel::new();
+        let mut batches = VecDeque::from([
+            VecDeque::from([
+                Request::Signal(Signal::Dtr, false),
+                Request::Break,
+                Request::Rate(921_600),
+            ]),
+            VecDeque::new(),
+        ]);
+        let mut requests = || {
+            let batch = batches.front_mut()?;
+            if let Some(request) = batch.pop_front() {
+                return Some(request);
+            }
+            batches.pop_front();
+            if batches.is_empty() {
+                cancel.cancel();
+            }
+            None
+        };
+        let mut refused = 0;
+        let mut received = Vec::new();
+        let mut sink = |event: Event<'_>| match event {
+            Event::Refused(_) => refused += 1,
+            Event::Received(bytes) => received.extend_from_slice(bytes),
+            _ => {}
+        };
+        pollster::block_on(run(&mut serial, &mut requests, &mut sink, &cancel))
+            .expect("the line was never lost");
+        assert_eq!(refused, 3);
+        assert_eq!(received, b"=> ");
+        serial.0.assert_drained();
     }
 
     /// A line that is lost ends the session with the error, for the front-end to
