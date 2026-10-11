@@ -99,6 +99,7 @@
 use crate::codec::console::{Console, Match, Pattern, text};
 use crate::codec::crc::crc32;
 use crate::codec::splhdr::{self, Origin};
+use crate::codec::xmodem::Check;
 use crate::console::{self, ConsoleSink, Patience};
 use crate::modem::{self, ModemSink, Receiver};
 use crate::progress::{Cancel, ProgressSink};
@@ -683,6 +684,7 @@ impl<S: Serial> Session<'_, S> {
             &mut self.console,
             image,
             Receiver::RecoveryAgent,
+            Check::Crc16,
             progress,
             &mut *self.events,
             &mut *self.sink,
@@ -764,6 +766,7 @@ pub(crate) async fn send_to_rom<S: Serial>(
         console,
         image,
         Receiver::BootRom,
+        Check::Crc16,
         progress,
         events,
         sink,

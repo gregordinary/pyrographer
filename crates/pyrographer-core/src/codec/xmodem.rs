@@ -18,6 +18,17 @@
 //! `0x1021` and a zero seed. It is transmitted **big-endian, high byte first**, the
 //! opposite of the order a sender with a little-endian habit writes. **\[DOC\]**
 //!
+//! # The check
+//!
+//! A receiver chooses how each block is checked, by the byte it asks to begin with.
+//! A `C` asks for the CRC. A [`NAK`] asks for the original XMODEM checksum, one byte
+//! holding the low eight bits of the sum of the data. [`Check`] names the two, and
+//! [`block_checked`] builds a block with either.
+//!
+//! The BootROM, the recovery agents and U-Boot's receiver all ask for the CRC. The
+//! checksum is for an older receiver started by hand. YMODEM has the CRC only.
+//! **\[DOC\]**
+//!
 //! # Block sizes
 //!
 //! A block carries 128 bytes after `SOH` or 1024 bytes after `STX`. The BootROM,
@@ -59,6 +70,38 @@ pub const CRC_REQUEST: u8 = b'C';
 /// with it.
 pub const PAD: u8 = 0x1A;
 
+/// How a block's data is checked, which the receiver chooses as it asks to begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// CRC-16/XMODEM, two bytes, high byte first. A receiver asks for it by sending
+    /// [`CRC_REQUEST`].
+    Crc16,
+    /// The original XMODEM checksum: one byte, the low eight bits of the sum of
+    /// the data bytes. A receiver asks for it by sending [`NAK`].
+    Sum,
+}
+
+impl Check {
+    /// The check a receiver asked for, from the byte it asked to begin with.
+    ///
+    /// `None` for any other byte, which asks for nothing.
+    pub const fn requested_by(byte: u8) -> Option<Check> {
+        match byte {
+            CRC_REQUEST => Some(Check::Crc16),
+            NAK => Some(Check::Sum),
+            _ => None,
+        }
+    }
+
+    /// How many bytes the check adds to the end of a block.
+    pub const fn trailer_len(self) -> usize {
+        match self {
+            Check::Crc16 => 2,
+            Check::Sum => 1,
+        }
+    }
+}
+
 /// How much data one block carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockSize {
@@ -85,12 +128,13 @@ impl BlockSize {
         }
     }
 
-    /// How many bytes a block of this size occupies on the wire.
+    /// How many bytes a block of this size occupies on the wire, checked by CRC.
     ///
     /// A block is a three-byte header, the data and a two-byte CRC. The header is
-    /// the start byte, the sequence number and its complement.
+    /// the start byte, the sequence number and its complement. A block checked by
+    /// the original checksum is one byte shorter, as [`Check::trailer_len`] says.
     pub const fn wire_len(self) -> usize {
-        3 + self.data_len() + 2
+        3 + self.data_len() + Check::Crc16.trailer_len()
     }
 }
 
@@ -102,6 +146,9 @@ impl BlockSize {
 pub const YMODEM_NAME_MAX: usize = 128 - 1 - 20 - 1;
 
 /// Build one XMODEM-CRC block of `size` for sequence number `seq`.
+///
+/// It is [`block_checked`] with [`Check::Crc16`], the check every receiver in a
+/// recovery or a RAM boot asks for.
 ///
 /// The block is the start byte, `seq`, `255 - seq`, then the data, then the
 /// CRC-16/XMODEM of the data, high byte first. `chunk` supplies the data. A `chunk`
@@ -120,7 +167,19 @@ pub const YMODEM_NAME_MAX: usize = 128 - 1 - 20 - 1;
 /// The panic in [`rc4`](super::rc4::rc4) on an empty key is the same kind of
 /// error.
 pub fn block(size: BlockSize, seq: u8, chunk: &[u8]) -> Vec<u8> {
-    framed(size, seq, chunk, PAD)
+    block_checked(Check::Crc16, size, seq, chunk)
+}
+
+/// Build one XMODEM block of `size` for sequence number `seq`, checked by `check`.
+///
+/// It is [`block`] with the check named. A block checked by [`Check::Sum`] ends in
+/// one byte, the low eight bits of the sum of the data and its padding.
+///
+/// # Panics
+///
+/// Panics on a `chunk` longer than the block, as [`block`] does.
+pub fn block_checked(check: Check, size: BlockSize, seq: u8, chunk: &[u8]) -> Vec<u8> {
+    framed(check, size, seq, chunk, PAD)
 }
 
 /// Build YMODEM's block 0 for a file: its name and its length.
@@ -145,7 +204,7 @@ pub fn ymodem_header(name: &str, len: u64) -> Vec<u8> {
     data.push(0);
     data.extend_from_slice(len.to_string().as_bytes());
     data.push(0);
-    framed(BlockSize::Small, 0, &data, 0)
+    framed(Check::Crc16, BlockSize::Small, 0, &data, 0)
 }
 
 /// Build the empty block 0 that ends a YMODEM batch.
@@ -153,11 +212,28 @@ pub fn ymodem_header(name: &str, len: u64) -> Vec<u8> {
 /// After a file's `EOT`, the receiver asks for the next file's block 0. A block 0
 /// of NULs names no file, which says that the batch is over.
 pub fn ymodem_end() -> Vec<u8> {
-    framed(BlockSize::Small, 0, &[], 0)
+    framed(Check::Crc16, BlockSize::Small, 0, &[], 0)
 }
 
-/// Frame `chunk` as a block of `size` numbered `seq`, padding with `fill`.
-fn framed(size: BlockSize, seq: u8, chunk: &[u8], fill: u8) -> Vec<u8> {
+/// Cut a file's name to what [`ymodem_header`] carries.
+///
+/// The name is cut at the last character that ends within [`YMODEM_NAME_MAX`]
+/// bytes, so a name in UTF-8 is never cut inside a character. A NUL, which would end
+/// the name early in block 0, is dropped.
+pub fn ymodem_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len().min(YMODEM_NAME_MAX));
+    for c in name.chars().filter(|&c| c != '\0') {
+        if out.len() + c.len_utf8() > YMODEM_NAME_MAX {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Frame `chunk` as a block of `size` numbered `seq`, padding with `fill`, and
+/// check it with `check`.
+fn framed(check: Check, size: BlockSize, seq: u8, chunk: &[u8], fill: u8) -> Vec<u8> {
     let data_len = size.data_len();
     assert!(
         chunk.len() <= data_len,
@@ -165,7 +241,7 @@ fn framed(size: BlockSize, seq: u8, chunk: &[u8], fill: u8) -> Vec<u8> {
         chunk.len()
     );
 
-    let mut out = Vec::with_capacity(size.wire_len());
+    let mut out = Vec::with_capacity(3 + data_len + check.trailer_len());
     out.push(size.start());
     out.push(seq);
     out.push(255 - seq);
@@ -174,8 +250,17 @@ fn framed(size: BlockSize, seq: u8, chunk: &[u8], fill: u8) -> Vec<u8> {
     out.extend_from_slice(chunk);
     out.resize(start + data_len, fill);
 
-    let crc = crc16_xmodem(&out[start..start + data_len]);
-    out.extend_from_slice(&crc.to_be_bytes());
+    let data = &out[start..start + data_len];
+    match check {
+        Check::Crc16 => {
+            let crc = crc16_xmodem(data);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+        Check::Sum => {
+            let sum = data.iter().fold(0u8, |sum, &byte| sum.wrapping_add(byte));
+            out.push(sum);
+        }
+    }
     out
 }
 
@@ -209,6 +294,45 @@ mod tests {
 
     /// A 1 KB block is the same shape with `STX` in front and 1024 data bytes. The
     /// CRC covers all 1024.
+    /// A block checked by the original checksum ends in one byte, the low eight
+    /// bits of the sum of the data, and the sum covers the padding.
+    #[test]
+    fn a_summed_block_ends_in_the_low_byte_of_the_sum_of_its_data() {
+        let out = block_checked(Check::Sum, BlockSize::Small, 1, &[0x80, 0x80, 0x01]);
+
+        assert_eq!(out.len(), 3 + 128 + 1);
+        assert_eq!(&out[..3], &[SOH, 1, 254]);
+        assert_eq!(&out[3..6], &[0x80, 0x80, 0x01]);
+        assert!(out[6..131].iter().all(|&b| b == PAD), "padded with SUB");
+        // 0x80 + 0x80 + 0x01 = 0x101, and 125 SUBs of 0x1A add 0xCB2: 0xDB3, so 0xB3.
+        assert_eq!(out[131], 0xb3);
+    }
+
+    /// The byte a receiver asks to begin with chooses the check, and any other byte
+    /// asks for nothing.
+    #[test]
+    fn the_receivers_first_byte_chooses_the_check() {
+        assert_eq!(Check::requested_by(b'C'), Some(Check::Crc16));
+        assert_eq!(Check::requested_by(NAK), Some(Check::Sum));
+        assert_eq!(Check::requested_by(ACK), None);
+        assert_eq!(Check::requested_by(b'c'), None);
+    }
+
+    /// A long name is cut to fit block 0, never inside a character, and a NUL is
+    /// dropped rather than ending the name early.
+    #[test]
+    fn a_name_is_cut_to_fit_block_0_on_a_character_boundary() {
+        assert_eq!(ymodem_name("u-boot.itb"), "u-boot.itb");
+        assert_eq!(ymodem_name("a\0b"), "ab");
+
+        let long = "\u{e9}".repeat(YMODEM_NAME_MAX);
+        let cut = ymodem_name(&long);
+        assert!(cut.len() <= YMODEM_NAME_MAX);
+        assert_eq!(cut.len(), YMODEM_NAME_MAX - YMODEM_NAME_MAX % 2);
+        // A cut name builds a header, which panics on a name that does not fit.
+        assert_eq!(ymodem_header(&cut, 1).len(), BlockSize::Small.wire_len());
+    }
+
     #[test]
     fn a_large_block_is_stx_and_1024_data_bytes() {
         let data: Vec<u8> = (0..1024u32).map(|i| (i * 3 + 1) as u8).collect();

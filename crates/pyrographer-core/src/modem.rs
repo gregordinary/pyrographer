@@ -4,7 +4,8 @@
 //! frames the blocks. It sends them and reads the receiver's answers. Two drivers
 //! call it. [`recovery`](crate::recovery) sends files to the JH7110 ROM and to
 //! StarFive's recovery agent. [`bootstrap::starfive`] sends an SPL to the ROM, and
-//! then U-Boot to that SPL.
+//! then U-Boot to that SPL. A receiver a person started at a prompt, such as
+//! U-Boot's `loadx` or `loady`, is a [`Receiver::Command`].
 //!
 //! # Starting
 //!
@@ -13,6 +14,10 @@
 //! from the [`Console`]. A sender that started on the first `C` byte it saw would
 //! start too early. That `C` can be the one in the ROM's banner, `(C)StarFive`, or
 //! in the recovery agent's `CPU freq` line, while the receiver is not listening.
+//!
+//! The request also chose the [`Check`]: a `C` asks for the CRC, and a `NAK` for
+//! the original checksum. An XMODEM send takes the one the receiver asked for. A
+//! YMODEM send has the CRC only.
 //!
 //! # Answers
 //!
@@ -65,7 +70,7 @@
 //! [`bootstrap::starfive`]: crate::bootstrap::starfive
 
 use crate::codec::console::{Console, Pattern};
-use crate::codec::xmodem::{self, BlockSize};
+use crate::codec::xmodem::{self, BlockSize, Check};
 use crate::console::{self, ConsoleSink};
 use crate::progress::{Cancel, Progress, ProgressSink};
 use crate::transport::Serial;
@@ -87,10 +92,6 @@ const NOISE_READS: u32 = 32;
 /// a batch. U-Boot's receiver sends it after two seconds of silence.
 const BATCH_READS: u32 = 10;
 
-/// The file name a YMODEM header carries. U-Boot's receiver reads the length from
-/// the header and skips the name.
-const YMODEM_NAME: &str = "u-boot.itb";
-
 /// Who a file is sent to, which decides what a byte that is not an answer means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Receiver {
@@ -104,6 +105,9 @@ pub enum Receiver {
     RecoveryAgent,
     /// A U-Boot SPL receiving by YMODEM. It reads nothing but blocks.
     Spl,
+    /// A receiver a person started by typing a command at a prompt, such as U-Boot's
+    /// `loadx` or `loady`. It reads nothing but blocks.
+    Command,
 }
 
 impl Receiver {
@@ -229,6 +233,8 @@ struct Sender<'a, S> {
     serial: &'a mut S,
     console: &'a mut Console,
     receiver: Receiver,
+    /// How each data block is checked, as the receiver asked to begin.
+    check: Check,
     events: ModemSink<'a>,
     /// Whether the receiver has accepted a block yet. Before it has, a `C` is left
     /// over from its request to begin. After, a `C` asks for the block again.
@@ -348,8 +354,8 @@ impl<S: Serial> Sender<'_, S> {
                 index,
                 len: chunk.len(),
             };
-            self.send(&xmodem::block(size, seq, chunk), frame, "a block")
-                .await?;
+            let block = xmodem::block_checked(self.check, size, seq, chunk);
+            self.send(&block, frame, "a block").await?;
             seq = seq.wrapping_add(1);
             done += chunk.len() as u64;
             progress(Progress::Advanced {
@@ -391,12 +397,13 @@ impl<S: Serial> Sender<'_, S> {
     }
 }
 
-/// Send `data` to an XMODEM-CRC receiver that has asked to begin.
+/// Send `data` to an XMODEM receiver that has asked to begin.
 ///
-/// The caller has read the receiver's request and consumed it from `console`. The
-/// transfer sends 128-byte blocks from block 1 and ends with `EOT`. Whatever the
-/// receiver printed after accepting the `EOT` goes to `sink` and stays in `console`
-/// for the caller's next wait.
+/// The caller has read the receiver's request and consumed it from `console`.
+/// `check` is what the request asked for: [`Check::Crc16`] after a `C`, and
+/// [`Check::Sum`] after a `NAK`. The transfer sends 128-byte blocks from block 1
+/// and ends with `EOT`. Whatever the receiver printed after accepting the `EOT`
+/// goes to `sink` and stays in `console` for the caller's next wait.
 // A transfer takes the line and transcript it runs over, what it sends and to
 // whom, and the three things a front-end watches it through, which each go
 // somewhere different. Bundling the sinks would be a type that exists to satisfy a
@@ -407,6 +414,7 @@ pub async fn send_xmodem<S: Serial>(
     console: &mut Console,
     data: &[u8],
     receiver: Receiver,
+    check: Check,
     progress: ProgressSink<'_>,
     events: ModemSink<'_>,
     sink: ConsoleSink<'_>,
@@ -416,6 +424,7 @@ pub async fn send_xmodem<S: Serial>(
         serial,
         console,
         receiver,
+        check,
         events,
         accepted_any: false,
     };
@@ -429,13 +438,18 @@ pub async fn send_xmodem<S: Serial>(
 /// Send `data` as a one-file YMODEM batch to a receiver that has asked to begin.
 ///
 /// The caller has read the receiver's request and consumed it from `console`. The
-/// batch opens with block 0, which carries the file's name and length. The file
-/// follows in 1 KB blocks and an `EOT`, and the empty block 0 ends the batch. Before the file and
-/// before the empty block, the receiver asks again with a `C`.
+/// batch opens with block 0, which carries `name` and the file's length. U-Boot's
+/// receiver reads the length and skips the name. The name is cut to fit block 0
+/// by [`xmodem::ymodem_name`]. The file follows in 1 KB blocks and an `EOT`, and
+/// the empty block 0 ends the batch. Before the file and before the empty block,
+/// the receiver asks again with a `C`.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_ymodem<S: Serial>(
     serial: &mut S,
     console: &mut Console,
+    name: &str,
     data: &[u8],
+    receiver: Receiver,
     progress: ProgressSink<'_>,
     events: ModemSink<'_>,
     sink: ConsoleSink<'_>,
@@ -444,12 +458,13 @@ pub async fn send_ymodem<S: Serial>(
     let mut sender = Sender {
         serial,
         console,
-        receiver: Receiver::Spl,
+        receiver,
+        check: Check::Crc16,
         events,
         accepted_any: false,
     };
 
-    let header = xmodem::ymodem_header(YMODEM_NAME, data.len() as u64);
+    let header = xmodem::ymodem_header(&xmodem::ymodem_name(name), data.len() as u64);
     sender
         .send(&header, Frame::Header, "the file's header block")
         .await?;
@@ -521,6 +536,7 @@ mod tests {
             &mut console,
             data,
             receiver,
+            Check::Crc16,
             &mut |_| {},
             &mut |_| {},
             &mut |_| {},
@@ -581,6 +597,7 @@ mod tests {
             &mut console,
             data,
             Receiver::BootRom,
+            Check::Crc16,
             &mut |_| {},
             &mut |event| events.push(event),
             &mut |_| {},
@@ -846,6 +863,7 @@ mod tests {
             &mut console,
             &data,
             Receiver::BootRom,
+            Check::Crc16,
             &mut |event| {
                 if let Progress::Advanced { .. } = event {
                     cancel.cancel();
@@ -895,7 +913,9 @@ mod tests {
         pollster::block_on(send_ymodem(
             &mut serial,
             &mut console,
+            "u-boot.itb",
             &data,
+            Receiver::Spl,
             &mut |_| {},
             &mut |_| {},
             &mut |bytes| said.extend_from_slice(bytes),
@@ -904,5 +924,70 @@ mod tests {
         .expect("the batch follows the script");
         serial.assert_drained();
         assert_eq!(said, b"Loaded 1500 bytes\r\n");
+    }
+
+    /// A receiver that asked to begin with a `NAK` is sent blocks checked by the
+    /// original checksum, and a `NAK` after a block asks for it again.
+    #[test]
+    fn a_receiver_that_asked_with_a_nak_is_sent_summed_blocks() {
+        let data = vec![0x42u8; 200];
+        let first = xmodem::block_checked(Check::Sum, SMALL, 1, &data[..128]);
+        let second = xmodem::block_checked(Check::Sum, SMALL, 2, &data[128..]);
+        assert_eq!(first.len(), 132, "one check byte, not two");
+        let steps = vec![
+            SerialStep::ExpectTx(first),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(second.clone()),
+            SerialStep::Rx(vec![xmodem::NAK]),
+            SerialStep::ExpectTx(second),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Rx(vec![xmodem::ACK]),
+        ];
+        let mut serial = ScriptedSerial::new(steps);
+        let mut console = Console::new();
+        pollster::block_on(send_xmodem(
+            &mut serial,
+            &mut console,
+            &data,
+            Receiver::Command,
+            Check::Sum,
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("the send follows the script");
+        serial.assert_drained();
+    }
+
+    /// A YMODEM header carries the name the caller gives it, cut to fit block 0.
+    #[test]
+    fn a_ymodem_header_carries_the_name_it_was_given() {
+        let data = vec![0u8; 10];
+        let long = "k".repeat(xmodem::YMODEM_NAME_MAX + 40);
+        let steps = vec![
+            SerialStep::ExpectTx(xmodem::ymodem_header(
+                &"k".repeat(xmodem::YMODEM_NAME_MAX),
+                10,
+            )),
+            SerialStep::Rx(vec![xmodem::CAN]),
+        ];
+        let mut serial = ScriptedSerial::new(steps);
+        let mut console = Console::new();
+        let error = pollster::block_on(send_ymodem(
+            &mut serial,
+            &mut console,
+            &long,
+            &data,
+            Receiver::Command,
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("the receiver canceled after the header");
+        assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+        serial.assert_drained();
     }
 }

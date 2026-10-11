@@ -45,7 +45,7 @@
 use crate::codec::console::{Console, Pattern, text};
 use crate::codec::splhdr::Origin;
 use crate::console::{self, ConsoleSink, Patience};
-use crate::modem::{self, ModemSink};
+use crate::modem::{self, ModemSink, Receiver};
 use crate::progress::{Cancel, ProgressSink};
 use crate::recovery::{check_uboot, prepare_spl, send_to_rom};
 use crate::transport::Serial;
@@ -80,6 +80,9 @@ const RECEIVER_START: Patience = Patience {
     silent_reads: 10,
     max_bytes: 4096,
 };
+/// The file name the YMODEM header carries. U-Boot's receiver reads the length from
+/// the header and skips the name.
+const YMODEM_NAME: &str = "u-boot.itb";
 /// How long to wait for U-Boot to come up after the transfer. OpenSBI and U-Boot
 /// both print banners on the way.
 const UBOOT_START: Patience = Patience {
@@ -217,7 +220,9 @@ pub async fn uart_boot<S: Serial>(
     modem::send_ymodem(
         &mut *serial,
         &mut console,
+        YMODEM_NAME,
         request.uboot,
+        Receiver::Spl,
         progress,
         &mut *events,
         &mut *sink,
