@@ -27,7 +27,8 @@
 //! under it. [`console`] watches a serial console, and [`uboot`] drives a U-Boot
 //! prompt through it. That prompt is where a bootstrap that RAM-boots U-Boot hands
 //! off. The Rockchip maskrom bootstrap does so over USB, and the StarFive and
-//! MediaTek ones over the serial line.
+//! MediaTek ones over the serial line. [`terminal`] hands the same line to a
+//! person, as a terminal program does.
 //!
 //! [`fastboot`] drives an Android bootloader over USB. It reads no partition back,
 //! so it has no `FlashAgent` either. [`adb`] connects to recovery's sideload and
@@ -98,6 +99,7 @@ pub mod partition;
 pub mod progress;
 pub mod recovery;
 pub mod soc;
+pub mod terminal;
 pub mod transport;
 pub mod uboot;
 pub mod verbs;

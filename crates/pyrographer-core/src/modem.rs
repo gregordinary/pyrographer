@@ -1,11 +1,12 @@
 //! Sending a file over a serial line: the XMODEM and YMODEM senders.
 //!
 //! This module is the I/O half of [`codec::xmodem`](crate::codec::xmodem), which
-//! frames the blocks. It sends them and reads the receiver's answers. Two drivers
+//! frames the blocks. It sends them and reads the receiver's answers. Three drivers
 //! call it. [`recovery`](crate::recovery) sends files to the JH7110 ROM and to
 //! StarFive's recovery agent. [`bootstrap::starfive`] sends an SPL to the ROM, and
-//! then U-Boot to that SPL. A receiver a person started at a prompt, such as
-//! U-Boot's `loadx` or `loady`, is a [`Receiver::Command`].
+//! then U-Boot to that SPL. [`terminal`](crate::terminal) sends a file to a
+//! [`Receiver::Command`], one a person started at a prompt, such as U-Boot's
+//! `loadx` or `loady`.
 //!
 //! # Starting
 //!
