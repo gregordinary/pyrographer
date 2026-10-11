@@ -5,9 +5,15 @@
 //! power-on, whatever boot medium the board's straps select. A host that answers in
 //! time loads TF-A's BL2 into SRAM and runs it. A BL2 built for a RAM boot with
 //! UART download then takes the FIP, which holds BL31 and U-Boot, over the same
-//! line. U-Boot comes up in DRAM, and the board's storage is untouched. This is the
-//! counterpart of the StarFive RAM boot in [`starfive`](super::starfive), for a
-//! board whose BootROM speaks MediaTek's protocol rather than XMODEM.
+//! line. U-Boot comes up in DRAM, and pyrographer writes nothing to the board's
+//! storage. This is the counterpart of the StarFive RAM boot in
+//! [`starfive`](super::starfive), for a board whose BootROM speaks MediaTek's
+//! protocol rather than XMODEM.
+//!
+//! U-Boot itself can write. OpenWrt's eMMC build for the BPI-R3 saves its
+//! default environment to the eMMC when it finds none there, before it reads a
+//! key. Its boot delay is zero, so its first menu entry runs at once, and that
+//! entry saves the environment. **\[DOC\]**
 //!
 //! [`uart_boot`] carries out the whole of it, and leaves U-Boot stopped at its
 //! prompt, where [`uboot`](crate::uboot) takes over on the same port.
@@ -214,7 +220,7 @@ pub struct UartBootRequest<'a> {
 
 /// What a RAM boot would send, worked out before anything is.
 ///
-/// It needs no confirmation, because a RAM boot writes nothing. A front-end uses it
+/// It needs no confirmation, because pyrographer writes nothing. A front-end uses it
 /// to say what is about to be sent. Making it refuses a file that is not what it was
 /// given as, before the board is powered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,10 +1,9 @@
 //! The U-Boot driver: a bootloader prompt, driven over a serial line.
 //!
 //! Like [`recovery`](crate::recovery), this driver consumes a [`Serial`] transport
-//! directly, with no [`FlashAgent`](crate::agent::FlashAgent). A U-Boot prompt
-//! addresses no sectors, reports no geometry, and carries no partition table. The
-//! driver therefore offers no block interface, and a front-end has no block verbs
-//! to gray out for it.
+//! directly, with no [`FlashAgent`](crate::agent::FlashAgent). It types commands
+//! and reads what they print, and addresses no sectors itself. It therefore offers
+//! no block interface, and a front-end has no block verbs to gray out for it.
 //!
 //! # The RAM-boot flow
 //!
