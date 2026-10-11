@@ -4,15 +4,20 @@
 //! and ADB reaches no flash. So these commands are a group of their own rather
 //! than forms of the block verbs, as `recover` is for a StarFive board.
 
+use std::io::{IsTerminal, Write};
+
+use pyrographer_core::codec::android_image::{self, IDENTIFY_LEN};
 use pyrographer_core::codec::fastboot::Variables;
 use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
-use pyrographer_core::fastboot::{self, Fastboot, RebootTarget};
+use pyrographer_core::fastboot::{self, Fastboot, RebootTarget, UnlockPlan, UnlockVia};
+use pyrographer_core::image::{FileAt, ReadAt};
+use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::transport::UsbTransport;
 use pyrographer_core::{Error, verbs};
 
 use super::{
-    CliError, DeviceSelector, Run, connected, device_option, human_bytes, no_more, tapped,
-    wire_log_option,
+    CliError, DeviceSelector, ProgressRenderer, Run, connected, device_option, human_bytes,
+    no_more, tapped, wire_log_option,
 };
 
 /// Run a `fastboot` action.
@@ -24,14 +29,21 @@ pub(super) fn cmd_fastboot(mut args: pico_args::Arguments) -> Run {
         Some("info") => fastboot_info(args),
         Some("getvar") => fastboot_getvar(args),
         Some("reboot") => fastboot_reboot(args),
+        Some("boot") => fastboot_boot(args),
+        Some("unlock") => fastboot_unlock(args),
+        Some("set-active") => fastboot_set_active(args),
+        Some("cmd") => fastboot_cmd(args),
         Some(other) => Err(CliError::Usage(format!(
-            "unknown fastboot action '{other}'. The actions are info, getvar and reboot"
+            "unknown fastboot action '{other}'. The actions are {FASTBOOT_ACTIONS}"
         ))),
-        None => Err(CliError::Usage(
-            "fastboot needs an action: info, getvar or reboot".to_string(),
-        )),
+        None => Err(CliError::Usage(format!(
+            "fastboot needs an action: {FASTBOOT_ACTIONS}"
+        ))),
     }
 }
+
+/// Every `fastboot` action, for a usage message.
+const FASTBOOT_ACTIONS: &str = "info, getvar, reboot, boot, unlock, set-active and cmd";
 
 /// The Android device in `mode` to act on: the one named, or the only one there
 /// is.
@@ -166,6 +178,231 @@ fn fastboot_reboot(mut args: pico_args::Arguments) -> Run {
     Ok(())
 }
 
+/// `fastboot boot <image>`: stage a boot image and boot it from RAM, writing
+/// nothing.
+///
+/// It takes no confirmation, as `db` takes none, because nothing on the phone is
+/// changed. The file must be a boot image that fits one download, and that is
+/// checked before a byte is sent.
+fn fastboot_boot(mut args: pico_args::Arguments) -> Run {
+    let selector = device_option(&mut args)?;
+    let wire = wire_log_option(&mut args)?;
+    let path: String = args.free_from_str().map_err(|_| {
+        CliError::Usage("fastboot boot needs the image to boot, as in `boot recovery.img`".into())
+    })?;
+    no_more(args)?;
+
+    let mut image = FileAt::open(&path)?;
+    let size = image.size();
+    let kind = android_image::identify(&first_bytes(&mut image)?);
+
+    let device = choose_android(selector.as_ref(), Mode::Fastboot)?;
+    let transport = pollster::block_on(UsbTransport::open_android(&device))?;
+    tapped(transport, wire.as_deref(), |line| {
+        let mut fastboot = Fastboot::new(line);
+        let variables = pollster::block_on(fastboot.variables())?;
+        if let Some(why) = fastboot::boot_refusal(kind, size, &variables) {
+            return Err(Error::InvalidRequest(why).into());
+        }
+        println!(
+            "Booting {path} ({}) from RAM. Nothing is written to flash.",
+            human_bytes(size)
+        );
+        let mut progress = ProgressRenderer::new("Sending", "Sent");
+        progress.render(Progress::Started { total_bytes: size });
+        let mut done = 0;
+        pollster::block_on(fastboot.boot(
+            &mut image,
+            &mut |n| {
+                done += n;
+                progress.render(Progress::Advanced {
+                    done_bytes: done,
+                    total_bytes: size,
+                });
+            },
+            &Cancel::new(),
+        ))?;
+        progress.render(Progress::Finished { done_bytes: done });
+        Ok(())
+    })?;
+    println!("The device is booting the image.");
+    Ok(())
+}
+
+/// The first bytes of an image, for what kind of file it is.
+fn first_bytes(image: &mut FileAt) -> std::result::Result<Vec<u8>, CliError> {
+    let mut first = vec![0u8; (image.size() as usize).min(IDENTIFY_LEN)];
+    pollster::block_on(image.read_at(0, &mut first))?;
+    Ok(first)
+}
+
+/// `fastboot unlock --via flashing|oem`: unlock the bootloader, which erases the
+/// phone.
+///
+/// The plan is printed first: the exact command, what the phone says about its
+/// lock now, and the warning. Then the device's coordinate is typed back. A
+/// keystroke agrees to whatever is on the screen, and typing the coordinate agrees
+/// to one phone. `--yes` answers the question only with `--device` beside it,
+/// which names the phone by another route.
+fn fastboot_unlock(mut args: pico_args::Arguments) -> Run {
+    let selector = device_option(&mut args)?;
+    let wire = wire_log_option(&mut args)?;
+    let yes = args.contains("--yes");
+    let dry_run = args.contains("--dry-run");
+    let via: Option<String> = args
+        .opt_value_from_str("--via")
+        .map_err(|e| CliError::Usage(format!("--via takes flashing or oem: {e}")))?;
+    no_more(args)?;
+    let via = match via.as_deref() {
+        Some(name) => UnlockVia::parse(name).ok_or_else(|| {
+            CliError::Usage(format!(
+                "--via takes flashing or oem, and '{name}' is neither"
+            ))
+        })?,
+        None => {
+            return Err(CliError::Usage(
+                "fastboot unlock needs --via flashing or --via oem. Phones differ in which they \
+                 take, and pyrographer never tries one after the other, because a second command \
+                 after a refusal is a second destructive act"
+                    .to_string(),
+            ));
+        }
+    };
+    if yes && selector.is_none() {
+        return Err(CliError::Usage(
+            "--yes answers an unlock only with --device naming the phone".to_string(),
+        ));
+    }
+
+    let device = choose_android(selector.as_ref(), Mode::Fastboot)?;
+    let transport = pollster::block_on(UsbTransport::open_android(&device))?;
+    tapped(transport, wire.as_deref(), |line| {
+        let mut fastboot = Fastboot::new(line);
+        let plan = pollster::block_on(fastboot.plan_unlock(via))?;
+        print!("{}", render_unlock_plan(&device, &plan));
+        if let Some(why) = fastboot::unlock_refusal(&plan) {
+            return Err(Error::InvalidRequest(why).into());
+        }
+        if dry_run {
+            return Ok(());
+        }
+        if !typed_coordinate(yes, &coordinate(&device))? {
+            println!("Nothing was sent.");
+            return Ok(());
+        }
+        println!(
+            "Sent `{}`. Answer the phone's own question on its screen.",
+            plan.command()
+        );
+        pollster::block_on(fastboot.unlock(plan.confirm(), &mut |line| println!("{line}")))?;
+        println!("The bootloader is unlocked, and the phone erases its data.");
+        Ok(())
+    })
+}
+
+/// The plan an unlock prints before it asks for agreement.
+fn render_unlock_plan(device: &DeviceInfo, plan: &UnlockPlan) -> String {
+    let unlocked = match plan.variables.unlocked() {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => fastboot::NOT_REPORTED,
+    };
+    let mut out = format!(
+        "Device:       {:04x}:{:04x}  {} ({})\n",
+        device.vendor_id,
+        device.product_id,
+        coordinate(device),
+        device.mode.name()
+    );
+    out.push_str(&format!(
+        "Product:      {}\n",
+        plan.variables.product().unwrap_or(fastboot::NOT_REPORTED)
+    ));
+    out.push_str(&format!(
+        "Serial:       {}\n",
+        plan.variables.serial().unwrap_or(fastboot::NOT_REPORTED)
+    ));
+    out.push_str(&format!("Unlocked now: {unlocked}\n"));
+    out.push_str(&format!("Sends:        {}\n", plan.command()));
+    out.push_str(&format!("\n{}\n\n", fastboot::UNLOCK_WARNING));
+    out
+}
+
+/// A device's coordinate, as `--device` takes it and as a confirmation is typed.
+fn coordinate(device: &DeviceInfo) -> String {
+    format!("{}:{}", device.bus_id, device.device_address)
+}
+
+/// Ask for `expected` to be typed back, unless `yes` already answered.
+fn typed_coordinate(yes: bool, expected: &str) -> std::result::Result<bool, CliError> {
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(CliError::Usage(
+            "an unlock erases the phone and needs confirmation, but no terminal is attached. \
+             Pass --device and --yes to confirm it, or --dry-run to print the plan only"
+                .to_string(),
+        ));
+    }
+    eprint!("Type the device ({expected}) to unlock it, or anything else to stop: ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| Error::Io(format!("cannot read the answer: {e}")))?;
+    Ok(answer.trim() == expected)
+}
+
+/// `fastboot set-active <slot>`: make a slot the one the device boots.
+fn fastboot_set_active(mut args: pico_args::Arguments) -> Run {
+    let selector = device_option(&mut args)?;
+    let wire = wire_log_option(&mut args)?;
+    let slot: String = args.free_from_str().map_err(|_| {
+        CliError::Usage("fastboot set-active needs a slot, as in `set-active b`".into())
+    })?;
+    no_more(args)?;
+
+    let device = choose_android(selector.as_ref(), Mode::Fastboot)?;
+    let transport = pollster::block_on(UsbTransport::open_android(&device))?;
+    tapped(transport, wire.as_deref(), |line| {
+        let mut fastboot = Fastboot::new(line);
+        Ok(pollster::block_on(fastboot.set_active(&slot))?)
+    })?;
+    println!("Slot {slot} is active.");
+    Ok(())
+}
+
+/// `fastboot cmd <text>`: one command, sent as it is, with no plan and no gate.
+///
+/// It reaches every command the planned actions gate or refuse, and the help
+/// says so. The device's lines are printed as they arrive, and then the answer.
+fn fastboot_cmd(mut args: pico_args::Arguments) -> Run {
+    let selector = device_option(&mut args)?;
+    let wire = wire_log_option(&mut args)?;
+    let text: String = args.free_from_str().map_err(|_| {
+        CliError::Usage(
+            "fastboot cmd needs the command, quoted, as in `cmd \"oem device-info\"`".into(),
+        )
+    })?;
+    no_more(args)?;
+
+    let device = choose_android(selector.as_ref(), Mode::Fastboot)?;
+    let transport = pollster::block_on(UsbTransport::open_android(&device))?;
+    let answer = tapped(transport, wire.as_deref(), |line| {
+        let mut fastboot = Fastboot::new(line);
+        Ok(pollster::block_on(fastboot.run(
+            &text,
+            fastboot::SLOW_REPLY,
+            &mut |line| println!("{line}"),
+        ))?)
+    })?;
+    if !answer.is_empty() {
+        println!("{answer}");
+    }
+    Ok(())
+}
+
 /// What a device's variables say, laid out for a person deciding what to do with
 /// the device.
 ///
@@ -291,5 +528,24 @@ mod tests {
 
         let single = Variables::from_lines(["slot-count: 0"]);
         assert!(render_variables(&phone(), &single).contains("Slots:        none"));
+    }
+
+    /// The unlock plan names the command, the lock state found, and the warning.
+    #[test]
+    fn the_unlock_plan_says_what_it_sends_and_what_it_erases() {
+        let plan = UnlockPlan {
+            via: UnlockVia::Oem,
+            variables: Variables::from_lines(["product: dumpling", "unlocked: no"]),
+        };
+        let shown = render_unlock_plan(&phone(), &plan);
+        assert!(
+            shown.contains("Device:       18d1:4ee0  003:21 (fastboot)"),
+            "{shown}"
+        );
+        assert!(shown.contains("Product:      dumpling"), "{shown}");
+        assert!(shown.contains("Serial:       not reported"), "{shown}");
+        assert!(shown.contains("Unlocked now: no"), "{shown}");
+        assert!(shown.contains("Sends:        oem unlock"), "{shown}");
+        assert!(shown.contains(fastboot::UNLOCK_WARNING), "{shown}");
     }
 }

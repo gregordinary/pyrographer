@@ -20,7 +20,11 @@
 
 use std::time::Duration;
 
+use crate::codec::android_image::ImageKind;
 use crate::codec::fastboot::{self, MAX_REPLY_LEN, Reply, Variables};
+use crate::codec::sparse::Piece;
+use crate::image::ReadAt;
+use crate::progress::Cancel;
 use crate::transport::{BULK_DEADLINE, Transport};
 use crate::{Error, Result};
 
@@ -40,6 +44,138 @@ pub const SLOW_REPLY: Duration = Duration::from_secs(10 * 60);
 
 /// Where the `INFO` and `TEXT` lines a device sends are handed, as they arrive.
 pub type MessageSink<'a> = &'a mut dyn FnMut(&str);
+
+/// Where a data phase reports the bytes it has just sent, for a caller tallying
+/// progress across several downloads.
+pub type SentSink<'a> = &'a mut dyn FnMut(u64);
+
+/// How many bytes one bulk write carries in a data phase.
+///
+/// LineageOS's fastboot.js sends 16 KiB at a time **\[COMMUNITY\]**. A device
+/// counts the bytes whatever the size of each write **\[DOC\]**, so a size small
+/// enough for the oldest bootloader costs only transfers.
+pub const DATA_WRITE: usize = 16 * 1024;
+
+/// How many bytes of an image are read and sent between two checks for a cancel.
+const DATA_WINDOW: usize = 1 << 20;
+
+/// What a person is told before an unlock, on every front-end.
+///
+/// The erase is **\[DOC\]**: an unlock wipes the user data partition. The phone's
+/// own confirmation is **\[COMMUNITY\]**.
+pub const UNLOCK_WARNING: &str = "Unlocking erases everything on the phone: every app, account, \
+     photo and file. The phone also asks on its own screen, usually answered with its volume and \
+     power keys. A phone that was never set to allow unlocking refuses.";
+
+/// Which command unlocks a bootloader.
+///
+/// Phones differ, and neither command is tried after the other fails. A second
+/// command sent after a refusal is a second destructive act the person did not
+/// agree to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockVia {
+    /// `flashing unlock`, the command current bootloaders take **\[DOC\]**.
+    Flashing,
+    /// `oem unlock`, the older command. A Nexus 5 and a OnePlus 5T take it
+    /// **\[COMMUNITY\]**.
+    Oem,
+}
+
+impl UnlockVia {
+    /// Both spellings, in the order a front-end offers them.
+    pub const ALL: [UnlockVia; 2] = [UnlockVia::Flashing, UnlockVia::Oem];
+
+    /// The command this spelling sends.
+    pub fn command(self) -> &'static str {
+        match self {
+            UnlockVia::Flashing => "flashing unlock",
+            UnlockVia::Oem => "oem unlock",
+        }
+    }
+
+    /// The spelling's name, as the CLI takes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            UnlockVia::Flashing => "flashing",
+            UnlockVia::Oem => "oem",
+        }
+    }
+
+    /// The spelling a name means, or `None`.
+    pub fn parse(name: &str) -> Option<UnlockVia> {
+        UnlockVia::ALL.into_iter().find(|via| via.name() == name)
+    }
+}
+
+/// What an unlock would send, and what the device says about itself now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlockPlan {
+    /// Which command is sent.
+    pub via: UnlockVia,
+    /// The variables the device reported when the plan was made.
+    pub variables: Variables,
+}
+
+impl UnlockPlan {
+    /// The exact command the unlock sends.
+    pub fn command(&self) -> &'static str {
+        self.via.command()
+    }
+
+    /// Agree to this plan. The only way to make a [`ConfirmedUnlock`].
+    pub fn confirm(self) -> ConfirmedUnlock {
+        ConfirmedUnlock(self)
+    }
+}
+
+/// An [`UnlockPlan`] a person has agreed to, and the only thing
+/// [`Fastboot::unlock`] takes.
+// Not `Clone`: one confirmation, one unlock.
+#[derive(Debug)]
+pub struct ConfirmedUnlock(UnlockPlan);
+
+impl ConfirmedUnlock {
+    /// The plan that was agreed to.
+    pub fn plan(&self) -> &UnlockPlan {
+        &self.0
+    }
+}
+
+/// Why this unlock would be refused, or `None`.
+///
+/// A bootloader that reports itself unlocked already has nothing to unlock. The
+/// command would still erase the phone on some bootloaders **\[COMMUNITY\]**.
+pub fn unlock_refusal(plan: &UnlockPlan) -> Option<String> {
+    (plan.variables.unlocked() == Some(true)).then(|| {
+        "the bootloader reports that it is unlocked already, so there is nothing to unlock".into()
+    })
+}
+
+/// Why booting this file from RAM would be refused, or `None`.
+///
+/// Only a boot image boots. A file larger than the device says it can stage is
+/// refused too, because `boot` takes one download and cannot be split.
+pub fn boot_refusal(kind: ImageKind, size: u64, variables: &Variables) -> Option<String> {
+    if kind != ImageKind::Boot {
+        return Some(format!(
+            "this file is {}, and only a boot image boots from RAM",
+            kind.name()
+        ));
+    }
+    match variables.max_download_size() {
+        Some(limit) if size > limit => Some(format!(
+            "this image is {size} bytes, and the device stages at most {limit} in one download. \
+             A boot from RAM cannot be split"
+        )),
+        _ => None,
+    }
+}
+
+/// Whether a slot name is one a device can be told to make active: one lower-case
+/// letter, as `a` and `b` are.
+pub fn is_slot_name(slot: &str) -> bool {
+    slot.len() == 1 && slot.bytes().all(|byte| byte.is_ascii_lowercase())
+}
 
 /// The variables asked one at a time when a device does not answer
 /// `getvar:all`. They are the ones a plan reads.
@@ -268,20 +404,203 @@ impl<T: Transport> Fastboot<T> {
         self.ready()?;
         let packet = fastboot::command(target.command())?;
         self.send(&packet).await?;
-        match self.reply(QUICK_REPLY, &mut |_| {}).await {
+        self.left_or_answered(target.command(), QUICK_REPLY, &mut |_| {})
+            .await
+    }
+
+    /// Stage `pieces` on the device in one data phase.
+    ///
+    /// `download:` announces the length, and the device answers `DATA` with the
+    /// length it will take, or `FAIL` when it cannot. The pieces then go out in
+    /// writes of [`DATA_WRITE`], read from `image` a window at a time, and the
+    /// device ends the phase with `OKAY`. Each window's bytes go to `sent`.
+    ///
+    /// A cancel is honored before the first byte goes out. One that arrives during
+    /// the phase stops it at the next window. The device is then left waiting for
+    /// bytes, so the conversation is over.
+    pub async fn download(
+        &mut self,
+        image: &mut dyn ReadAt,
+        pieces: &[Piece],
+        sent: SentSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        if cancel.is_canceled() {
+            return Err(Error::Canceled);
+        }
+        let len: u64 = pieces.iter().map(Piece::len).sum();
+        let announce = fastboot::download(len)?;
+        let announced = String::from_utf8_lossy(&announce).into_owned();
+        self.ready()?;
+        self.send(&announce).await?;
+        match self.reply(QUICK_REPLY, &mut |_| {}).await? {
+            Reply::Data(taken) if u64::from(taken) == len => {}
+            Reply::Data(taken) => {
+                self.desynchronized = true;
+                return Err(Error::Protocol(format!(
+                    "the device answered a {len}-byte download with a {taken}-byte data phase"
+                )));
+            }
+            Reply::Fail(reason) => {
+                return Err(Error::DeviceRefused {
+                    command: announced,
+                    reason,
+                });
+            }
+            other => {
+                self.desynchronized = true;
+                return Err(Error::Protocol(format!(
+                    "the device answered `{announced}` with {other:?}, where a data phase belongs"
+                )));
+            }
+        }
+
+        let mut window = Vec::with_capacity(DATA_WINDOW);
+        for piece in pieces {
+            let mut at = 0u64;
+            while at < piece.len() {
+                if cancel.is_canceled() {
+                    self.desynchronized = true;
+                    return Err(Error::Canceled);
+                }
+                let take = (piece.len() - at).min(DATA_WINDOW as u64) as usize;
+                window.clear();
+                window.resize(take, 0);
+                match piece {
+                    Piece::Bytes(bytes) => {
+                        window.copy_from_slice(&bytes[at as usize..at as usize + take])
+                    }
+                    Piece::Source { offset, .. } => {
+                        image
+                            .read_at(offset + at, &mut window)
+                            .await
+                            .inspect_err(|_| self.desynchronized = true)?;
+                    }
+                    Piece::Zeros(_) => {}
+                }
+                for part in window.chunks(DATA_WRITE) {
+                    self.send(part).await?;
+                }
+                at += take as u64;
+                sent(take as u64);
+            }
+        }
+
+        match self.reply(QUICK_REPLY, &mut |_| {}).await? {
+            Reply::Okay(_) => Ok(()),
+            Reply::Fail(reason) => Err(Error::DeviceRefused {
+                command: announced,
+                reason,
+            }),
+            other => {
+                self.desynchronized = true;
+                Err(Error::Protocol(format!(
+                    "the device ended a data phase with {other:?}"
+                )))
+            }
+        }
+    }
+
+    /// Stage a boot image and boot it from RAM. Nothing is written to flash.
+    ///
+    /// The caller checks the file with [`boot_refusal`] first. A device can leave
+    /// the bus as it boots, before its `OKAY` arrives, and that is a boot.
+    pub async fn boot(
+        &mut self,
+        image: &mut dyn ReadAt,
+        sent: SentSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let pieces = [Piece::Source {
+            offset: 0,
+            len: image.size(),
+        }];
+        self.download(image, &pieces, sent, cancel).await?;
+        self.ready()?;
+        self.send(&fastboot::command("boot")?).await?;
+        self.left_or_answered("boot", QUICK_REPLY, &mut |_| {})
+            .await
+    }
+
+    /// Make `slot` the active one.
+    pub async fn set_active(&mut self, slot: &str) -> Result<()> {
+        if !is_slot_name(slot) {
+            return Err(Error::InvalidRequest(format!(
+                "`{slot}` is not a slot. A slot is one letter, as in a or b"
+            )));
+        }
+        self.run(&format!("set_active:{slot}"), QUICK_REPLY, &mut |_| {})
+            .await
+            .map(|_| ())
+    }
+
+    /// Read what an unlock needs to say before a person agrees to it.
+    pub async fn plan_unlock(&mut self, via: UnlockVia) -> Result<UnlockPlan> {
+        Ok(UnlockPlan {
+            via,
+            variables: self.variables().await?,
+        })
+    }
+
+    /// Unlock the bootloader, as a person agreed to. **The phone erases its user
+    /// data as it unlocks.**
+    ///
+    /// The phone asks on its own screen first, so the reply is waited for as long
+    /// as [`SLOW_REPLY`]. A phone that leaves the bus once it has its answer, to
+    /// erase and reboot, has unlocked. A refusal carries the phone's own reason.
+    pub async fn unlock(
+        &mut self,
+        confirmed: ConfirmedUnlock,
+        messages: MessageSink<'_>,
+    ) -> Result<()> {
+        let plan = confirmed.0;
+        if let Some(why) = unlock_refusal(&plan) {
+            return Err(Error::InvalidRequest(why));
+        }
+        self.ready()?;
+        self.send(&fastboot::command(plan.command())?).await?;
+        match self.reply(SLOW_REPLY, messages).await {
             Ok(Reply::Okay(_)) => Ok(()),
             Ok(Reply::Fail(reason)) => Err(Error::DeviceRefused {
-                command: target.command().to_string(),
+                command: plan.command().to_string(),
                 reason,
             }),
             Ok(other) => {
                 self.desynchronized = true;
                 Err(Error::Protocol(format!(
                     "the device answered `{}` with {other:?}",
-                    target.command()
+                    plan.command()
                 )))
             }
-            // The device left as it was told to. Nothing more is sent to it.
+            Err(Error::Disconnected) => {
+                self.desynchronized = true;
+                Ok(())
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Read the reply to a command that can end with the device leaving the bus,
+    /// as a reboot and a boot do. Leaving, or falling silent, is the device doing
+    /// what it was told.
+    async fn left_or_answered(
+        &mut self,
+        command: &str,
+        wait: Duration,
+        messages: MessageSink<'_>,
+    ) -> Result<()> {
+        match self.reply(wait, messages).await {
+            Ok(Reply::Okay(_)) => Ok(()),
+            Ok(Reply::Fail(reason)) => Err(Error::DeviceRefused {
+                command: command.to_string(),
+                reason,
+            }),
+            Ok(other) => {
+                self.desynchronized = true;
+                Err(Error::Protocol(format!(
+                    "the device answered `{command}` with {other:?}"
+                )))
+            }
             Err(Error::Disconnected | Error::Timeout { .. }) => {
                 self.desynchronized = true;
                 Ok(())
@@ -602,5 +921,244 @@ mod tests {
 
         let single = summary(&Variables::from_lines(["slot-count: 0"]));
         assert!(single.contains(&("Slots", "none".to_string())));
+    }
+
+    /// A data phase sends each piece as the device was told it would: the
+    /// announcement, the device's DATA, the bytes, and the OKAY that ends it.
+    #[test]
+    fn a_download_sends_its_pieces_in_one_data_phase() {
+        let mut image: Vec<u8> = (0..8).collect();
+        let pieces = [
+            Piece::Bytes(vec![0xaa; 4]),
+            Piece::Source { offset: 2, len: 4 },
+            Piece::Zeros(3),
+        ];
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("download:0000000b"),
+            reply("DATA0000000b"),
+            Step::ExpectWrite(vec![0xaa; 4]),
+            Step::ExpectWrite(vec![2, 3, 4, 5]),
+            Step::ExpectWrite(vec![0; 3]),
+            reply("OKAY"),
+        ]));
+        let mut total = 0;
+        pollster::block_on(device.download(
+            &mut image,
+            &pieces,
+            &mut |n| total += n,
+            &Cancel::new(),
+        ))
+        .unwrap();
+        assert_eq!(total, 11);
+        device.into_transport().assert_drained();
+    }
+
+    /// A piece larger than one write goes out in writes of [`DATA_WRITE`].
+    #[test]
+    fn a_large_piece_goes_out_in_writes_the_oldest_bootloader_takes() {
+        let len = DATA_WRITE * 2 + 100;
+        let mut image: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let mut steps = vec![
+            write(&format!("download:{len:08x}")),
+            reply(&format!("DATA{len:08x}")),
+        ];
+        for part in image.chunks(DATA_WRITE) {
+            steps.push(Step::ExpectWrite(part.to_vec()));
+        }
+        steps.push(reply("OKAY"));
+        let mut device = Fastboot::new(ScriptedTransport::new(steps));
+        let pieces = [Piece::Source {
+            offset: 0,
+            len: len as u64,
+        }];
+        pollster::block_on(device.download(&mut image, &pieces, &mut |_| {}, &Cancel::new()))
+            .unwrap();
+        device.into_transport().assert_drained();
+    }
+
+    #[test]
+    fn a_device_that_will_not_stage_the_download_refuses_it() {
+        let mut image = vec![0u8; 16];
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("download:00000010"),
+            reply("FAILdata too large"),
+        ]));
+        let pieces = [Piece::Source { offset: 0, len: 16 }];
+        let result =
+            pollster::block_on(device.download(&mut image, &pieces, &mut |_| {}, &Cancel::new()));
+        assert!(
+            matches!(result, Err(Error::DeviceRefused { .. })),
+            "{result:?}"
+        );
+        assert!(!device.is_desynchronized());
+    }
+
+    /// A device that would take a different length than was announced has
+    /// misread the announcement, and nothing is sent.
+    #[test]
+    fn a_data_phase_of_another_length_ends_the_conversation() {
+        let mut image = vec![0u8; 16];
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("download:00000010"),
+            reply("DATA00000008"),
+        ]));
+        let pieces = [Piece::Source { offset: 0, len: 16 }];
+        let result =
+            pollster::block_on(device.download(&mut image, &pieces, &mut |_| {}, &Cancel::new()));
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+        assert!(device.is_desynchronized());
+    }
+
+    #[test]
+    fn a_download_canceled_before_it_starts_sends_nothing() {
+        let mut image = vec![0u8; 16];
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![]));
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let pieces = [Piece::Source { offset: 0, len: 16 }];
+        let result = pollster::block_on(device.download(&mut image, &pieces, &mut |_| {}, &cancel));
+        assert!(matches!(result, Err(Error::Canceled)));
+        assert!(!device.is_desynchronized());
+        device.into_transport().assert_drained();
+    }
+
+    /// A RAM boot stages the image and boots it, and a device that leaves as it
+    /// boots has booted.
+    #[test]
+    fn a_boot_stages_the_image_and_boots_it() {
+        let mut image = b"ANDROID!kernel".to_vec();
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("download:0000000e"),
+            reply("DATA0000000e"),
+            Step::ExpectWrite(image.clone()),
+            reply("OKAY"),
+            write("boot"),
+            Step::Disconnect,
+        ]));
+        pollster::block_on(device.boot(&mut image, &mut |_| {}, &Cancel::new())).unwrap();
+        device.into_transport().assert_drained();
+    }
+
+    #[test]
+    fn only_a_boot_image_that_fits_one_download_boots() {
+        let fits = Variables::from_lines(["max-download-size: 0x1000"]);
+        assert!(boot_refusal(ImageKind::Boot, 0x1000, &fits).is_none());
+        assert!(boot_refusal(ImageKind::Boot, 0x1001, &fits).is_some());
+        assert!(boot_refusal(ImageKind::Zip, 10, &fits).is_some());
+        assert!(boot_refusal(ImageKind::Unrecognized, 10, &fits).is_some());
+        let silent = Variables::default();
+        assert!(boot_refusal(ImageKind::Boot, 1 << 40, &silent).is_none());
+    }
+
+    #[test]
+    fn a_slot_is_made_active_by_its_letter() {
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("set_active:b"),
+            reply("OKAY"),
+        ]));
+        pollster::block_on(device.set_active("b")).unwrap();
+        device.into_transport().assert_drained();
+
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![]));
+        for bad in ["", "ab", "B", "_b", "1"] {
+            assert!(matches!(
+                pollster::block_on(device.set_active(bad)),
+                Err(Error::InvalidRequest(_))
+            ));
+        }
+        device.into_transport().assert_drained();
+    }
+
+    fn unlock_plan(via: UnlockVia, unlocked: &str) -> UnlockPlan {
+        UnlockPlan {
+            via,
+            variables: Variables::from_lines([unlocked]),
+        }
+    }
+
+    /// The unlock sends the spelling the plan names, waits as long as a person
+    /// takes at the phone, and hands the phone's lines to the sink.
+    #[test]
+    fn an_unlock_sends_the_spelling_agreed_to() {
+        for via in UnlockVia::ALL {
+            let mut device = Fastboot::new(ScriptedTransport::new(vec![
+                write(via.command()),
+                reply("INFOWaiting for confirmation on the device"),
+                reply("OKAY"),
+            ]));
+            let mut seen = Vec::new();
+            let plan = unlock_plan(via, "unlocked: no");
+            pollster::block_on(
+                device.unlock(plan.confirm(), &mut |line| seen.push(line.to_string())),
+            )
+            .unwrap();
+            assert_eq!(seen, vec!["Waiting for confirmation on the device"]);
+            device.into_transport().assert_drained();
+            assert_eq!(UnlockVia::parse(via.name()), Some(via));
+        }
+    }
+
+    #[test]
+    fn an_unlock_waits_the_slow_deadline() {
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("flashing unlock"),
+            Step::Timeout,
+        ]));
+        let plan = unlock_plan(UnlockVia::Flashing, "unlocked: no");
+        match pollster::block_on(device.unlock(plan.confirm(), &mut |_| {})) {
+            Err(Error::Timeout { waited, .. }) => assert_eq!(waited, SLOW_REPLY),
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    /// A bootloader already unlocked is not sent the command at all.
+    #[test]
+    fn an_unlocked_bootloader_is_not_unlocked_again() {
+        let plan = unlock_plan(UnlockVia::Oem, "unlocked: yes");
+        assert!(unlock_refusal(&plan).is_some());
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![]));
+        assert!(matches!(
+            pollster::block_on(device.unlock(plan.confirm(), &mut |_| {})),
+            Err(Error::InvalidRequest(_))
+        ));
+        device.into_transport().assert_drained();
+    }
+
+    #[test]
+    fn a_phone_that_leaves_to_erase_has_unlocked_and_one_that_refuses_says_why() {
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("oem unlock"),
+            Step::Disconnect,
+        ]));
+        let plan = unlock_plan(UnlockVia::Oem, "unlocked: no");
+        pollster::block_on(device.unlock(plan.confirm(), &mut |_| {})).unwrap();
+
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("flashing unlock"),
+            reply("FAILflashing unlock is not allowed"),
+        ]));
+        let plan = unlock_plan(UnlockVia::Flashing, "unlocked: no");
+        match pollster::block_on(device.unlock(plan.confirm(), &mut |_| {})) {
+            Err(Error::DeviceRefused { reason, .. }) => {
+                assert_eq!(reason, "flashing unlock is not allowed")
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+    }
+
+    /// The plan reads the device first, so it can show the lock state it found.
+    #[test]
+    fn an_unlock_plan_reads_the_device_first() {
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("getvar:all"),
+            reply("INFOunlocked: no"),
+            reply("INFOproduct: dumpling"),
+            reply("OKAY"),
+        ]));
+        let plan = pollster::block_on(device.plan_unlock(UnlockVia::Oem)).unwrap();
+        assert_eq!(plan.command(), "oem unlock");
+        assert_eq!(plan.variables.unlocked(), Some(false));
+        assert_eq!(plan.variables.product(), Some("dumpling"));
+        assert!(unlock_refusal(&plan).is_none());
     }
 }

@@ -106,6 +106,11 @@ COMMANDS:
     fastboot getvar <name>        Read one fastboot variable
     fastboot reboot [<target>]    Reboot an Android device from fastboot to its
                                   system, the bootloader, fastbootd or recovery
+    fastboot boot <image>         Boot a boot image from RAM, writing nothing
+    fastboot unlock --via <cmd>   Unlock the bootloader, which erases the phone
+                                  (needs a typed confirmation)
+    fastboot set-active <slot>    Make a slot the one the device boots
+    fastboot cmd <text>           Send one fastboot command, ungated
                                   (see FASTBOOT OPTIONS)
     help                          Show this help
 
@@ -358,9 +363,30 @@ FASTBOOT OPTIONS (an Android device in fastboot):
     --wire-log <file>             Write every command and reply to <file>, stamped,
                                   in hex and ASCII
 
+    --via flashing|oem            For unlock: the command the phone takes.
+                                  flashing sends `flashing unlock`, which current
+                                  bootloaders take. oem sends `oem unlock`, which
+                                  older ones take. Required: pyrographer never
+                                  tries one after the other.
+    --yes                         For unlock: confirm without typing the device
+                                  back. Taken only with --device.
+    --dry-run                     For unlock: print the plan and stop.
+
     reboot takes system (the default), bootloader, fastboot or recovery. fastboot
     is fastbootd, the fastboot in Android's userspace. A bootloader that does not
     know a target refuses it, and says so.
+
+    boot takes a boot image (it begins `ANDROID!`) that fits one download, and
+    runs it without writing flash. Most bootloaders refuse it while locked.
+
+    unlock erases everything on the phone. It prints the exact command, the lock
+    state the phone reports, and a warning, then asks for the device to be typed
+    back. The phone asks on its own screen as well. Locking is not offered.
+
+    cmd sends one command as it is, such as `cmd \"oem unlock <code>\"` for a
+    maker's unlock code. Warning: this is ungated. It reaches every command the
+    actions above gate or leave out, locking included, with no plan and no
+    confirmation.
 
     An Android device has no flash agent: fastboot reads no partition back. The
     block verbs refuse a phone, and the fastboot commands drive it.

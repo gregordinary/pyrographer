@@ -65,7 +65,8 @@
 //! [`fastboot`] is the fastboot wire: command packets, the five reply prefixes, and
 //! the variables a device lists for `getvar:all`. [`sparse`] is the Android sparse
 //! image: its chunks indexed, its expanded runs, and its split into downloads that
-//! fit a device's limit.
+//! fit a device's limit. [`android_image`] reads what an image file is from its
+//! first bytes, and which partitions it belongs in.
 //!
 //! # Console
 //!
@@ -86,6 +87,7 @@
 //! have polynomials one bit apart, and two CRC-16s differ only in their seed.
 //! [`sha256`] is the hash an ID block's header names its images by.
 
+pub mod android_image;
 pub mod bot;
 pub mod console;
 pub mod crc;
