@@ -44,6 +44,7 @@ use pyrographer_core::{Error, Result, verbs};
 
 mod android;
 mod term;
+mod tftp;
 
 const HELP: &str = "\
 pyrographer - flashing and recovery for embedded devices
@@ -104,6 +105,12 @@ COMMANDS:
                                   OPTIONS)
     term --port <path>            Type at a serial console yourself, as a
                                   terminal program does (see TERM OPTIONS)
+    tftp push <file>              Send a file to a board's TFTP server, or load
+                                  it through a U-Boot prompt (see TFTP OPTIONS)
+    tftp serve <file>             Serve one file to the board that asks for it
+                                  by name (see TFTP OPTIONS)
+    tftp receive <file>           Take one file a board writes by TFTP (see
+                                  TFTP OPTIONS)
     fastboot info                 Read every variable an Android device in
                                   fastboot lists, and lay out its partitions
     fastboot getvar <name>        Read one fastboot variable
@@ -387,6 +394,48 @@ TERM OPTIONS (type at a serial console):
     /dev/serial/by-id name where it has one. On Windows, term reads a line at a
     time and Enter sends it. A line that starts with Ctrl-] is a command there.
 
+TFTP OPTIONS (a board's network port):
+    --to <address>[:<port>]       For push: the board's TFTP server, on port 69
+                                  unless a port is named
+    --port <path>                 For push: a U-Boot prompt on this serial port
+                                  instead. push types tftpsrv at it, sends the
+                                  file, and checks what landed with U-Boot's
+                                  crc32. Nothing is written to the board's
+                                  storage, so it asks no confirmation. --to then
+                                  sets U-Boot's ipaddr for this session, and
+                                  --baud, --prompt, --reads and --wire-log work
+                                  as they do for uboot.
+    --addr <hex>                  For push with --port: where U-Boot loads the
+                                  file (default its loadaddr)
+    --as <name>                   For push and serve: the name the board is told
+                                  or asks for (default the file's own name)
+    --wait <seconds>              For push with no console: how long to keep
+                                  asking for the server (default 30)
+    --bind <address>[:<port>]     For serve and receive: where to listen
+                                  (default 0.0.0.0:69)
+    --name <name>                 For receive: the name the board writes. Only
+                                  that name is taken.
+    --force                       For receive: overwrite the output file
+    --yes                         For push with no console, and serve: confirm
+                                  without asking
+    --dry-run                     For push with no console, and serve: print the
+                                  plan and stop
+    --verbose                     Print each block, acknowledgment and silence
+
+    A push or a serve with no console reaches a board's recovery mode, which can
+    write what it receives. Each shows a plan and asks first. Warning: neither
+    is read back. TFTP carries no checksum the board checks, and with no console
+    nothing can ask the board what it received.
+
+    serve answers only its one name, refuses every other request, and prints
+    each name a board asks for. It ends after one complete transfer. receive
+    takes the first write of its name.
+
+    serve and receive listen on port 69. On Linux that needs root, or this
+    capability on the program, granted again after each install:
+    sudo setcap cap_net_bind_service=+ep \"$(command -v pyrographer)\"
+    A push needs no privilege.
+
 FASTBOOT OPTIONS (an Android device in fastboot):
     --device <bus>:<address>      Which device, as `list` prints it. Needed only
                                   when more than one is in fastboot.
@@ -644,6 +693,7 @@ fn run() -> Run {
         Some("console") => cmd_console(args),
         Some("uboot") => cmd_uboot(args),
         Some("term") => term::cmd_term(args),
+        Some("tftp") => tftp::cmd_tftp(args),
         Some("fastboot") => android::cmd_fastboot(args),
         Some("sideload") => android::cmd_sideload(args),
         Some("help") => {
