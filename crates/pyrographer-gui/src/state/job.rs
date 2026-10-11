@@ -445,6 +445,9 @@ pub enum Report {
     /// The dry run's answer for a firmware package or an ID block: every run the
     /// write lays down. This is the screen a person reads before they agree.
     PlannedFirmware(FirmwarePlan),
+    /// An Android action ended: what the device reported, or what it was told to
+    /// do.
+    Android(super::android::AndroidReport),
     /// A firmware write landed, and every window of it was read back.
     FirmwareWritten {
         /// Whether it was an ID block alone (`true`) or a whole package (`false`).
@@ -780,7 +783,7 @@ impl<T: Transport> Work<T> {
 /// the fallback, so the drop then does nothing. On the web a panic halts the whole
 /// instance, so a drop has nothing left to rescue. The guard costs nothing there,
 /// and keeps the two builds the same shape.
-struct EndOnDrop<S> {
+pub(super) struct EndOnDrop<S> {
     shared: Shared<S>,
     wake: Wake,
     fallback: Option<Fallback<S>>,
@@ -805,7 +808,7 @@ type Fallback<S> = Box<dyn FnOnce(&mut S)>;
 /// two lines once. The fourth kind, [`Published`], carries agents back and fails
 /// as [`Ended::Died`] instead. That is a different shape, and it keeps its own
 /// fallback.
-trait Failable {
+pub(super) trait Failable {
     /// Set the ending to a failure, with `why` as its words.
     fn fail(&mut self, why: &'static str);
 }
@@ -831,7 +834,7 @@ impl Failable for ConsolePublished {
 impl<S: Failable> EndOnDrop<S> {
     /// Arm the obligation with the ending owed by a job that dies before
     /// finishing: a reported fault, in `why`'s words.
-    fn armed(shared: Shared<S>, wake: Wake, why: &'static str) -> Self {
+    pub(super) fn armed(shared: Shared<S>, wake: Wake, why: &'static str) -> Self {
         Self::new(
             shared,
             wake,
@@ -853,13 +856,13 @@ impl<S> EndOnDrop<S> {
 
     /// Wake the frame loop, so that a progress event the job published is read
     /// this frame.
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         (self.wake)();
     }
 
     /// Publish the real ending and disarm the fallback, so the drop that follows
     /// has nothing to do. Consumes the obligation.
-    fn finish(mut self, write: impl FnOnce(&mut S)) {
+    pub(super) fn finish(mut self, write: impl FnOnce(&mut S)) {
         self.fallback = None;
         write(&mut lock(&self.shared));
         (self.wake)();

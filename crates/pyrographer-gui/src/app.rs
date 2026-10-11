@@ -25,7 +25,9 @@ use pyrographer_core::{Error, Result};
 use crate::platform::{
     self, PickedBlob, PickedImage, PickedSink, SerialWire, Shared, Wake, Wire, share,
 };
-use crate::state::{Aim, Board, Chosen, ConfirmBy, Confirmed, LayoutSource, Session, Task, lock};
+use crate::state::{
+    Aim, AndroidTask, Board, Chosen, ConfirmBy, Confirmed, LayoutSource, Session, Task, lock,
+};
 use crate::ui;
 
 // The two serial flows -- StarFive recovery and the bootloader console -- run in
@@ -75,6 +77,9 @@ use pyrographer_core::bootstrap::ingenic;
 /// dialog, or a failure. The Ingenic counterpart of [`BootstrapPick`]: the loader
 /// is assembled from the form before the open, so the task only opens the board.
 type IngenicBootstrapPick = Result<Option<(Wire, ingenic::IngenicLoader)>>;
+
+/// An Android device opened for an action, and the action, or a failure.
+type AndroidOpen = Result<(Wire, AndroidTask)>;
 
 /// Which of the two boards something is about.
 ///
@@ -706,6 +711,9 @@ pub struct App {
     /// loader is already built from the form, and this task only opens the board.
     ingenic_bootstrapping: Option<Slot<IngenicBootstrapPick>>,
 
+    /// An Android device being opened for an action, before the action starts.
+    android_opening: Option<Slot<AndroidOpen>>,
+
     /// A board being chosen from the browser's chooser. Web only, because
     /// natively the window draws its own list, and choosing from it is a click.
     #[cfg(target_arch = "wasm32")]
@@ -803,6 +811,7 @@ impl App {
             ingenic_picking: None,
             ingenic_picking_which: IngenicStageKind::Stage1,
             ingenic_bootstrapping: None,
+            android_opening: None,
             #[cfg(target_arch = "wasm32")]
             choosing: None,
             #[cfg(target_arch = "wasm32")]
@@ -925,6 +934,7 @@ impl App {
 
         self.collect_ingenic_stage();
         self.collect_ingenic_bootstrap(now);
+        self.collect_android(now);
 
         #[cfg(target_arch = "wasm32")]
         {
@@ -938,6 +948,7 @@ impl App {
         self.session.harvest();
         self.session.harvest_bootstrap();
         self.session.harvest_ingenic_bootstrap();
+        self.session.harvest_android();
         self.session.harvest_recovery();
         self.session.harvest_console();
     }
@@ -1501,6 +1512,69 @@ impl App {
                 Ok(Some((transport, picked.loader)))
             },
         );
+    }
+
+    /// Whether an Android action is opening its device or running.
+    pub fn is_android_busy(&self) -> bool {
+        self.android_opening.is_some() || self.session.android.is_some()
+    }
+
+    /// Run an Android action on the target device.
+    ///
+    /// The device is opened on a task of its own, as a board is, because an open
+    /// waits for the kernel to let go of the interface. The action starts in
+    /// `collect_android` once the transport is in hand, and drops it when it ends.
+    pub fn run_android(&mut self, task: AndroidTask) {
+        if self.is_android_busy() || self.session.anything_running() {
+            return;
+        }
+        let Some(handle) = self.session.target.handle.clone() else {
+            return;
+        };
+
+        let slot: Slot<AndroidOpen> = share(None);
+        self.android_opening = Some(slot.clone());
+
+        let wake = self.wake();
+        platform::spawn_answering(
+            "opening the Android device",
+            &slot,
+            wake,
+            move || async move {
+                let transport = platform::open_android(&handle).await?;
+                Ok((transport, task))
+            },
+        );
+    }
+
+    /// Start an Android action whose device has opened.
+    fn collect_android(&mut self, now: f64) {
+        let Some(result) = self
+            .android_opening
+            .as_ref()
+            .and_then(|slot| lock(slot).take())
+        else {
+            return;
+        };
+        self.android_opening = None;
+
+        match result {
+            Ok((transport, task)) => {
+                let wake = self.wake();
+                let board = self.session.target.handle.clone();
+                match self
+                    .session
+                    .start_android(transport, task, board, now, wake)
+                {
+                    Some(work) => platform::spawn(move || work.run()),
+                    None => self.failed(Error::InvalidRequest(
+                        "a job is already running. Wait for it to finish, then try again"
+                            .to_string(),
+                    )),
+                }
+            }
+            Err(error) => self.failed(error),
+        }
     }
 
     /// Pick one of the bare maskrom stages: the 471, or the 472.

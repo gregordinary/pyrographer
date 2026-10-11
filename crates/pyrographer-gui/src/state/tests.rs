@@ -2825,3 +2825,98 @@ fn an_id_block_lands_on_a_disk_through_the_window() {
     pyrographer_core::codec::idb::check(&disk[64 * 512..80 * 512]).expect("an ID block at 64");
     let _ = std::fs::remove_file(&path);
 }
+
+/// A phone in fastboot, as the bus reports one.
+fn a_phone(address: u8) -> DeviceInfo {
+    DeviceInfo {
+        vendor: Vendor::Android,
+        vendor_id: 0x18d1,
+        product_id: 0x4ee0,
+        bcd_usb: 0x0200,
+        mode: Mode::Fastboot,
+        bus_id: "003".to_string(),
+        device_address: address,
+    }
+}
+
+/// Reading a phone's variables keeps the phone in the slot and reports what it
+/// listed. Nothing else can start while the action runs.
+#[test]
+fn an_android_action_reports_and_keeps_a_phone_that_stays() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let phone = a_phone(21);
+    session.devices_seen(vec![phone.clone()], 0.0);
+    session.select_target(phone.clone(), phone.clone());
+
+    let work = session
+        .start_android(
+            ScriptedTransport::new(vec![
+                Step::ExpectWrite(b"getvar:all".to_vec()),
+                Step::Reply(b"INFOproduct: hammerhead".to_vec()),
+                Step::Reply(b"OKAY".to_vec()),
+            ]),
+            AndroidTask::Variables,
+            Some(phone.clone()),
+            0.0,
+            no_wake(),
+        )
+        .expect("nothing else is running");
+    assert!(session.anything_running());
+    assert!(!session.wants_rescan(10.0), "the bus stays still meanwhile");
+    assert!(
+        session
+            .start_android(
+                ScriptedTransport::new(vec![]),
+                AndroidTask::Variables,
+                Some(phone.clone()),
+                0.0,
+                no_wake()
+            )
+            .is_none(),
+        "a second action cannot start while one runs"
+    );
+
+    pollster::block_on(work.run());
+    assert!(session.harvest_android());
+    assert!(session.android.is_none());
+    assert!(
+        session.target.device.is_some(),
+        "a phone that was only read stays in the slot"
+    );
+    match &session.last {
+        Some(Ok(Report::Android(AndroidReport::Variables(variables)))) => {
+            assert_eq!(variables.product(), Some("hammerhead"));
+        }
+        _ => panic!("expected the variables to be reported"),
+    }
+}
+
+/// A phone that reboots leaves the bus, so the slot that held it is forgotten
+/// and the bus is rescanned for what comes back.
+#[test]
+fn a_rebooted_phone_is_forgotten_and_the_bus_rescanned() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let phone = a_phone(21);
+    session.devices_seen(vec![phone.clone()], 0.0);
+    session.select_target(phone.clone(), phone.clone());
+
+    let work = session
+        .start_android(
+            ScriptedTransport::new(vec![
+                Step::ExpectWrite(b"reboot-recovery".to_vec()),
+                Step::Reply(b"OKAY".to_vec()),
+            ]),
+            AndroidTask::Reboot(pyrographer_core::fastboot::RebootTarget::Recovery),
+            Some(phone.clone()),
+            0.0,
+            no_wake(),
+        )
+        .expect("nothing else is running");
+    pollster::block_on(work.run());
+    assert!(session.harvest_android());
+    assert!(
+        session.target.device.is_none(),
+        "the phone left the bus as it rebooted"
+    );
+    assert!(session.wants_rescan(0.0), "and the bus is scanned again");
+}

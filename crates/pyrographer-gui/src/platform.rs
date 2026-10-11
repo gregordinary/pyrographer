@@ -495,6 +495,16 @@ mod native {
         UsbTransport::open(device).await
     }
 
+    /// Open an Android device's fastboot or ADB interface.
+    ///
+    /// It returns a bare transport, not a [`FlashAgent`], because an Android device
+    /// has none. Each Android action opens the device, runs, and drops the
+    /// transport, as a bootstrap does. A reboot is one of those actions, and the
+    /// device it spoke to is gone when it ends.
+    pub async fn open_android(device: &Handle) -> Result<UsbTransport> {
+        UsbTransport::open_android(device).await
+    }
+
     /// Open a serial port at a named rate.
     ///
     /// This is the serial acquisition seam, and the one way the window opens a
@@ -778,8 +788,8 @@ pub mod blocks {
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_image, ask_for_loader,
-    ask_for_sink, handle_of, list, open, open_bootrom, open_maskrom, open_serial_at, port_name,
-    same_board,
+    ask_for_sink, handle_of, list, open, open_android, open_bootrom, open_maskrom, open_serial_at,
+    port_name, same_board,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -963,6 +973,17 @@ mod web {
     /// either build, and no browser has run this one.
     pub async fn open_bootrom(device: &Handle) -> Result<WebUsbTransport> {
         WebUsbTransport::open(device.clone()).await
+    }
+
+    /// Open an Android device's fastboot or ADB interface.
+    ///
+    /// The browser's counterpart to the native `open_android`. The handle is a
+    /// device object that carries no mode, so the device is described again first,
+    /// and the mode names the interface to claim. **\[UNVERIFIED\]**: no phone has
+    /// been opened from a browser.
+    pub async fn open_android(device: &Handle) -> Result<WebUsbTransport> {
+        let info = discovery::describe_webusb(device)?;
+        WebUsbTransport::open_android(device.clone(), info.mode).await
     }
 
     /// A loader somebody picked, parsed and ready to upload.
@@ -1291,8 +1312,8 @@ mod web {
 #[cfg(target_arch = "wasm32")]
 pub use web::{
     PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_board, ask_for_image,
-    ask_for_loader, ask_for_port, ask_for_sink, handle_of, list_permitted, open, open_bootrom,
-    open_maskrom, open_serial_at, port_name, same_board, same_port,
+    ask_for_loader, ask_for_port, ask_for_sink, handle_of, list_permitted, open, open_android,
+    open_bootrom, open_maskrom, open_serial_at, port_name, same_board, same_port,
 };
 
 #[cfg(test)]

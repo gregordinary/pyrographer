@@ -56,6 +56,49 @@ pub const STANDARD_VARIABLES: [&str; 10] = [
     "is-userspace",
 ];
 
+/// What a device's variables say, as label and value pairs for a person to read.
+///
+/// The rows come in the order a plan reads them, and a value the device left out
+/// reads "not reported" rather than a guess. The CLI and the window both lay the
+/// variables out from this one list, so they word each row the same.
+pub fn summary(variables: &Variables) -> Vec<(&'static str, String)> {
+    let said = |value: Option<&str>| value.unwrap_or(NOT_REPORTED).to_string();
+    let yes_no = |value: Option<bool>| match value {
+        Some(true) => "yes".to_string(),
+        Some(false) => "no".to_string(),
+        None => NOT_REPORTED.to_string(),
+    };
+    vec![
+        (
+            "Answered by",
+            match variables.is_userspace() {
+                Some(true) => "fastbootd, in Android's userspace",
+                Some(false) => "the bootloader",
+                None => NOT_REPORTED,
+            }
+            .to_string(),
+        ),
+        ("Product", said(variables.product())),
+        ("Serial", said(variables.serial())),
+        ("Bootloader", said(variables.bootloader_version())),
+        ("Unlocked", yes_no(variables.unlocked())),
+        ("Secure", yes_no(variables.secure())),
+        (
+            "Slots",
+            match (variables.slot_count(), variables.current_slot()) {
+                (Some(count), Some(slot)) if count > 1 => format!("{count}, active {slot}"),
+                (Some(count), None) if count > 1 => format!("{count}"),
+                (Some(_), _) => "none".to_string(),
+                (None, Some(slot)) => format!("active {slot}"),
+                (None, None) => NOT_REPORTED.to_string(),
+            },
+        ),
+    ]
+}
+
+/// What a summary row reads when the device left the value out.
+pub const NOT_REPORTED: &str = "not reported";
+
 /// Where a reboot from fastboot takes the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RebootTarget {
@@ -530,5 +573,34 @@ mod tests {
             pollster::block_on(device.reboot(RebootTarget::Fastboot)),
             Err(Error::DeviceRefused { .. })
         ));
+    }
+
+    /// The summary says what the device reported, in the order a plan reads it,
+    /// and says so where it reported nothing.
+    #[test]
+    fn the_summary_says_what_was_reported_and_what_was_not() {
+        let variables = Variables::from_lines([
+            "product: hammerhead",
+            "unlocked: no",
+            "slot-count: 2",
+            "current-slot: b",
+            "is-userspace: yes",
+        ]);
+        let rows = summary(&variables);
+        let row = |label: &str| {
+            rows.iter()
+                .find(|(name, _)| *name == label)
+                .map(|(_, value)| value.clone())
+                .unwrap()
+        };
+        assert_eq!(row("Answered by"), "fastbootd, in Android's userspace");
+        assert_eq!(row("Product"), "hammerhead");
+        assert_eq!(row("Serial"), NOT_REPORTED);
+        assert_eq!(row("Unlocked"), "no");
+        assert_eq!(row("Secure"), NOT_REPORTED);
+        assert_eq!(row("Slots"), "2, active b");
+
+        let single = summary(&Variables::from_lines(["slot-count: 0"]));
+        assert!(single.contains(&("Slots", "none".to_string())));
     }
 }

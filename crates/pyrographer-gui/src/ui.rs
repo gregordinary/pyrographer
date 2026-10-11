@@ -35,8 +35,11 @@ use pyrographer_core::verbs::{
 use crate::app::{App, AuthorSourceKind, FirmwareFileKind, Tab, Which};
 use crate::platform;
 use crate::state::{
-    self, Aim, Chosen, Confirmation, Measured, Outcome, Plan, Report, Stoppable, Table, Task,
+    self, Aim, AndroidJob, AndroidReport, AndroidTask, Chosen, Confirmation, Measured, Outcome,
+    Plan, Report, Stoppable, Table, Task,
 };
+use pyrographer_core::codec::fastboot::Variables;
+use pyrographer_core::fastboot::{self, RebootTarget};
 
 use crate::app::{PortField, RecoveryFileKind, SerialRom};
 use pyrographer_core::codec::splhdr::Origin;
@@ -772,6 +775,11 @@ fn job_strip(app: &mut App, ui: &mut egui::Ui) {
                     || job.cancel(),
                 );
             }
+            if let Some(job) = &app.session.android {
+                running_row(ui, Tab::Flash, job.label, None, job.is_canceling(), || {
+                    job.cancel()
+                });
+            }
             if let Some(job) = &app.session.recovery.job {
                 running_row(ui, Tab::Serial, job.label, None, job.is_canceling(), || {
                     job.cancel()
@@ -888,6 +896,11 @@ fn flash_tab(app: &mut App, ui: &mut egui::Ui) {
         } else if !connection.is_idle() && mode == Some(Mode::BootRom) {
             ingenic_panel(app, ui);
             ui.add_space(8.0);
+        } else if mode == Some(Mode::Fastboot) {
+            fastboot_panel(app, ui);
+            ui.add_space(8.0);
+        } else if mode.is_some_and(|mode| mode.interface().is_some()) {
+            // An ADB device: its actions come with sideload.
         } else if connection.is_idle()
             || connection.is_desynchronized()
             || app.session.job.is_some()
@@ -909,6 +922,11 @@ fn flash_tab(app: &mut App, ui: &mut egui::Ui) {
 
     if let Some(bootstrap) = &app.session.ingenic_bootstrap {
         ingenic_bootstrap_panel(app, bootstrap, ui);
+        ui.add_space(8.0);
+    }
+
+    if let Some(job) = &app.session.android {
+        android_job_panel(job, ui);
         ui.add_space(8.0);
     }
 }
@@ -2143,6 +2161,161 @@ fn ingenic_panel(app: &mut App, ui: &mut egui::Ui) {
             ingenic_bootstrap_form(app, ui);
         }
     });
+}
+
+/// What an Android device in fastboot can be asked: its variables, and a reboot.
+///
+/// It is drawn where the verbs are drawn for an open board, because these are what
+/// can be done with this device. A device in fastboot has no flash agent, so the
+/// verbs panel would offer reads it cannot serve. Each action opens the device,
+/// runs, and lets it go.
+fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
+    let free = !app.session.anything_running() && !app.is_android_busy() && !app.is_picking();
+    ui.group(|ui| {
+        heading(ui, "Read", Level::Part);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(free, egui::Button::new("Variables"))
+                .named("Read the fastboot variables")
+                .explain(
+                    "Read every variable the bootloader lists: what the device is, whether it \
+                     is unlocked, and its partitions.",
+                )
+                .explain_disabled(ANDROID_BUSY)
+                .clicked()
+            {
+                app.run_android(AndroidTask::Variables);
+            }
+        });
+
+        heading(ui, "Reboot", Level::Part);
+        ui.horizontal_wrapped(|ui| {
+            for target in RebootTarget::ALL {
+                if ui
+                    .add_enabled(free, egui::Button::new(reboot_label(target)))
+                    .named(format!("Reboot to {}", reboot_words(target)))
+                    .explain_disabled(ANDROID_BUSY)
+                    .clicked()
+                {
+                    app.run_android(AndroidTask::Reboot(target));
+                }
+            }
+        });
+        prose(
+            ui,
+            "A bootloader that does not know a target refuses it, and says so. fastbootd is the \
+             fastboot in Android's userspace.",
+        );
+    });
+}
+
+/// Why an Android action cannot start now.
+const ANDROID_BUSY: &str = "Unavailable while a job runs.";
+
+/// A reboot target, as its button reads.
+fn reboot_label(target: RebootTarget) -> &'static str {
+    match target {
+        RebootTarget::System => "System",
+        RebootTarget::Bootloader => "Bootloader",
+        RebootTarget::Fastboot => "fastbootd",
+        RebootTarget::Recovery => "Recovery",
+    }
+}
+
+/// A reboot target, as a sentence names it.
+fn reboot_words(target: RebootTarget) -> &'static str {
+    match target {
+        RebootTarget::System => "the system",
+        RebootTarget::Bootloader => "the bootloader",
+        RebootTarget::Fastboot => "fastbootd",
+        RebootTarget::Recovery => "recovery",
+    }
+}
+
+/// An Android action running: what it is, and what the device has said so far.
+fn android_job_panel(job: &AndroidJob, ui: &mut egui::Ui) {
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.strong(job.label);
+        });
+        let messages = job.messages();
+        if !messages.is_empty() {
+            transcript_box(ui, &messages.join("\n"));
+        }
+    });
+}
+
+/// What an Android action ended as.
+fn android_report(report: &AndroidReport, ui: &mut egui::Ui) {
+    match report {
+        AndroidReport::Variables(variables) => fastboot_variables(variables, ui),
+        AndroidReport::Rebooted(target) => {
+            ui.strong(format!("Rebooting to {}.", reboot_words(*target)));
+            ui.weak(
+                "The device leaves the bus as it reboots. When it comes back, it appears in the \
+                 device list in its new mode.",
+            );
+        }
+    }
+}
+
+/// A device's fastboot variables: the summary a plan reads, the partitions, and
+/// every variable as the device listed it.
+fn fastboot_variables(variables: &Variables, ui: &mut egui::Ui) {
+    let rows = fastboot::summary(variables);
+    let labels: Vec<&str> = rows
+        .iter()
+        .map(|(label, _)| *label)
+        .chain(["Download", "Partitions"])
+        .collect();
+    let column = Column::fit(ui, &labels);
+
+    ui.strong("What the device reported");
+    for (label, value) in &rows {
+        column.row(ui, *label, |ui| ui.label(value));
+    }
+    column.row(ui, "Download", |ui| {
+        ui.label(match variables.max_download_size() {
+            Some(bytes) => format!("up to {} at a time", human_bytes(bytes)),
+            None => fastboot::NOT_REPORTED.to_string(),
+        })
+    });
+
+    let partitions = variables.partitions();
+    column.row(ui, "Partitions", |ui| {
+        if partitions.is_empty() {
+            ui.weak("The device names no partitions.");
+        } else {
+            ui.vertical(|ui| {
+                for partition in &partitions {
+                    let size = partition
+                        .size
+                        .map(human_bytes)
+                        .unwrap_or_else(|| "size not reported".to_string());
+                    let kind = partition.kind.as_deref().unwrap_or("");
+                    ui.monospace(format!("{}  {size}  {kind}", partition.name).trim_end());
+                }
+            });
+        }
+    });
+
+    if !variables.is_empty() {
+        ui.add_space(4.0);
+        ui.weak("Every variable, as the device listed it:");
+        let listed: Vec<String> = variables
+            .entries()
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect();
+        egui::ScrollArea::vertical()
+            .id_salt("fastboot_variables")
+            .max_height(180.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.monospace(listed.join("\n"));
+            });
+    }
 }
 
 /// The verbs, and which of them this board can perform.
@@ -4575,6 +4748,7 @@ fn report(outcome: &Outcome, ui: &mut egui::Ui) {
 /// A job that worked.
 fn success(report: &Report, ui: &mut egui::Ui) {
     match report {
+        Report::Android(report) => android_report(report, ui),
         Report::Info(flash) => {
             ui.strong("Flash");
             ui.label(geometry(flash));
@@ -9336,12 +9510,27 @@ mod tests {
         boot_rom.session.devices_seen(vec![board.clone()], 0.0);
         boot_rom.session.select_target(board.clone(), board);
 
+        let mut fastboot = an_app();
+        fastboot.tab = Tab::Flash;
+        let phone = DeviceInfo {
+            vendor: pyrographer_core::discovery::Vendor::Android,
+            vendor_id: 0x18d1,
+            product_id: 0x4ee0,
+            bcd_usb: 0x0200,
+            mode: Mode::Fastboot,
+            bus_id: "003".to_string(),
+            device_address: 14,
+        };
+        fastboot.session.devices_seen(vec![phone.clone()], 0.0);
+        fastboot.session.select_target(phone.clone(), phone);
+
         vec![
             ("a disk's verb surface", flash),
             ("the serial flows", serial),
             ("a MediaTek BootROM", mediatek),
             ("a board in maskrom", maskrom),
             ("a board in a boot ROM", boot_rom),
+            ("a phone in fastboot", fastboot),
         ]
     }
 
@@ -10147,6 +10336,51 @@ mod tests {
         assert!(
             !names.iter().any(|name| name == "Open"),
             "a phone has no flash agent to open: {names:?}"
+        );
+        // What it offers instead, each named for what it does.
+        for wanted in [
+            "Read the fastboot variables",
+            "Reboot to the system",
+            "Reboot to the bootloader",
+            "Reboot to fastbootd",
+            "Reboot to recovery",
+        ] {
+            assert!(
+                names.iter().any(|name| name == wanted),
+                "the fastboot panel offers {wanted}: {names:?}"
+            );
+        }
+    }
+
+    /// A phone's variables are drawn as a summary that says what was left out,
+    /// the partitions, and every variable as the device listed it.
+    #[test]
+    fn a_phones_variables_are_drawn_with_what_was_not_reported_said() {
+        let variables = Variables::from_lines([
+            "product: hammerhead",
+            "unlocked: no",
+            "max-download-size: 0x40000000",
+            "partition-size:recovery: 0x0000000001680000",
+            "partition-type:recovery: raw",
+        ]);
+        let words = drawn_report(&Report::Android(AndroidReport::Variables(variables)));
+        for wanted in [
+            "hammerhead",
+            "Unlocked",
+            "not reported",
+            "up to 1.00 GiB at a time",
+            "recovery  22.50 MiB  raw",
+            "partition-type:recovery: raw",
+        ] {
+            assert!(words.contains(wanted), "{wanted} is drawn: {words}");
+        }
+
+        let rebooted = drawn_report(&Report::Android(AndroidReport::Rebooted(
+            RebootTarget::Bootloader,
+        )));
+        assert!(
+            rebooted.contains("Rebooting to the bootloader."),
+            "{rebooted}"
         );
     }
 }

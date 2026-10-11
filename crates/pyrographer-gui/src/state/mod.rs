@@ -15,7 +15,10 @@
 //! [`ui`](crate::ui) renders what is here. It is thin, so the code left untested
 //! holds none of the reasoning.
 
+mod android;
 mod job;
+
+pub use android::{AndroidJob, AndroidReport, AndroidTask, AndroidWork};
 
 pub use job::{
     Aim, BootstrapJob, BootstrapWork, ConsoleJob, ConsoleReport, ConsoleTask, ConsoleWork, Ended,
@@ -827,6 +830,10 @@ pub struct Session<T: Transport> {
     /// from the boot ROM during the upload. A person records that value, and a
     /// `soc` gate entry is pinned from it.
     pub ingenic_bootstrap: Option<BootstrapJob<CpuInfo>>,
+    /// An Android action in flight, if there is one. It is separate from
+    /// [`job`](Self::job) because an Android device has no [`FlashAgent`] to lend
+    /// or hand back: the action opens the device, runs, and drops it.
+    pub android: Option<AndroidJob>,
     /// A plan waiting to be agreed to.
     pub pending: Option<Pending>,
     /// The StarFive recovery flow: files, plan, and the recovery in flight. It is a
@@ -863,6 +870,7 @@ impl<T: Transport> Session<T> {
             job: None,
             bootstrap: None,
             ingenic_bootstrap: None,
+            android: None,
             pending: None,
             recovery: Recovery::default(),
             console: Console::default(),
@@ -876,9 +884,9 @@ impl<T: Transport> Session<T> {
 
     /// Whether anything at all is running, across every flow.
     ///
-    /// Five slots hold a job, because the kinds of job carry different things
-    /// back. Three carry an agent, a `CpuInfo` and a transcript, and the other two
-    /// carry nothing. None of them collapses into the others. The window needs an
+    /// Six slots hold a job, because the kinds of job carry different things back.
+    /// They carry an agent, a `CpuInfo`, a transcript, a device's report, or
+    /// nothing. None of them collapses into the others. The window needs an
     /// answer none of them gives alone. It asks whether a job is in flight whose
     /// progress and cancellation a person must be able to see. That holds whichever
     /// part of the window the person is looking at.
@@ -886,6 +894,7 @@ impl<T: Transport> Session<T> {
         self.job.is_some()
             || self.bootstrap.is_some()
             || self.ingenic_bootstrap.is_some()
+            || self.android.is_some()
             || self.recovery.job.is_some()
             || self.console.job.is_some()
     }
@@ -899,6 +908,7 @@ impl<T: Transport> Session<T> {
         self.job.is_none()
             && self.bootstrap.is_none()
             && self.ingenic_bootstrap.is_none()
+            && self.android.is_none()
             && (!self.scanned || now - self.scanned_at >= RESCAN_SECONDS)
     }
 
@@ -1476,6 +1486,51 @@ impl<T: Transport> Session<T> {
         Some(work)
     }
 
+    /// Make an Android action over an already-open transport.
+    ///
+    /// It takes the transport rather than lending an agent, because an Android
+    /// device has no [`FlashAgent`]. `None` when another job is running. The
+    /// transport it was handed is then dropped, which closes it.
+    pub fn start_android(
+        &mut self,
+        transport: T,
+        task: AndroidTask,
+        board: Option<Handle>,
+        now: f64,
+        wake: Wake,
+    ) -> Option<AndroidWork<T>> {
+        if self.anything_running() {
+            return None;
+        }
+        let (work, job) = AndroidWork::new(transport, task, board, now, wake);
+        self.android = Some(job);
+        Some(work)
+    }
+
+    /// Take back a finished Android action, if it has finished.
+    ///
+    /// What the device reported becomes the last report. A device the action
+    /// rebooted has left the bus, so the slot is forgotten if it still holds that
+    /// device, and the bus is rescanned for what comes back. A slot a person
+    /// pointed elsewhere while the action ran is left alone.
+    pub fn harvest_android(&mut self) -> bool {
+        let Some(job) = &self.android else {
+            return false;
+        };
+        let Some(outcome) = job.take_ended() else {
+            return false;
+        };
+        let board = job.board.clone();
+        let left = job.device_leaves && outcome.is_ok();
+        self.android = None;
+
+        if left {
+            self.forget_bootstrapped_board(board.as_ref());
+        }
+        self.last = Some(outcome.map(Report::Android));
+        true
+    }
+
     /// Take back what a finished job left, if it has finished.
     ///
     /// It is called once a frame. The agents come back here, a plan becomes a
@@ -1691,13 +1746,14 @@ impl<T: Transport> Session<T> {
             // can reach. Everything it told us was about a board no longer there.
             Report::Reset { .. } => self.target.close(),
 
-            // A bootstrap, a recovery, and a console session never reach here: each
-            // is harvested by its own method, which sets `last` directly, because
-            // there is no agent for the normal harvest to restore. A finished repair
-            // is an ordinary returned job, but it kept nothing to remember here --
-            // the read-back was its own proof, and the table it rewrote is re-read
-            // on demand.
+            // A bootstrap, a recovery, a console session and an Android action
+            // never reach here: each is harvested by its own method, which sets
+            // `last` directly, because there is no agent for the normal harvest to
+            // restore. A finished repair is an ordinary returned job, but it kept
+            // nothing to remember here -- the read-back was its own proof, and the
+            // table it rewrote is re-read on demand.
             Report::Console(_)
+            | Report::Android(_)
             | Report::Dumped { .. }
             | Report::Verified { .. }
             | Report::Wrote { .. }

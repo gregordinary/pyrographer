@@ -6,7 +6,7 @@
 
 use pyrographer_core::codec::fastboot::Variables;
 use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
-use pyrographer_core::fastboot::{Fastboot, RebootTarget};
+use pyrographer_core::fastboot::{self, Fastboot, RebootTarget};
 use pyrographer_core::transport::UsbTransport;
 use pyrographer_core::{Error, verbs};
 
@@ -174,13 +174,6 @@ fn fastboot_reboot(mut args: pico_args::Arguments) -> Run {
 /// every variable as the device listed it, because the full list is what pins a
 /// bootloader's answers.
 fn render_variables(device: &DeviceInfo, variables: &Variables) -> String {
-    let said = |value: Option<&str>| value.unwrap_or("not reported").to_string();
-    let yes_no = |value: Option<bool>| match value {
-        Some(true) => "yes".to_string(),
-        Some(false) => "no".to_string(),
-        None => "not reported".to_string(),
-    };
-
     let mut out = format!(
         "Device:       {:04x}:{:04x}  {}:{} ({})\n",
         device.vendor_id,
@@ -189,37 +182,14 @@ fn render_variables(device: &DeviceInfo, variables: &Variables) -> String {
         device.device_address,
         device.mode.name()
     );
-    out.push_str(&format!(
-        "Answered by:  {}\n",
-        match variables.is_userspace() {
-            Some(true) => "fastbootd, in Android's userspace",
-            Some(false) => "the bootloader",
-            None => "not reported",
-        }
-    ));
-    out.push_str(&format!("Product:      {}\n", said(variables.product())));
-    out.push_str(&format!("Serial:       {}\n", said(variables.serial())));
-    out.push_str(&format!(
-        "Bootloader:   {}\n",
-        said(variables.bootloader_version())
-    ));
-    out.push_str(&format!("Unlocked:     {}\n", yes_no(variables.unlocked())));
-    out.push_str(&format!("Secure:       {}\n", yes_no(variables.secure())));
-    out.push_str(&format!(
-        "Slots:        {}\n",
-        match (variables.slot_count(), variables.current_slot()) {
-            (Some(count), Some(slot)) if count > 1 => format!("{count}, active {slot}"),
-            (Some(count), None) if count > 1 => format!("{count}"),
-            (Some(_), _) => "none".to_string(),
-            (None, Some(slot)) => format!("active {slot}"),
-            (None, None) => "not reported".to_string(),
-        }
-    ));
+    for (label, value) in fastboot::summary(variables) {
+        out.push_str(&format!("{:<14}{value}\n", format!("{label}:")));
+    }
     out.push_str(&format!(
         "Download:     {}\n",
         match variables.max_download_size() {
             Some(bytes) => format!("up to {} at a time", human_bytes(bytes)),
-            None => "not reported".to_string(),
+            None => fastboot::NOT_REPORTED.to_string(),
         }
     ));
 
