@@ -324,7 +324,10 @@ pub trait Serial {
     /// meaning of its own. The caller reads again for more. A read that receives
     /// nothing before the deadline returns [`Timeout`](crate::Error::Timeout), not
     /// zero bytes. A wait on a wedged device therefore ends rather than hanging,
-    /// and a caller in a read loop does not spin on empty reads.
+    /// and a caller in a read loop does not spin on empty reads. A line that has
+    /// gone, such as an adapter that was unplugged, returns
+    /// [`Disconnected`](crate::Error::Disconnected) at once in either
+    /// implementation. A write to it does too.
     ///
     /// It is [`read_within`](Self::read_within) at the seam's one deadline.
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize> {

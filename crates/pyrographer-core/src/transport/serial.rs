@@ -182,7 +182,15 @@ fn open_error(err: io::Error, path: &str) -> Error {
 /// waits for the first `C`, not a fault. A port that has gone away (the USB-serial
 /// adapter unplugged) is [`Error::Disconnected`]. Anything else is
 /// [`Error::Transport`].
+///
+/// On Unix, `EIO` is a port that has gone away too. A pseudo-terminal whose other
+/// side has closed answers a read with it, and a tty the kernel has hung up answers
+/// a write with it.
 fn io_error(err: io::Error, what: &'static str, waited: Duration) -> Error {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(EIO) {
+        return Error::Disconnected;
+    }
     match err.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Error::Timeout { what, waited },
         io::ErrorKind::BrokenPipe | io::ErrorKind::NotConnected | io::ErrorKind::UnexpectedEof => {
@@ -191,6 +199,10 @@ fn io_error(err: io::Error, what: &'static str, waited: Duration) -> Error {
         _ => Error::Transport(format!("{what}: {err}")),
     }
 }
+
+/// `EIO`, the input/output error. It is 5 on every Unix pyrographer builds for.
+#[cfg(unix)]
+const EIO: i32 = 5;
 
 impl Serial for SerialTransport {
     async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
@@ -202,14 +214,13 @@ impl Serial for SerialTransport {
         }
         match self.port.read(buf) {
             // A serial read returns as soon as any bytes arrive, so a short read
-            // is normal and carries no meaning of its own. A read of zero,
-            // though, is the deadline passing with nothing to show -- serial2
-            // reports that as a timeout, but a driver in a read loop must never
-            // be handed a silent zero to spin on, so it is made one here too.
-            Ok(0) => Err(Error::Timeout {
-                what: "serial read",
-                waited: deadline,
-            }),
+            // is normal and carries no meaning of its own. A read of zero is the
+            // end of the line. serial2 reports a deadline that passed as an error,
+            // on Unix and Windows alike, and returns zero only at end of file: a
+            // tty the kernel hung up when its adapter was unplugged. Read as
+            // silence, it would be a wait spending its whole budget in a few
+            // microseconds and then blaming a quiet board.
+            Ok(0) => Err(Error::Disconnected),
             Ok(n) => Ok(n),
             Err(e) => Err(io_error(e, "serial read", deadline)),
         }
@@ -299,6 +310,28 @@ mod tests {
         near.write_all(b"\x5f").expect("the far end answers");
         let n = pollster::block_on(line.read(&mut buf)).expect("the answer arrives");
         assert_eq!(&buf[..n], b"\x5f");
+    }
+
+    /// A line whose far side has gone is lost, not silent. A read says so at once,
+    /// rather than reporting a timeout the caller would wait through, and a write
+    /// says so too.
+    #[test]
+    fn a_line_whose_far_side_has_gone_reads_as_disconnected() {
+        let (near, path) = pty();
+        let mut line = SerialTransport::open(&path).expect("the line opens");
+        drop(near);
+
+        let mut buf = [0u8; 8];
+        let read = pollster::block_on(line.read(&mut buf));
+        assert!(
+            matches!(read, Err(Error::Disconnected)),
+            "a read on a lost line: {read:?}"
+        );
+        let write = pollster::block_on(line.write_all(b"\x03"));
+        assert!(
+            matches!(write, Err(Error::Disconnected)),
+            "a write on a lost line: {write:?}"
+        );
     }
 
     /// A port is claimed while it is open. A second open, here pyrographer's own,
