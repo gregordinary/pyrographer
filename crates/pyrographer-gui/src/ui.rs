@@ -6512,8 +6512,8 @@ fn loader_rows(chip_version: &[u8], soc: &Option<Soc>, ui: &mut egui::Ui) {
         // accessibility tree gives no name at all.
         ui.weak(
             "The K_FW_GET_CHIP_VER reply, as it came back. The loader that answered is the one \
-             that would perform the write. The gate compares the whole reply with the reply \
-             pinned for the named SoC.",
+             that would perform the write. The gate compares it with the bytes pinned for the \
+             named SoC.",
         );
     });
     ui.end_row();

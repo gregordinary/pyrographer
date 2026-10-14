@@ -34,16 +34,18 @@ Chip version: 16 bytes
 ```
 
 This reply is from an RK3576: the SoC's four ASCII digits byte-reversed, then zeros. An RK3588
-answers `38 38 35 33` and twelve bytes of `0xff`. `chipver` sends nothing that changes the
+answers `38 38 35 33` and twelve more bytes, which change from one boot to the next. `chipver` sends nothing that changes the
 device, so you can run it on any board in loader mode.
 
 Every write is gated on this reply. The [wrong-loader gate](flash.md#the-wrong-loader-gate)
-compares the whole reply with the exact bytes a real board returned, and decodes nothing. The
-two replies above differ after their digits, which is why the gate compares all 16 bytes. A USB
-product ID names only a family, so the loader is the one authority on which SoC it runs on.
+compares the reply with the exact bytes a real board returned, and decodes nothing. For an
+RK3576 it compares all 16 bytes. For an RK3588 it compares the four digits and the reply's
+length, because the rest changes between boots. A USB product ID names only a family, so the
+loader is the one authority on which SoC it runs on.
 
-To pin a new SoC, run `chipver` on a board whose SoC you know. The reply and the SoC together
-make a new entry in core's `soc` module.
+To pin a new SoC, run `chipver` on a board whose SoC you know, after more than one boot. The
+bytes that stay the same, the reply's length and the SoC make a new entry in core's `soc`
+module.
 
 ## Reading the loader's capabilities
 

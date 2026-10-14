@@ -899,7 +899,7 @@ fn render_partitions(table: &PartitionTable, sector_size: u32) -> String {
 /// Ask the loader what SoC it is running on, and print its answer raw.
 ///
 /// The bytes are printed and not decoded. The armed wrong-loader gate compares the
-/// whole reply against pinned bytes, not a decoded shape. The raw bytes are what
+/// reply's length and its pinned bytes, not a decoded shape. The raw bytes are what
 /// pins a new SoC, and what the gate itself checks.
 ///
 /// Both hex and ASCII are shown, because either can make a reply legible. A chip
@@ -1465,8 +1465,8 @@ fn render_touches(touches: &Touches) -> String {
 /// - Which of the board's partitions they land in, and how much of each
 ///
 /// The loader's answer is shown raw, because the raw bytes are what the gate
-/// compares. The refusal turns on the whole reply matching the bytes pinned for
-/// the named SoC, not on a decoded shape. A decoded reading would show a person
+/// compares. The refusal turns on the reply's length and the bytes pinned for the
+/// named SoC, not on a decoded shape. A decoded reading would show a person
 /// something other than what is checked. The verdict is the next line of the
 /// plan, from [`verbs::plan_refusal`], the same function the write enforces.
 fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
@@ -7088,6 +7088,7 @@ mod tests {
         let mismatch = Error::LoaderMismatch {
             named: "rk3576",
             expected: vec![0x36, 0x37, 0x35, 0x33],
+            length: 16,
             answered: vec![0x38, 0x38, 0x35, 0x33],
         };
         assert_eq!(error_next_step(&mismatch), Some(RUN_CHIPVER));

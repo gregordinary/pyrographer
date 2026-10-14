@@ -288,8 +288,8 @@ pub const FLASH_INFO_LEN: usize = 11;
 ///
 /// There is deliberately no `parse_chip_version`. An RK3576 answers with its ASCII
 /// digits byte-reversed, then twelve zeros, pinned in [`soc`](crate::soc). The
-/// wrong-loader gate, a precondition of every write, compares the whole reply
-/// against pinned bytes and never a decoded field. A parser would add nothing to
+/// wrong-loader gate, a precondition of every write, compares the reply's length
+/// and its pinned bytes, and never a decoded field. A parser would add nothing to
 /// that comparison, so the reply stays raw bytes.
 pub const CHIP_VER_LEN: usize = 16;
 

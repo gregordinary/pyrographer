@@ -1,27 +1,31 @@
-//! The SoCs the wrong-loader gate knows, and the `K_FW_GET_CHIP_VER` replies
+//! The SoCs the wrong-loader gate knows, and the `K_FW_GET_CHIP_VER` bytes
 //! pinned for them.
 //!
 //! The wrong-loader gate compares the loader's own answer to which SoC it runs
 //! on with the SoC the caller named. This module holds the table the gate
-//! consults. The gate matches **exact pinned bytes**: an entry is the whole reply
-//! a real board gave. A SoC without an entry cannot be named at all.
+//! consults. The gate matches **exact pinned bytes**. An entry holds the bytes a
+//! real board answered with at the start of its reply, and the length of the
+//! whole reply. A reply matches when it has that length and starts with those
+//! bytes. A SoC without an entry cannot be named at all.
 //!
 //! Nothing here decodes a reply into meaning. Both pinned replies open with the
 //! SoC's ASCII digits byte-reversed, and they differ after that. The RK3576's SPL
-//! loader sends twelve zeros, and the RK3588's usbplug loader sends twelve `0xff`.
-//! Whether that tail belongs to the SoC or to the loader build is **\[UNVERIFIED\]**.
-//! Either way, a reply with another tail comes from a loader nobody has measured,
-//! and the gate refuses it. That is why an entry is the whole reply.
+//! loader sends twelve zeros, and its entry pins all sixteen bytes. The RK3588's
+//! usbplug loader sends twelve bytes that change from one boot to the next, on
+//! the same board with the same loader file. Its entry pins the four digits and
+//! nothing after them, because a byte that changes between boots identifies
+//! nothing.
 //!
 //! Adding a SoC is one entry here. Run `pyrographer chipver` against a board
-//! whose part is known, and pin what it answered.
+//! whose part is known, across more than one boot, and pin the bytes that stayed
+//! the same.
 
 use crate::{Error, Result};
 
 /// A SoC the wrong-loader gate can be armed for.
 ///
-/// A value of this type means the pinned table holds the exact `K_FW_GET_CHIP_VER`
-/// reply a real board of this SoC gave. The gate can therefore make the comparison.
+/// A value of this type means the pinned table holds `K_FW_GET_CHIP_VER` bytes a
+/// real board of this SoC answered with. The gate can therefore make the comparison.
 /// [`Soc::parse`] is the only way to get one, and it refuses names with no pinned
 /// entry. A plan's `Option<Soc>` that is `Some` therefore carries everything the
 /// gate needs.
@@ -29,12 +33,15 @@ use crate::{Error, Result};
 pub struct Soc {
     /// The canonical name: `"rk3576"`.
     name: &'static str,
-    /// The reply a real board of this SoC gave, whole.
-    reply: &'static [u8],
+    /// The bytes the gate compares, from the start of the reply, as a real board
+    /// of this SoC answered them.
+    pinned: &'static [u8],
+    /// The length of the whole reply, which the gate also compares.
+    length: usize,
     /// The four bytes an RKBOOT container for this SoC carries in its chip
     /// field, or `None` where no container has been measured.
     ///
-    /// Pinned separately from `reply`, and never derived from it. On both pinned
+    /// Pinned separately from `pinned`, and never derived from it. On both pinned
     /// SoCs, they agree. An RK3576 container says `"6753"`, and an RK3576 loader
     /// answers `"6753"` and twelve zeros. That agreement is a measurement, not a
     /// rule for computing one from the other.
@@ -48,29 +55,31 @@ pub struct Soc {
 /// Every pinned reply: one entry per SoC a real board has answered for.
 const PINNED: &[Soc] = &[
     // H96 Max M9, rkbin SPL loader v1.12.108, 2026-07-16: "6753" -- the SoC's
-    // ASCII digits byte-reversed -- and twelve zeros.
+    // ASCII digits byte-reversed -- and twelve zeros. All sixteen are pinned.
     Soc {
         name: "rk3576",
-        reply: &[
+        pinned: &[
             0x36, 0x37, 0x35, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00,
         ],
+        length: 16,
         // Measured at offset 21 of four RK3576 containers: rkbin's own
         // `rk3576_spl_loader_v1.12.108.bin`, and three built by `boot_merger`
         // from an `.ini` whose `[CHIP_NAME] NAME=RK3576` is what puts the bytes
         // there. All four carry `"6753"`.
         container_chip: Some(b"6753"),
     },
-    // NanoPi R6S, an RK3588S, 2026-10-05, through the usbplug loader in the
+    // NanoPi R6S, an RK3588S, through the usbplug loader in the
     // `MiniLoaderAll.bin` on FriendlyELEC's RK3588 eflasher card (2025-12-22):
-    // "8853" -- the SoC's ASCII digits byte-reversed -- and twelve 0xff. The
-    // RK3588S is the RK3588 in a smaller package, and answers as one.
+    // "8853" -- the SoC's ASCII digits byte-reversed -- and twelve more bytes.
+    // Those twelve were all 0xff on 2026-10-05. On 2026-10-14, with the same
+    // loader file on the same board, one boot answered 0xef in the fifteenth
+    // byte and the next boot answered all 0xff again. Only the digits are
+    // pinned. The RK3588S is the RK3588 in a smaller package, and answers as one.
     Soc {
         name: "rk3588",
-        reply: &[
-            0x38, 0x38, 0x35, 0x33, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff,
-        ],
+        pinned: &[0x38, 0x38, 0x35, 0x33],
+        length: 16,
         // Measured at offset 21 of one container: the same `MiniLoaderAll.bin`,
         // whose loader gave the reply above.
         container_chip: Some(b"8853"),
@@ -114,9 +123,17 @@ impl Soc {
         self.name
     }
 
-    /// The pinned reply, whole.
-    pub fn pinned_reply(&self) -> &'static [u8] {
-        self.reply
+    /// The bytes the gate compares, from the start of the reply.
+    ///
+    /// They are the whole reply where every byte of it is pinned, and fewer where
+    /// a board answered bytes that change between boots.
+    pub fn pinned(&self) -> &'static [u8] {
+        self.pinned
+    }
+
+    /// The length of the whole reply the gate expects.
+    pub fn reply_length(&self) -> usize {
+        self.length
     }
 
     /// The four bytes an RKBOOT container for this SoC carries, where one has
@@ -142,14 +159,14 @@ impl Soc {
         self.container_chip.map(|pinned| pinned == chip)
     }
 
-    /// Whether the loader's answer matches this SoC's pinned reply exactly.
+    /// Whether the loader's answer matches this SoC's pinned bytes.
     ///
-    /// Exactly means the same bytes and the same length. A reply with the right
-    /// digits at a length nobody has seen comes from a loader build nobody has
-    /// measured. It returns `false`, as any unknown reply does, until a board pins
-    /// it.
+    /// A match is a reply of the pinned length that starts with the pinned bytes.
+    /// A reply with the right digits at a length nobody has seen comes from a
+    /// loader build nobody has measured. It returns `false`, as any unknown reply
+    /// does, until a board pins it.
     pub fn matches(&self, answered: &[u8]) -> bool {
-        self.reply == answered
+        answered.len() == self.length && answered.starts_with(self.pinned)
     }
 }
 
@@ -235,7 +252,7 @@ mod tests {
             assert_eq!(container, chip);
             assert_eq!(
                 container,
-                &soc.pinned_reply()[..4],
+                &soc.pinned()[..4],
                 "on {name} the two measurements agree; that is an observation, and \
                  nothing computes one from the other"
             );
@@ -256,15 +273,21 @@ mod tests {
         }
     }
 
-    /// The comparison is exact. The right digits at the wrong length come from a
-    /// loader build nobody has measured, and they do not match.
+    /// The comparison is exact over every pinned byte. The RK3576 pins its whole
+    /// reply, so another tail does not match. The right digits at the wrong
+    /// length come from a loader build nobody has measured, and they do not match
+    /// either.
     #[test]
     fn the_match_is_exact_bytes_not_a_shape() {
         let soc = Soc::parse("rk3576").expect("pinned");
+        assert_eq!(soc.pinned().len(), soc.reply_length());
 
         let measured = [0x36, 0x37, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(soc.matches(&measured));
 
+        let mut other_tail = measured;
+        other_tail[14] = 0xef;
+        assert!(!soc.matches(&other_tail), "a pinned tail byte differs");
         assert!(!soc.matches(&[0x36, 0x37, 0x35, 0x33]), "short reply");
         assert!(
             !soc.matches(&[0x38, 0x38, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
@@ -273,20 +296,34 @@ mod tests {
         assert!(!soc.matches(&[]), "an empty reply");
     }
 
-    /// The RK3588 reply is pinned with the tail its loader sent. The same digits
-    /// with the RK3576's zero tail come from a loader nobody has measured.
+    /// The RK3588 pins its digits and its length. Its usbplug loader's tail
+    /// changed between two boots of one board, so both measured tails match, and
+    /// a reply of another length or with other digits does not.
     #[test]
-    fn the_rk3588_reply_is_pinned_whole_with_its_tail() {
+    fn the_rk3588_entry_pins_the_digits_and_the_length() {
         let soc = Soc::parse("RK3588").expect("pinned");
         assert_eq!(soc.name(), "rk3588");
+        assert_eq!(soc.pinned(), b"8853");
+        assert_eq!(soc.reply_length(), 16);
 
-        let mut measured = vec![0x38, 0x38, 0x35, 0x33];
-        measured.extend([0xff; 12]);
-        assert!(soc.matches(&measured));
+        let mut all_ff = vec![0x38, 0x38, 0x35, 0x33];
+        all_ff.extend([0xff; 12]);
+        assert!(
+            soc.matches(&all_ff),
+            "2026-10-05, and the second boot of 2026-10-14"
+        );
 
-        let mut zero_tail = vec![0x38, 0x38, 0x35, 0x33];
-        zero_tail.extend([0x00; 12]);
-        assert!(!soc.matches(&zero_tail), "another tail");
+        let mut one_ef = all_ff.clone();
+        one_ef[14] = 0xef;
+        assert!(soc.matches(&one_ef), "the first boot of 2026-10-14");
+
+        let mut other_digits = all_ff.clone();
+        other_digits[..4].copy_from_slice(b"6753");
+        assert!(!soc.matches(&other_digits), "another SoC's digits");
+
+        let mut long = all_ff.clone();
+        long.push(0xff);
+        assert!(!soc.matches(&long), "a longer reply");
         assert!(!soc.matches(&[0x38, 0x38, 0x35, 0x33]), "no tail");
     }
 }

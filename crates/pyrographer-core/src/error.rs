@@ -128,15 +128,17 @@ pub enum Error {
     ///
     /// The loader that answered is the loader that would have done the writing. A
     /// loader for the wrong SoC writes to the wrong offsets, and reports a plausible
-    /// status for every command. Nothing was written. The gate compares the answer
-    /// with the whole reply pinned for the named SoC, byte for byte. It compares
-    /// measured bytes and decodes no meaning from them, as [`Soc`](crate::soc::Soc)
-    /// explains.
+    /// status for every command. Nothing was written. The gate compares the
+    /// answer's length, and its first bytes byte for byte, with what is pinned for
+    /// the named SoC. It compares measured bytes and decodes no meaning from them,
+    /// as [`Soc`](crate::soc::Soc) explains.
     LoaderMismatch {
         /// The SoC the write was planned for, canonical: `"rk3576"`.
         named: &'static str,
-        /// The reply pinned for that SoC, whole.
+        /// The bytes pinned for that SoC, which a matching reply starts with.
         expected: Vec<u8>,
+        /// The length of the whole reply pinned for that SoC.
+        length: usize,
         /// What this loader answered, whole.
         answered: Vec<u8>,
     },
@@ -527,15 +529,25 @@ impl fmt::Display for Error {
             Error::LoaderMismatch {
                 named,
                 expected,
+                length,
                 answered,
-            } => write!(
-                f,
-                "the loader does not match {named}, the SoC this write was planned for. Loaders \
-                 for {named} answer {}, and this loader answered {}. A loader for the wrong SoC \
-                 writes to the wrong offsets, so nothing was written",
-                bytes_for_reading(expected),
-                bytes_for_reading(answered)
-            ),
+            } => {
+                let pinned = if expected.len() == *length {
+                    bytes_for_reading(expected)
+                } else {
+                    format!(
+                        "{length} bytes that start with {}",
+                        bytes_for_reading(expected)
+                    )
+                };
+                write!(
+                    f,
+                    "the loader does not match {named}, the SoC this write was planned for. \
+                     Loaders for {named} answer {pinned}, and this loader answered {}. A loader \
+                     for the wrong SoC writes to the wrong offsets, so nothing was written",
+                    bytes_for_reading(answered)
+                )
+            }
             Error::LoaderBlobMismatch {
                 named,
                 expected,
@@ -721,6 +733,41 @@ mod tests {
 
         // And it is not a cancellation: nobody asked for this.
         assert!(Error::Canceled.hint().is_none());
+    }
+
+    /// A refusal shows what is pinned. Where the pin is the whole reply, it shows
+    /// the bytes. Where it is the start of a longer reply, it gives the length,
+    /// so four bytes are not read as the whole of what a loader answers.
+    #[test]
+    fn a_loader_mismatch_says_how_much_of_the_reply_is_pinned() {
+        let mut answered = b"6753".to_vec();
+        answered.extend([0x00; 12]);
+
+        let whole = Error::LoaderMismatch {
+            named: "rk3576",
+            expected: answered.clone(),
+            length: 16,
+            answered: b"8853".to_vec(),
+        }
+        .to_string();
+        assert!(whole.contains("answer 36 37 35 33 00"), "{whole}");
+        assert!(!whole.contains("bytes that start with"), "{whole}");
+
+        let start = Error::LoaderMismatch {
+            named: "rk3588",
+            expected: b"8853".to_vec(),
+            length: 16,
+            answered,
+        }
+        .to_string();
+        assert!(
+            start.contains("answer 16 bytes that start with 38 38 35 33 (\"8853\")"),
+            "{start}"
+        );
+        assert!(
+            start.contains("this loader answered 36 37 35 33"),
+            "{start}"
+        );
     }
 
     /// A desynchronized agent refuses every further command, and only a fresh

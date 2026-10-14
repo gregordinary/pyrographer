@@ -1614,7 +1614,7 @@ impl<T: Transport> FlashAgent<T> {
     /// not exhaustive.
     ///
     /// The bytes are returned uninterpreted, deliberately. The wrong-loader gate
-    /// compares the whole reply with pinned bytes and never decodes it, so a parser
+    /// compares the reply with pinned bytes and never decodes it, so a parser
     /// here would add only a guess. A person pinning a new board reads the raw
     /// reply, and the armed gate checks the same raw reply. An RK3576's reply is
     /// pinned in [`soc`](crate::soc).

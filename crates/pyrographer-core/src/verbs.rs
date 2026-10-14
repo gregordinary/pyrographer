@@ -1176,7 +1176,8 @@ fn loader_refusal<T: Transport>(
         Some(soc) if soc.matches(chip_version) => None,
         Some(soc) => Some(Error::LoaderMismatch {
             named: soc.name(),
-            expected: soc.pinned_reply().to_vec(),
+            expected: soc.pinned().to_vec(),
+            length: soc.reply_length(),
             answered: chip_version.to_vec(),
         }),
     }
@@ -4097,10 +4098,12 @@ mod tests {
             Error::LoaderMismatch {
                 named,
                 expected,
+                length,
                 answered,
             } => {
                 assert_eq!(named, "rk3576");
-                assert_eq!(expected, soc.pinned_reply());
+                assert_eq!(expected, soc.pinned());
+                assert_eq!(length, soc.reply_length());
                 assert_eq!(answered, stranger);
             }
             other => panic!("the gate refuses with the comparison it made: {other:?}"),

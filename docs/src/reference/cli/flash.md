@@ -183,8 +183,13 @@ answer with the reply pinned for that SoC, and refuses the write on any differen
 built for one SoC, but runs on whatever board it was uploaded to. The wrong loader writes to the
 wrong offsets, and returns a plausible status for every command.
 
-The comparison is exact: the whole reply must equal, byte for byte, the reply a real board of
-that SoC gave. Nothing is decoded or guessed. `rk3576` and `rk3588` are pinned.
+The comparison is exact. The reply must be as long as the one a real board of that SoC gave. It
+must also start with the bytes pinned from that board, byte for byte. Nothing is decoded or
+guessed.
+
+`rk3576` and `rk3588` are pinned. The `rk3576` entry pins all 16 bytes of the reply.
+The `rk3588` entry pins the first 4, because the 12 after them change from one boot to the
+next, as [Rockchip RK3588](../../boards/rk3588.md#identity) records.
 
 The gate refuses in three cases, each before anything is written. The first is a write with no
 SoC named:
