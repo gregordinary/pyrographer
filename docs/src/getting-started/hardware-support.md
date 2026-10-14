@@ -34,7 +34,7 @@ weaker claim carries one of these tags:
 | `db --loader` | Measured, with rkbin's SPL loader and with a mainline U-Boot container. | Measured, with FriendlyELEC's `MiniLoaderAll.bin` |
 | `db --code471 --code472` | `[UNVERIFIED]` | `[UNVERIFIED]` |
 | `reset` | Measured in the default mode. The other three modes are `[COMMUNITY]`. | Measured in the default mode |
-| `flash`, `verify` | `[UNVERIFIED]`. No write to this board has run. | Measured. A 168 MiB image is written and read back, then verified through a fresh open. |
+| `flash`, `verify` | `[UNVERIFIED]`. No write to this board has run. | Measured. A 168 MiB OpenWrt image is written and read back, then verified through a fresh open. A 7.26 GiB Debian image is written and read back, and boots. |
 | `clone` | `[UNVERIFIED]` | `[UNVERIFIED]` |
 | `repair-table`, `repair-param`, `author-gpt`, `author-param` | `[UNVERIFIED]` | `[UNVERIFIED]` |
 | `write-idb`, `flash-firmware` | `[UNVERIFIED]`. The ID block layout is measured from rkbin's loader. | `[UNVERIFIED]` |
