@@ -33,7 +33,10 @@
 //!
 //! The plan then reads the start of each of those partitions, and [`contents`]
 //! names what it finds. *"The whole of `rootfs`, which now holds an ext4
-//! filesystem"* says what the write destroys as well as where it lands.
+//! filesystem"* says what the write destroys as well as where it lands. A write
+//! that begins outside every partition is read at its first sector too, which is
+//! where a bootloader sits. The plan names a format it finds there in
+//! [`WritePlan::unpartitioned`].
 //!
 //! The image is judged too. [`image_refusal`] reads its first bytes and refuses a
 //! file a tool unpacks first, such as a compressed stream or an archive. A front-end
@@ -503,6 +506,64 @@ async fn read_holdings<T: Transport>(
     Ok(())
 }
 
+/// Read what a planned write lands on where it begins outside every partition.
+///
+/// It reads from the write's first sector to the next partition, for at most
+/// [`contents::PROBE_LEN`] bytes, and stops short at the flash's end and the
+/// backend's address ceiling, as [`read_holdings`] does. It returns the stretch
+/// when [`contents::identify`] names a format there, and `None` otherwise.
+///
+/// A device with no table, or a damaged one, gets no reading, because only a table
+/// says where the partitions begin. Neither does a DFU board, whose regions are its
+/// whole address space.
+async fn read_unpartitioned<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    plan: &WritePlan,
+    table: &Table,
+    ceiling: AddressCeiling,
+) -> Result<Option<Unpartitioned>> {
+    let Table::Read(table) = table else {
+        return Ok(None);
+    };
+    if table.format == TableFormat::DfuAltInfo {
+        return Ok(None);
+    }
+    let Some(next_partition) = table.unpartitioned_from(plan.lba) else {
+        return Ok(None);
+    };
+
+    // `plan` refused a zero sector size before any caller reaches this.
+    let sector_size = u64::from(plan.flash.sector_size);
+    let readable = (plan.flash.size_bytes / sector_size).min(ceiling.past_last);
+    let probe_sectors = (contents::PROBE_LEN as u64).div_ceil(sector_size);
+    let sectors = probe_sectors
+        .min(next_partition.saturating_sub(plan.lba))
+        .min(readable.saturating_sub(plan.lba));
+    if sectors == 0 {
+        return Ok(None);
+    }
+    let mut head = vec![0u8; (sectors * sector_size) as usize];
+    agent.read(plan.lba, &mut head).await?;
+
+    // What the stretch holds where the write begins. Failing that, the first
+    // bootloader that begins at a sector the write reaches: a write from sector 0 of
+    // an Allwinner card begins on its MBR, and its boot0 is at sector 16, in bytes
+    // already read.
+    let end = plan.lba.saturating_add(plan.sectors).min(next_partition);
+    let found = match contents::identify(&head) {
+        Contents::Format(holds) => Some((plan.lba, holds)),
+        _ => (1..sectors.min(end - plan.lba)).find_map(|index| {
+            let at = (index * sector_size) as usize;
+            contents::boot_stage(&head[at..]).map(|holds| (plan.lba + index, holds))
+        }),
+    };
+    Ok(found.map(|(first_lba, holds)| Unpartitioned {
+        first_lba,
+        sectors: end - first_lba,
+        holds,
+    }))
+}
+
 /// What the device's partition table says about the range a write covers.
 ///
 /// It names what the write would overwrite. A write plan reads the device's
@@ -638,6 +699,47 @@ pub struct WritePlan {
     /// recovery shows its `can_verify: false` to the person confirming it for the
     /// same reason.
     pub read_back: ReadBack,
+    /// What the write's first sectors hold, where the write begins outside every
+    /// partition and they hold a format pyrographer recognizes, or `None`.
+    ///
+    /// [`Touches`] names the partitions a write lands in, and a bootloader lies in
+    /// none of them. On an Allwinner card, boot0 sits at sector 16, ahead of
+    /// partition 1. A write there lands outside every partition, and this field
+    /// names the boot0 it destroys. [`plan_write`] describes the reading.
+    pub unpartitioned: Option<Unpartitioned>,
+}
+
+/// The stretch of a planned write that lies outside every partition, from the
+/// write's first sector, and the format its first sectors hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unpartitioned {
+    /// The stretch's first sector, which is the write's.
+    pub first_lba: u64,
+    /// How many of the write's sectors lie before the next partition.
+    pub sectors: u64,
+    /// The format the stretch's first sectors hold.
+    pub holds: Format,
+}
+
+impl Unpartitioned {
+    /// The stretch and what it holds, as a sentence for a plan.
+    ///
+    /// For example, `sectors 16-1023 lie outside every partition, and hold an
+    /// Allwinner boot0 (eGON.BT0, checksum intact)`.
+    pub fn describe(&self) -> String {
+        let what = self.holds.describe();
+        match self.sectors {
+            1 => format!(
+                "sector {} lies outside every partition, and holds {what}",
+                self.first_lba
+            ),
+            sectors => format!(
+                "sectors {}-{} lie outside every partition, and hold {what}",
+                self.first_lba,
+                self.first_lba.saturating_add(sectors - 1)
+            ),
+        }
+    }
 }
 
 impl WritePlan {
@@ -682,6 +784,14 @@ impl ConfirmedWrite {
 /// each holds in [`Overlap::holds`]. The plan then says what the write destroys as
 /// well as where it lands. Each read is at most [`contents::PROBE_LEN`] bytes.
 ///
+/// A range that begins outside every partition is read at its first sector the
+/// same way, up to the next partition. A format found there goes in
+/// [`WritePlan::unpartitioned`]. That is where a bootloader sits, and a person
+/// reading the plan learns which one the write replaces. A run in no format names
+/// nothing there, because the space before a table's first partition is mostly
+/// padding. The reading needs a table to say where the partitions are, so a device
+/// with none gets no reading.
+///
 /// A raw LBA is planned against the table, but not *gated* on it. The table is read
 /// so the plan can say what the range holds, as [`Touches`] describes. A device
 /// with no table, or a damaged one, is planned for all the same. Writing a fresh
@@ -715,6 +825,7 @@ pub async fn plan_write<T: Transport>(
         ceiling,
     )?;
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
+    planned.unpartitioned = read_unpartitioned(agent, &planned, &table, ceiling).await?;
     Ok(planned)
 }
 
@@ -752,6 +863,9 @@ pub async fn plan_write_partition<T: Transport>(
         ceiling,
     )?;
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
+    // A partition's first sector lies inside it, so this reads nothing. It is asked
+    // all the same, so both ways of aiming a write build the same plan.
+    planned.unpartitioned = read_unpartitioned(agent, &planned, &table, ceiling).await?;
     Ok(planned)
 }
 
@@ -881,6 +995,8 @@ fn plan(
         soc,
         touches,
         read_back,
+        // Read by the caller once the plan has a range, as the holdings are.
+        unpartitioned: None,
     })
 }
 
@@ -994,7 +1110,8 @@ pub const IMAGE_HEAD_LEN: usize = 512;
 ///
 /// `first` is the image's first [`IMAGE_HEAD_LEN`] bytes, or the whole image when
 /// it is shorter. An ID block, which begins `RKNS`, is written raw at sector 64
-/// and is not refused. Neither is a filesystem image, whatever its format.
+/// and is not refused. Neither is any other bootloader
+/// [`contents::boot_stage`] names, nor a filesystem image, whatever its format.
 ///
 /// [`flash`] enforces this answer on the image it is given, through this function,
 /// before a byte goes out. A front-end asks it of a file's first bytes before it
@@ -2042,6 +2159,9 @@ pub async fn clone<S: Transport, D: Transport>(
 ///   from a layout is authoring.
 /// - The primary is damaged and the backup is gone too, so the device holds no copy
 ///   to repair from. That is [`Error::CorruptTable`].
+/// - A rebuilt primary would overwrite a bootloader. An Allwinner boot0 written over
+///   a disk that had a GPT reads as a damaged primary with an intact backup.
+///   Repairing the primary would destroy the boot0.
 ///
 /// A repair rebuilds a damaged copy from an intact one, and never invents a table.
 ///
@@ -2106,6 +2226,12 @@ pub async fn plan_repair_table<T: Transport>(
         partitions: source.partitions.clone(),
         recovery: None,
     });
+    // A rebuilt primary rewrites the sectors after sector 1, where a bootloader
+    // can sit. A rebuilt backup lies at the end of the disk, where none does.
+    if source.direction == GptRepairDirection::PrimaryFromBackup {
+        refuse_overwritten_boot_stage(agent, &source.rebuilt, GptWrite::Repair, &flash, ceiling)
+            .await?;
+    }
     // A rebuilt primary rewrites sector 1, past its header too. A rebuilt backup
     // lies at the end of the disk, and the helper reads nothing for it.
     let boot_fixup =
@@ -2723,6 +2849,10 @@ pub async fn plan_author_gpt<T: Transport>(
         recovery: None,
     });
 
+    // The primary covers the sectors a BootROM reads a bootloader from, and a GPT
+    // written over one destroys it, so a bootloader there refuses the plan.
+    refuse_overwritten_boot_stage(agent, &authored.primary, GptWrite::Author, &flash, ceiling)
+        .await?;
     // The primary's protective MBR and header sector are where the disk keeps the
     // JH7110 ROM's fix-up, if it has one.
     let boot_fixup = keep_boot_fixup(agent, &mut authored.primary, sector_size).await?;
@@ -2793,6 +2923,78 @@ fn table_segment(
         bytes,
         touches: sized.touches,
     })
+}
+
+/// Which GPT write a bootloader check is for, so its refusal says what that write
+/// would do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GptWrite {
+    /// A primary rebuilt from the backup.
+    Repair,
+    /// A fresh table from a layout.
+    Author,
+}
+
+/// Refuse a GPT run that would overwrite a bootloader where it lands.
+///
+/// A rebuilt primary rewrites sector 1 up to the table's first usable sector, and
+/// an authored one sector 0 onward. An Allwinner boot0 sits at sector 16, inside a
+/// 128-entry array. Written over a disk that had a GPT, it fails the primary's
+/// entry CRC and leaves the backup intact. The disk then reads as a damaged primary
+/// that a repair would rebuild, over the boot0. `action` says which write it is, so
+/// the refusal says what that write would do.
+///
+/// This asks [`contents::boot_stage`] of the start of every sector the run covers.
+/// A bootloader at any of them refuses the plan, before a byte is written. The read
+/// runs past the run's end, to [`contents::PROBE_LEN`] bytes, so a boot0 that
+/// begins inside the run is judged by its own checksum. It stops short at the
+/// flash's end and the backend's address ceiling.
+async fn refuse_overwritten_boot_stage<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    run: &gpt::RebuiltGpt,
+    action: GptWrite,
+    flash: &FlashInfo,
+    ceiling: AddressCeiling,
+) -> Result<()> {
+    let sector_size = u64::from(flash.sector_size);
+    let run_sectors = (run.bytes.len() as u64).div_ceil(sector_size);
+    let readable = (flash.size_bytes / sector_size).min(ceiling.past_last);
+    let sectors = run_sectors
+        .max((contents::PROBE_LEN as u64).div_ceil(sector_size))
+        .min(readable.saturating_sub(run.lba));
+    if sectors == 0 {
+        return Ok(());
+    }
+    let mut current = vec![0u8; (sectors * sector_size) as usize];
+    agent.read(run.lba, &mut current).await?;
+
+    let last = run.lba + run_sectors - 1;
+    for index in 0..run_sectors.min(sectors) {
+        let at = (index * sector_size) as usize;
+        let Some(format) = contents::boot_stage(&current[at..]) else {
+            continue;
+        };
+        let sector = run.lba + index;
+        let holds = format.describe();
+        let first = run.lba;
+        return Err(Error::InvalidRequest(match action {
+            GptWrite::Repair => format!(
+                "sector {sector} holds {holds}. Repairing the primary GPT rewrites sectors \
+                 {first}-{last} from the backup, so the repair would destroy it. The likely cause \
+                 is a bootloader written over a disk that had a GPT. It overwrote part of the \
+                 primary's entry array, and the backup in the last sector still describes the old \
+                 table. Dump the disk before you change its table"
+            ),
+            GptWrite::Author => format!(
+                "sector {sector} holds {holds}. The new GPT is written over sectors {first}-{last}, \
+                 so writing it would destroy the bootloader. A board that boots from this disk \
+                 reads its bootloader from that sector, and a GPT's entry array cannot share it. \
+                 Dump the disk before you change its table. To replace the bootloader with a GPT, \
+                 overwrite it with a plain write first"
+            ),
+        }));
+    }
+    Ok(())
 }
 
 /// Carry the JH7110 boot ROM's eMMC fix-up into a GPT run bound for the front of
@@ -4720,6 +4922,7 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
+            unpartitioned: None,
         }
     }
 
@@ -5769,15 +5972,19 @@ mod tests {
         let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
             scripted_info_of(1, FLASH_SECTORS as u32),
         )));
+        // The clone begins at sector 0, outside every partition, so the plan reads
+        // the front of the disk last. It reads as zeros, which names nothing.
         let mut dst = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
             scripted_plan_reading(&[
                 (16384, partition_head(b"")),
                 (24576, partition_head(b"")),
                 (32768, partition_head(b"ANDROID!")),
+                (0, partition_head(b"")),
             ]),
         )));
 
         let plan = pollster::block_on(plan_clone(&mut src, &mut dst, None)).expect("a plan");
+        assert_eq!(plan.destination.unpartitioned, None);
 
         let Touches::Partitions(overlaps) = &plan.destination.touches else {
             panic!("the destination has a table");
@@ -5792,6 +5999,111 @@ mod tests {
             Some(Contents::Format(Format::AndroidBoot(Some(0)))),
             "every partition is read, the last as much as the first"
         );
+    }
+
+    /// A write into the bootloader region of a Rockchip board names the ID block it
+    /// replaces. The stretch runs from the write's first sector, and the plan reads
+    /// it there.
+    #[test]
+    fn a_write_that_begins_outside_every_partition_names_the_bootloader_there() {
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
+            scripted_plan_reading(&[(64, partition_head(b"RKNS"))]),
+        )));
+
+        // 8000 sectors at sector 64, all of them before `uboot` at 16384.
+        let plan =
+            pollster::block_on(plan_write(&mut agent, 64, 8000 * 512, None)).expect("a plan");
+
+        assert_eq!(plan.touches, Touches::Partitions(Vec::new()));
+        let unpartitioned = plan.unpartitioned.as_ref().expect("an ID block is there");
+        assert_eq!(unpartitioned.first_lba, 64);
+        assert_eq!(unpartitioned.sectors, 8000);
+        assert_eq!(unpartitioned.holds, Format::RockchipIdBlock);
+        assert_eq!(
+            unpartitioned.describe(),
+            "sectors 64-8063 lie outside every partition, and hold a Rockchip ID block (RKNS)"
+        );
+
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// A write that runs from the bootloader region into a partition is reported
+    /// in both halves. The stretch outside every partition ends where `uboot`
+    /// begins, and `uboot` is read as any partition is.
+    #[test]
+    fn a_write_from_the_bootloader_region_into_a_partition_reports_both() {
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
+            scripted_plan_reading(&[
+                (16384, partition_head(&[0xd0, 0x0d, 0xfe, 0xed])),
+                (64, partition_head(b"RKNS")),
+            ]),
+        )));
+
+        let plan =
+            pollster::block_on(plan_write(&mut agent, 64, 16384 * 512, None)).expect("a plan");
+
+        let Touches::Partitions(overlaps) = &plan.touches else {
+            panic!("the device has a table: {:?}", plan.touches);
+        };
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].name, "uboot");
+        assert_eq!(overlaps[0].covered, 64);
+        let unpartitioned = plan.unpartitioned.expect("an ID block is there");
+        assert_eq!(
+            unpartitioned.sectors,
+            16384 - 64,
+            "the stretch stops where uboot begins"
+        );
+
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// An Allwinner card, end to end: its MBR names partition 1 at sector 2048,
+    /// and a write at sector 16 lands on the boot0 there.
+    #[test]
+    fn a_write_over_an_allwinner_boot0_names_it_and_its_checksum() {
+        let sector_zero = crate::testing::mbr_sector(&[
+            crate::testing::mbr_entry(0x80, 0x0c, 2048, 100_000),
+            crate::testing::mbr_entry(0x00, 0x83, 102_048, 1_000_000),
+        ]);
+        let mut boot0 = crate::testing::allwinner_boot0(24 * 1024);
+        boot0.resize(contents::PROBE_LEN, 0);
+
+        // The geometry, the loader, no GPT, the parameter search with the MBR in
+        // its probe of sector 0, and then the boot0 the write begins on.
+        let mut steps = scripted_info(1);
+        steps.extend(scripted_chip_version(3));
+        steps.extend(scripted_read(4, gpt::HEADER_LBA, vec![0u8; 512]));
+        for (index, location) in rkparam::LOCATIONS.iter().enumerate() {
+            let body = match location.lba {
+                0 => sector_zero.clone(),
+                _ => vec![0u8; 512],
+            };
+            steps.extend(scripted_read(5 + index as u32, location.lba, body));
+        }
+        steps.extend(scripted_holdings(14, 16, &boot0).0);
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+
+        let plan =
+            pollster::block_on(plan_write(&mut agent, 16, 1008 * 512, None)).expect("a plan");
+
+        assert_eq!(plan.touches, Touches::Partitions(Vec::new()));
+        assert_eq!(
+            plan.unpartitioned.expect("a boot0 is there").describe(),
+            "sectors 16-1023 lie outside every partition, and hold an Allwinner boot0 \
+             (eGON.BT0, checksum intact)"
+        );
+
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
     }
 
     /// `total_bytes` is what `Progress::Started` announces, and what a caller
@@ -5824,11 +6136,12 @@ mod tests {
     /// A board with a damaged primary and an intact backup, and the reads a repair
     /// plan makes to establish that.
     ///
-    /// The reads are the geometry, the loader, the damaged primary, the backup, and
-    /// then the disk's first two sectors, where a JH7110 eMMC keeps its boot ROM's
-    /// fix-up. This board's carry none. It returns the steps and the backup bytes a
-    /// repair rebuilds from. A test computes from them the exact primary the write
-    /// is expected to lay down.
+    /// The reads are the geometry, the loader, the damaged primary and the backup.
+    /// Then come the sectors the rebuilt primary would overwrite, which hold no
+    /// bootloader, and the disk's first two sectors, where a JH7110 eMMC keeps its
+    /// boot ROM's fix-up. This board's carry none. It returns the steps and the
+    /// backup bytes a repair rebuilds from. A test computes from them the exact
+    /// primary the write is expected to lay down.
     fn scripted_repairable(entries: &[Vec<u8>]) -> (Vec<Step>, Vec<u8>, Vec<u8>, u64) {
         let (mut primary, _) = crate::testing::gpt_table(entries);
         primary[0x28] ^= 0xff; // the primary's own header CRC no longer holds
@@ -5848,7 +6161,11 @@ mod tests {
             backup_array_lba,
             backup_array_sector.clone(),
         ));
-        steps.extend(scripted_read(7, 0, vec![0u8; 1024])); // the disk's front
+        // The sectors from 1, where the rebuilt primary lands, read as far as a
+        // probe reaches for a bootloader before the repair is planned (7-11).
+        let (scan, next) = crate::testing::scripted_holdings(7, 1, &vec![0u8; contents::PROBE_LEN]);
+        steps.extend(scan);
+        steps.extend(scripted_read(next, 0, vec![0u8; 1024])); // the disk's front (12)
 
         (steps, backup_header, backup_array_sector, backup_lba)
     }
@@ -5901,8 +6218,8 @@ mod tests {
         let (mut steps, backup_header, backup_array, backup_lba) = scripted_repairable(&entries);
 
         // The very bytes the codec will rebuild, so the scripted write and its
-        // read-back assert them. The plan's tags run to 7; `repair_table` re-asks
-        // the loader (8), then writes (9) and reads it back (10).
+        // read-back assert them. The plan's tags run to 12; `repair_table` re-asks
+        // the loader (13), then writes (14) and reads it back (15).
         let rebuilt = crate::codec::gpt::rebuild_primary_from_backup(
             &backup_header,
             &backup_array,
@@ -5912,9 +6229,9 @@ mod tests {
         .expect("a well-formed backup")
         .bytes;
 
-        steps.extend(scripted_chip_version(8));
-        steps.extend(scripted_write(9, 1, rebuilt.clone()));
-        steps.extend(scripted_read(10, 1, rebuilt.clone()));
+        steps.extend(scripted_chip_version(13));
+        steps.extend(scripted_write(14, 1, rebuilt.clone()));
+        steps.extend(scripted_read(15, 1, rebuilt.clone()));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -6074,9 +6391,9 @@ mod tests {
         let entries = a_boards_partitions();
         let (mut steps, ..) = scripted_repairable(&entries);
         // The re-ask before the write answers as an RK3588, not the RK3576 the
-        // plan named. It is command 8, and the write never reaches command 9.
+        // plan named. It is command 13, and the write never reaches command 14.
         let rk3588 = [0x38, 0x38, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        steps.extend(scripted_chip_version_of(8, &rk3588));
+        steps.extend(scripted_chip_version_of(13, &rk3588));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -6446,10 +6763,14 @@ mod tests {
 
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
-        steps.extend(scripted_read(4, 0, vec![0u8; 1024])); // the disk's front: no fix-up
-        steps.extend(scripted_chip_version(5)); // reverify on the confirmed write
+        // The sectors the primary covers, read for a bootloader before the table is
+        // planned: blank, so nothing is there.
+        let (scan, tag) = crate::testing::scripted_holdings(4, 0, &vec![0u8; contents::PROBE_LEN]);
+        steps.extend(scan);
+        steps.extend(scripted_read(tag, 0, vec![0u8; 1024])); // the disk's front: no fix-up
+        steps.extend(scripted_chip_version(tag + 1)); // reverify on the confirmed write
         let (writes, tag) =
-            scripted_transfer(6, authored.primary.lba, &authored.primary.bytes, true);
+            scripted_transfer(tag + 2, authored.primary.lba, &authored.primary.bytes, true);
         steps.extend(writes);
         let (reads, tag) =
             scripted_transfer(tag, authored.primary.lba, &authored.primary.bytes, false);
@@ -6685,6 +7006,112 @@ mod tests {
             "{error:?}"
         );
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// An Allwinner boot0 written at sector 16 of a disk that had a GPT reads as a
+    /// damaged primary with an intact backup. Repairing the primary would put the
+    /// old entry array back over the boot0, so the plan refuses, and nothing is
+    /// written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn repairing_a_primary_gpt_over_an_allwinner_boot0_is_refused() {
+        let layout = Layout::parse_native("boot 2048 2048\nroot 4096 2048\n", FIXUP_DISK_SECTORS)
+            .expect("a well-formed layout");
+        let table = author_gpt(&layout, FIXUP_DISK_SECTORS, 512).expect("a well-formed table");
+        let mut disk = vec![0u8; (FIXUP_DISK_SECTORS * 512) as usize];
+        disk[..table.primary.bytes.len()].copy_from_slice(&table.primary.bytes);
+        let at = (table.backup.lba * 512) as usize;
+        disk[at..at + table.backup.bytes.len()].copy_from_slice(&table.backup.bytes);
+        let boot0 = crate::testing::allwinner_boot0(24 * 1024);
+        disk[16 * 512..16 * 512 + boot0.len()].copy_from_slice(&boot0);
+        let (path, mut agent) = a_block_agent_holding("boot0-repair", &disk);
+
+        let error = pollster::block_on(plan_repair_table(&mut agent, None))
+            .expect_err("the repair would overwrite the boot0");
+        let Error::InvalidRequest(why) = &error else {
+            panic!("a refusal: {error:?}");
+        };
+        assert!(
+            why.starts_with(
+                "sector 16 holds an Allwinner boot0 (eGON.BT0, checksum intact). Repairing the \
+                 primary GPT rewrites sectors 1-33"
+            ),
+            "{why}"
+        );
+        drop(agent);
+
+        assert_eq!(
+            std::fs::read(&path).expect("the disk"),
+            disk,
+            "nothing written"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// An Allwinner card: an MBR in sector 0, a boot0 at sector 16, and its first
+    /// partition at sector 2048.
+    #[cfg(target_os = "linux")]
+    fn an_allwinner_card() -> Vec<u8> {
+        let mut disk = vec![0u8; (FIXUP_DISK_SECTORS * 512) as usize];
+        let sector_zero =
+            crate::testing::mbr_sector(&[crate::testing::mbr_entry(0x80, 0x0c, 2048, 2048)]);
+        disk[..512].copy_from_slice(&sector_zero);
+        let boot0 = crate::testing::allwinner_boot0(24 * 1024);
+        disk[16 * 512..16 * 512 + boot0.len()].copy_from_slice(&boot0);
+        disk
+    }
+
+    /// Authoring a GPT over an Allwinner boot0 would destroy the bootloader the
+    /// board reads from sector 16, so the plan refuses, and nothing is written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn authoring_a_gpt_over_an_allwinner_boot0_is_refused() {
+        let disk = an_allwinner_card();
+        let (path, mut agent) = a_block_agent_holding("boot0-author", &disk);
+        let layout = Layout::parse_native("boot 2048 2048\n", FIXUP_DISK_SECTORS)
+            .expect("a well-formed layout");
+
+        let error = pollster::block_on(plan_author_gpt(&mut agent, &layout, None))
+            .expect_err("the new table would overwrite the boot0");
+        let Error::InvalidRequest(why) = &error else {
+            panic!("a refusal: {error:?}");
+        };
+        assert!(
+            why.starts_with(
+                "sector 16 holds an Allwinner boot0 (eGON.BT0, checksum intact). The new GPT is \
+                 written over sectors 0-33"
+            ),
+            "{why}"
+        );
+        drop(agent);
+        assert_eq!(
+            std::fs::read(&path).expect("the disk"),
+            disk,
+            "nothing written"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A write from sector 0 of an Allwinner card begins on its MBR, and reaches the
+    /// boot0 at sector 16. The plan names the boot0 by the sector it begins at.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_from_sector_zero_names_the_boot0_it_reaches() {
+        let disk = an_allwinner_card();
+        let (path, mut agent) = a_block_agent_holding("boot0-reach", &disk);
+
+        let plan = pollster::block_on(plan_write(&mut agent, 0, 1024 * 512, None)).expect("a plan");
+        assert_eq!(
+            plan.unpartitioned.expect("the boot0 is reached").describe(),
+            "sectors 16-1023 lie outside every partition, and hold an Allwinner boot0 \
+             (eGON.BT0, checksum intact)"
+        );
+
+        // A write that ends before sector 16 does not reach it, and names nothing.
+        let short = pollster::block_on(plan_write(&mut agent, 0, 8 * 512, None)).expect("a plan");
+        assert_eq!(short.unpartitioned, None);
+        drop(agent);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -6992,6 +7419,10 @@ mod tests {
         assert!(image_refusal(&[0xd0, 0x0d, 0xfe, 0xed]).is_none());
         assert!(image_refusal(b"ANDROID!").is_none());
         assert!(image_refusal(b"hsqs\0\0\0\0").is_none());
+
+        // A bootloader, which is written raw at the sector its BootROM reads.
+        let boot0 = crate::testing::allwinner_boot0(24 * 1024);
+        assert!(image_refusal(&boot0[..IMAGE_HEAD_LEN]).is_none());
     }
 
     /// `flash` refuses a firmware package written raw, from its first bytes,

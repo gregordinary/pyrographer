@@ -3,8 +3,14 @@
 //! A write plan reads the start of every partition the write lands in, and this
 //! module names what it finds there. "The whole of `rootfs`" says where a write
 //! lands. "The whole of `rootfs`, which now holds an ext4 filesystem" also says
-//! what the write destroys. The same reading judges an image before it is written,
-//! so a compressed or archived file is refused rather than written raw.
+//! what the write destroys. A write that begins outside every partition is read at
+//! its first sector the same way, which is where a bootloader sits. The same
+//! reading judges an image before it is written, so a compressed or archived file
+//! is refused rather than written raw.
+//!
+//! [`boot_stage`] is the part of the reading that names a bootloader. A GPT repair
+//! asks it of every sector the repair would overwrite. A bootloader written over a
+//! GPT's entry array looks like a damaged primary table.
 //!
 //! It names a format and nothing more. A filesystem is recognized by its
 //! superblock and is not mounted, walked or checked. A compressed stream is
@@ -32,6 +38,9 @@
 //! | Devicetree blob, FIT image | 0 | `D0 0D FE ED` | **\[DOC\]** the Devicetree Specification |
 //! | U-Boot legacy image | 0 | `27 05 19 56` | **\[DOC\]** U-Boot's `image.h` |
 //! | Rockchip ID block | 0 | `RKNS` | As [`idb`] reads it |
+//! | Rockchip ID block, legacy | 0 | `55 AA F0 0F` under the RC4 key in [`rc4`], so `3B 8C DC FC` on the flash | **\[COMMUNITY\]** |
+//! | Allwinner boot0 | 4 | `eGON.BT0`, then its checksum | **\[COMMUNITY\]** the linux-sunxi wiki |
+//! | Amlogic boot image | 16 | `@AML` | **\[COMMUNITY\]** |
 //! | Rockchip package, archive, loader | 0 | As [`rkfw`] reads them | As [`rkfw`] reads them |
 //! | Rockchip resource image | 0 | `RSCE` | **\[COMMUNITY\]** |
 //! | Rockchip kernel image | 0 | `KRNL` | **\[COMMUNITY\]** |
@@ -46,9 +55,12 @@
 //! A magic of four bytes or fewer is checked with a second field where the format
 //! has one, so ordinary data matches it less often. The ext check also reads the
 //! block size, the FAT check reads the whole parameter block, and the JFFS2 check
-//! reads the node type. A match is still a reading of a few bytes, and a person
-//! decides what it means.
+//! reads the node type. The Amlogic and legacy ID block magics are checked alone.
+//! A match is still a reading of a few bytes, and a person decides what it means.
+//!
+//! [`rc4`]: super::rc4
 
+use super::rc4::{MASKROM_RC4_KEY, rc4};
 use super::{android_image, idb, rkfw};
 
 /// How many bytes from the start of a run [`identify`] reads, at most.
@@ -154,6 +166,13 @@ pub enum Format {
     UImage,
     /// A Rockchip ID block, `RKNS`.
     RockchipIdBlock,
+    /// A legacy Rockchip ID block, whose first sector is scrambled with the RC4 key
+    /// in [`rc4`](super::rc4).
+    RockchipLegacyIdBlock,
+    /// An Allwinner boot0 or SPL, `eGON.BT0`, with what its checksum says.
+    AllwinnerBoot0(Checksum),
+    /// An Amlogic boot image, `@AML`.
+    AmlogicBoot,
     /// A Rockchip firmware package, its archive, or a loader container.
     Rockchip(rkfw::Container),
     /// A Rockchip resource image, `RSCE`.
@@ -198,6 +217,19 @@ impl Format {
             Format::DeviceTree => "a devicetree blob, such as a DTB or a FIT image".to_string(),
             Format::UImage => "a U-Boot legacy image".to_string(),
             Format::RockchipIdBlock => "a Rockchip ID block (RKNS)".to_string(),
+            Format::RockchipLegacyIdBlock => {
+                "a legacy Rockchip ID block (RC4-scrambled)".to_string()
+            }
+            Format::AllwinnerBoot0(Checksum::Intact) => {
+                "an Allwinner boot0 (eGON.BT0, checksum intact)".to_string()
+            }
+            Format::AllwinnerBoot0(Checksum::Fails) => {
+                "an Allwinner boot0 (eGON.BT0) that fails its checksum".to_string()
+            }
+            Format::AllwinnerBoot0(Checksum::Unchecked) => "an Allwinner boot0 (eGON.BT0), longer \
+                 than the bytes read, so its checksum is unchecked"
+                .to_string(),
+            Format::AmlogicBoot => "an Amlogic boot image (@AML)".to_string(),
             Format::Rockchip(container) => container.describe().to_string(),
             Format::RockchipResource => "a Rockchip resource image (RSCE)".to_string(),
             Format::RockchipKernel => "a Rockchip kernel image (KRNL)".to_string(),
@@ -206,6 +238,17 @@ impl Format {
             Format::Compressed(compression) => compression.describe().to_string(),
         }
     }
+}
+
+/// What a boot image's own checksum says about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checksum {
+    /// The checksum holds over the length the header records.
+    Intact,
+    /// The checksum does not hold, or the header records a length no image has.
+    Fails,
+    /// The image is longer than the bytes read, so the checksum was not computed.
+    Unchecked,
 }
 
 /// A compressed stream [`identify`] recognizes.
@@ -294,7 +337,6 @@ fn at_start(bytes: &[u8]) -> Option<Format> {
     }
 
     let magic: &[(&[u8], Format)] = &[
-        (idb::MAGIC, Format::RockchipIdBlock),
         (b"RSCE", Format::RockchipResource),
         (b"KRNL", Format::RockchipKernel),
         (b"XFSB", Format::Xfs),
@@ -319,6 +361,10 @@ fn at_start(bytes: &[u8]) -> Option<Format> {
     if let Some((_, format)) = magic.iter().find(|(magic, _)| bytes.starts_with(magic)) {
         return Some(*format);
     }
+    if let Some(format) = boot_stage(bytes) {
+        return Some(format);
+    }
+
     if bytes.starts_with(b"hsqs") {
         return Some(Format::SquashFs {
             major: u16_le(bytes, 28)?,
@@ -341,6 +387,83 @@ fn at_start(bytes: &[u8]) -> Option<Format> {
         return Some(Format::Tar);
     }
     None
+}
+
+/// The bootloader whose header begins `bytes`, or `None`.
+///
+/// A bootloader is the code a BootROM reads from a fixed sector, ahead of every
+/// partition. This names the four kinds [`identify`] recognizes: the Rockchip ID
+/// block in both of its forms, an Allwinner boot0 and an Amlogic boot image. An
+/// Allwinner boot0 carries a checksum, and the answer says whether it holds.
+///
+/// [`identify`] asks this of a run's start. A GPT repair asks it of the start of
+/// every sector it would overwrite. An Allwinner boot0 sits at sector 16, inside a
+/// GPT's entry array.
+pub fn boot_stage(bytes: &[u8]) -> Option<Format> {
+    if bytes.starts_with(idb::MAGIC) {
+        return Some(Format::RockchipIdBlock);
+    }
+    if is_legacy_id_block(bytes) {
+        return Some(Format::RockchipLegacyIdBlock);
+    }
+    if bytes.get(4..12) == Some(b"eGON.BT0") {
+        return Some(Format::AllwinnerBoot0(egon_checksum(bytes)));
+    }
+    if bytes.get(16..20) == Some(b"@AML") {
+        return Some(Format::AmlogicBoot);
+    }
+    None
+}
+
+/// Whether `bytes` begins with a legacy Rockchip ID block.
+///
+/// The block's first sector is stored scrambled with the RC4 key, and the check
+/// unscrambles it and reads the magic. The key and the magic are both fixed, so the
+/// scrambled sector always begins `3B 8C DC FC`.
+fn is_legacy_id_block(bytes: &[u8]) -> bool {
+    bytes
+        .get(..idb::SECTOR_LEN)
+        .is_some_and(|sector| rc4(&MASKROM_RC4_KEY, sector).starts_with(&idb::LEGACY_MAGIC))
+}
+
+/// What an Allwinner boot0's checksum says, from its header at the start of
+/// `bytes`.
+///
+/// The header keeps a checksum at byte 12 and the image's length at byte 16. The
+/// checksum is the wrapping sum of the image's little-endian words, taken with the
+/// checksum's own word replaced by the stamp `0x5F0A6C39`. A length that is not a
+/// whole number of words, or that is shorter than the header, fails. An image
+/// longer than `bytes` is unchecked. **\[COMMUNITY\]** the linux-sunxi wiki.
+fn egon_checksum(bytes: &[u8]) -> Checksum {
+    const STAMP: u32 = 0x5f0a_6c39;
+    const CHECKSUM_WORD: usize = 3;
+    let (Some(stored), Some(length)) = (u32_le(bytes, 12), u32_le(bytes, 16)) else {
+        return Checksum::Unchecked;
+    };
+    let length = length as usize;
+    if !length.is_multiple_of(4) || length < 20 {
+        return Checksum::Fails;
+    }
+    let Some(image) = bytes.get(..length) else {
+        return Checksum::Unchecked;
+    };
+    let sum = image
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .fold(0u32, |sum, (index, word)| {
+            let word = match index {
+                CHECKSUM_WORD => STAMP,
+                _ => u32::from_le_bytes(*word),
+            };
+            sum.wrapping_add(word)
+        });
+    if sum == stored {
+        Checksum::Intact
+    } else {
+        Checksum::Fails
+    }
 }
 
 /// JFFS2's magic, `0x1985`, followed by a node type it defines, in either byte
@@ -501,6 +624,7 @@ fn size(len: usize) -> String {
 mod tests {
     use super::*;
     use crate::codec::sparse;
+    use crate::testing::allwinner_boot0;
 
     /// A run of `len` zeros with `magic` written at `at`.
     fn with(len: usize, at: usize, magic: &[u8]) -> Vec<u8> {
@@ -771,6 +895,87 @@ mod tests {
         assert_eq!(
             Contents::Unrecognized.describe(),
             "holds data in no format pyrographer recognizes"
+        );
+    }
+
+    #[test]
+    fn an_allwinner_boot0_says_whether_its_checksum_holds() {
+        let image = allwinner_boot0(24 * 1024);
+        assert_eq!(
+            named(&image),
+            Some(Format::AllwinnerBoot0(Checksum::Intact))
+        );
+
+        let mut damaged = image.clone();
+        damaged[10_000] ^= 0x01;
+        assert_eq!(
+            named(&damaged),
+            Some(Format::AllwinnerBoot0(Checksum::Fails))
+        );
+
+        // Read short of its length, the image is recognized and not judged.
+        assert_eq!(
+            named(&image[..4096]),
+            Some(Format::AllwinnerBoot0(Checksum::Unchecked))
+        );
+
+        // A length that is not a whole number of words is no image's.
+        let mut odd = image.clone();
+        odd[16..20].copy_from_slice(&(24 * 1024 - 2u32).to_le_bytes());
+        assert_eq!(named(&odd), Some(Format::AllwinnerBoot0(Checksum::Fails)));
+    }
+
+    /// A legacy ID block is recognized in the scrambled form the flash holds, and
+    /// not in its plaintext.
+    #[test]
+    fn a_legacy_rockchip_id_block_is_recognized_by_its_scrambled_magic() {
+        let mut plain = vec![0u8; 512];
+        plain[..4].copy_from_slice(&idb::LEGACY_MAGIC);
+        plain[12..14].copy_from_slice(&4u16.to_le_bytes());
+        let scrambled = rc4(&MASKROM_RC4_KEY, &plain);
+
+        assert_eq!(&scrambled[..4], &[0x3b, 0x8c, 0xdc, 0xfc]);
+        assert_eq!(named(&scrambled), Some(Format::RockchipLegacyIdBlock));
+        assert_eq!(named(&plain), None);
+        // The check unscrambles a whole sector, so a shorter run is not judged.
+        assert_eq!(named(&scrambled[..64]), None);
+    }
+
+    #[test]
+    fn an_amlogic_boot_image_is_named_by_its_magic_16_bytes_in() {
+        assert_eq!(named(&with(4096, 16, b"@AML")), Some(Format::AmlogicBoot));
+        assert_eq!(named(&with(4096, 0, b"@AML")), None);
+    }
+
+    /// `boot_stage` names bootloaders and nothing else.
+    #[test]
+    fn boot_stage_names_only_bootloaders() {
+        assert_eq!(boot_stage(b"RKNS"), Some(Format::RockchipIdBlock));
+        assert_eq!(
+            boot_stage(&allwinner_boot0(8192)),
+            Some(Format::AllwinnerBoot0(Checksum::Intact))
+        );
+        assert_eq!(
+            boot_stage(&with(512, 16, b"@AML")),
+            Some(Format::AmlogicBoot)
+        );
+        assert_eq!(boot_stage(&ext_superblock(0x3c, 0x2c2, 0x46b)), None);
+        assert_eq!(boot_stage(&[0x1f, 0x8b, 0x08, 0x00]), None);
+    }
+
+    #[test]
+    fn a_bootloader_reads_as_a_predicate() {
+        assert_eq!(
+            Contents::Format(Format::AllwinnerBoot0(Checksum::Intact)).describe(),
+            "holds an Allwinner boot0 (eGON.BT0, checksum intact)"
+        );
+        assert_eq!(
+            Contents::Format(Format::AllwinnerBoot0(Checksum::Fails)).describe(),
+            "holds an Allwinner boot0 (eGON.BT0) that fails its checksum"
+        );
+        assert_eq!(
+            Contents::Format(Format::AmlogicBoot).describe(),
+            "holds an Amlogic boot image (@AML)"
         );
     }
 }

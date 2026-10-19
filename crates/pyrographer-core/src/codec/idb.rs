@@ -66,6 +66,14 @@ pub const MAX_SECTORS: u64 = 7104;
 /// The four bytes an `RKNS` header begins with.
 pub const MAGIC: &[u8; 4] = b"RKNS";
 
+/// The four bytes a legacy ID block's first sector begins with, unscrambled.
+///
+/// The legacy block predates `RKNS`. Its first sector is stored scrambled with the
+/// key in [`rc4`](super::rc4), so the flash holds `3B 8C DC FC` where this magic
+/// is. This module builds no legacy block, and
+/// [`contents`](super::contents) recognizes one. **\[COMMUNITY\]**
+pub const LEGACY_MAGIC: [u8; 4] = [0x55, 0xaa, 0xf0, 0x0f];
+
 /// Where the header keeps its hashed length and its image count.
 const OFF_SIZE_AND_COUNT: usize = 8;
 /// Where the header names its hash algorithm.

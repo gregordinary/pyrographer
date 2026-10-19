@@ -149,6 +149,20 @@ The image in this plan is 14 sectors too long for `uboot`. The device accepts th
 the sectors after `uboot` are valid sectors. pyrographer refuses the same write aimed by name,
 as [Addressing a partition by name](partition-tables.md#addressing-a-partition-by-name) shows.
 
+A write that begins outside every partition reads the sectors it begins at, the same way. If
+they hold a format pyrographer recognizes, the `touches` line leads with it. That is usually the
+bootloader the write replaces, such as the boot0 an Allwinner card keeps at sector 16:
+
+```text
+  touches      sectors 16-1023 lie outside every partition, and hold an Allwinner boot0 (eGON.BT0, checksum intact)
+```
+
+The sentence names the stretch from the write's first sector to the next partition. A write from
+sector 0 begins on the card's MBR. So the plan also looks for a bootloader at each sector the
+write reaches in its first 68 KiB. It names the first one it finds, by the sector it begins at. Where the
+write runs on into a partition, the partition follows on the next line. Where the sectors hold
+data in no format pyrographer recognizes, the plan names nothing there.
+
 On a board with no partition table, the plan says so:
 
 ```text

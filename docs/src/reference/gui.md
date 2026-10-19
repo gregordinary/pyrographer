@@ -347,6 +347,9 @@ of `uboot`, and 100 sectors of `trust`" names what the write replaces. If you me
 `boot`, cancel the plan. What each partition holds now is read from its first 68 KiB, as
 [The touches line](cli/flash.md#the-touches-line) describes.
 
+A write that begins outside every partition is read there too. The line then leads with the
+bootloader it found, in the sentence the CLI prints.
+
 ### Typed confirmation
 
 To confirm, type the destination's bus address, such as `003:12`. It is the same string the
@@ -408,7 +411,10 @@ already agree, or the board has no table of that format, there is nothing to rep
 says so, and nothing is written. An eMMC keeps a single parameter copy, so a damaged one there
 has no other copy to be rebuilt from. Author a fresh table instead.
 
-An MBR is read and shown, and has no repair button.
+If a bootloader begins in the sectors a rebuilt primary GPT would overwrite, the repair is
+refused.
+[A bootloader where the primary GPT goes](cli/partition-tables.md#a-bootloader-where-the-primary-gpt-goes)
+describes the refusal. An MBR is read and shown, and has no repair button.
 
 ### Authoring a table
 

@@ -552,8 +552,9 @@ fn a_plan_whose_named_soc_matches_the_loader_can_be_confirmed() {
 /// plan.
 ///
 /// The script answers the geometry and the loader, then the damaged primary and the
-/// intact backup that follows it, then the disk's first two sectors, which carry no
-/// JH7110 boot ROM fix-up.
+/// intact backup that follows it. Then come the sectors the rebuilt primary would
+/// overwrite, read as far as a probe reaches, which hold no bootloader, and the
+/// disk's first two sectors, which carry no JH7110 boot ROM fix-up.
 fn scripted_repair(entries: &[Vec<u8>]) -> Vec<Step> {
     let (mut primary, _) = gpt_table(entries);
     primary[0x28] ^= 0xff; // the primary's own header CRC no longer holds
@@ -567,7 +568,9 @@ fn scripted_repair(entries: &[Vec<u8>]) -> Vec<Step> {
     steps.extend(scripted_read(4, 1, primary)); // the damaged primary, at sector 1
     steps.extend(scripted_read(5, backup_lba, backup_header)); // the backup header
     steps.extend(scripted_read(6, backup_array_lba, sector(&backup_array))); // its array
-    steps.extend(scripted_read(7, 0, vec![0u8; 1024])); // the disk's front
+    let (scan, next) = scripted_holdings(7, 1, &partition_head(b"")); // from sector 1
+    steps.extend(scan);
+    steps.extend(scripted_read(next, 0, vec![0u8; 1024])); // the disk's front
     steps
 }
 
@@ -665,11 +668,18 @@ fn planning_a_repair_on_a_healthy_table_fails_rather_than_waiting() {
 fn authoring_a_gpt_parses_the_layout_and_leaves_a_plan_waiting() {
     // `execute` reads the geometry to parse the layout, then `plan_author_gpt` reads
     // the geometry and the loader again: info is two commands, chip_version one. It
-    // then reads the disk's first two sectors for the JH7110 boot ROM's fix-up.
+    // reads the sectors its primary covers for a bootloader, and then the disk's
+    // first two sectors for the JH7110 boot ROM's fix-up.
     let mut steps = scripted_info(1); // execute's info: tags 1, 2
     steps.extend(scripted_info(3)); // the verb's info: tags 3, 4
     steps.extend(scripted_chip_version(5)); // the loader: tag 5
-    steps.extend(scripted_read(6, 0, vec![0u8; 1024])); // the disk's front: tag 6
+    let (scan, tag) = pyrographer_core::testing::scripted_holdings(
+        6,
+        0,
+        &vec![0u8; pyrographer_core::codec::contents::PROBE_LEN],
+    );
+    steps.extend(scan); // the bootloader check: blank, so nothing is there
+    steps.extend(scripted_read(tag, 0, vec![0u8; 1024])); // the disk's front
 
     let mut session = a_session(steps);
     let soc = Soc::parse("rk3576").expect("pinned");
@@ -734,6 +744,7 @@ fn a_plan_awaiting_a_coordinate(destination: &DeviceInfo) -> Pending {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
+            unpartitioned: None,
         }),
         confirmation: Confirmation::asked_of(
             ConfirmBy::Coordinate,
@@ -960,11 +971,12 @@ fn a_busy_board_cannot_be_re_pointed_and_its_agent_comes_home_to_it() {
 #[test]
 fn a_clone_plan_borrows_both_boards_and_hands_both_back() {
     // The target (destination) answers a full survey and the reads of each
-    // partition's start. The source answers one info read, which is all
+    // partition's start, then the read of its front, where the clone begins
+    // outside every partition. The source answers one info read, which is all
     // `plan_clone` asks of the board being copied.
     let mut steps = scripted_plan_with_gpt(1, &a_boards_partitions());
     let mut tag = 6;
-    for lba in [16384, 24576, 32768] {
+    for lba in [16384, 24576, 32768, 0] {
         let (reads, next) = scripted_holdings(tag, lba, &partition_head(b""));
         steps.extend(reads);
         tag = next;

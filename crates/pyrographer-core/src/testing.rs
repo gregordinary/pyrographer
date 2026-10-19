@@ -521,6 +521,29 @@ pub fn mbr_sector(entries: &[[u8; 16]]) -> Vec<u8> {
     sector
 }
 
+/// An Allwinner boot0 of `length` bytes, its header at the start and its checksum
+/// correct.
+///
+/// The bytes after the header are a counting pattern, so a test that flips one
+/// breaks the checksum. The checksum is the wrapping sum of the image's
+/// little-endian words, taken with the stamp `0x5F0A6C39` in the checksum's own
+/// place. `length` is a whole number of words.
+pub fn allwinner_boot0(length: usize) -> Vec<u8> {
+    let mut image: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
+    image[0..4].copy_from_slice(&0xea00_0016u32.to_le_bytes()); // an ARM branch
+    image[4..12].copy_from_slice(b"eGON.BT0");
+    image[16..20].copy_from_slice(&(length as u32).to_le_bytes());
+    image[12..16].copy_from_slice(&0x5f0a_6c39u32.to_le_bytes());
+    let sum = image
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .fold(0u32, u32::wrapping_add);
+    image[12..16].copy_from_slice(&sum.to_le_bytes());
+    image
+}
+
 /// A Rockchip board's partitions, as a GPT records them: a bootloader region
 /// outside every partition, then contiguous partitions.
 pub fn a_boards_partitions() -> Vec<Vec<u8>> {

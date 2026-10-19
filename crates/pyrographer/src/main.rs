@@ -38,7 +38,7 @@ use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UsbTransport, W
 use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, UBoot};
 use pyrographer_core::verbs::{
     ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, ParamAuthorSource, ParamMedium,
-    SegmentedPlan, TableAction, Touches, WritePlan,
+    SegmentedPlan, TableAction, Touches, Unpartitioned, WritePlan,
 };
 use pyrographer_core::{Error, Result, verbs};
 
@@ -1402,14 +1402,21 @@ const PARTITIONS_LISTED: usize = 12;
 ///
 /// Under each partition the plan read, a second line says what it holds now:
 /// "now holds an ext4 filesystem". That is what the write destroys, where the
-/// first line says only where it lands.
+/// first line says only where it lands. A write that begins outside every
+/// partition, on a format the plan recognized there, leads with core's sentence
+/// for it: "sectors 64-8063 lie outside every partition, and hold a Rockchip ID
+/// block (RKNS)". That is the bootloader the write replaces.
 ///
 /// It also states what it does not know. A device with no table, and a device
 /// whose table is damaged, both still get a planned write, and the plan says so
 /// plainly. An empty list of partitions would read as "this write touches
 /// nothing", on a board where it can touch everything.
-fn render_touches(touches: &Touches) -> String {
-    let lines: Vec<String> = match touches {
+fn render_touches(touches: &Touches, unpartitioned: Option<&Unpartitioned>) -> String {
+    let mut lines: Vec<String> = unpartitioned
+        .map(Unpartitioned::describe)
+        .into_iter()
+        .collect();
+    lines.extend(match touches {
         Touches::NoTable => {
             vec!["nothing that can be named: this device has no partition table".to_string()]
         }
@@ -1420,6 +1427,10 @@ fn render_touches(touches: &Touches) -> String {
             detail.clone(),
         ],
 
+        // The sentence above already says the sectors lie outside every partition.
+        Touches::Partitions(overlaps) if overlaps.is_empty() && unpartitioned.is_some() => {
+            Vec::new()
+        }
         Touches::Partitions(overlaps) if overlaps.is_empty() => {
             vec!["no partition: these sectors lie outside every one of them".to_string()]
         }
@@ -1445,7 +1456,7 @@ fn render_touches(touches: &Touches) -> String {
             }
             lines
         }
-    };
+    });
 
     // The first line carries the label, and the rest line up under its value.
     lines
@@ -1509,7 +1520,7 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
         human_bytes(plan.image_bytes),
         plan.lba,
         plan.sectors,
-        render_touches(&plan.touches),
+        render_touches(&plan.touches, plan.unpartitioned.as_ref()),
         device.medium_word(),
         human_bytes(plan.flash.size_bytes),
         plan.flash.size_bytes / sector_size,
@@ -1924,7 +1935,7 @@ fn render_clone_plan(source: &Chosen, destination: &Chosen, plan: &ClonePlan) ->
         // and a clone overwrites all of it, so this is every partition the
         // device has. That is a long list on an Android layout, and it is the
         // right list: it is what the clone destroys.
-        render_touches(&write.touches),
+        render_touches(&write.touches, write.unpartitioned.as_ref()),
         // The destination's gate too, for the same reason.
         destination.render_gate(&write.soc, &write.chip_version),
         // And the destination's read-back, in the backend's own words, because
@@ -5237,7 +5248,7 @@ mod tests {
     use super::*;
     use pyrographer_core::agent::FlashInfo;
     use pyrographer_core::agent::ReadBack;
-    use pyrographer_core::codec::contents::{Contents, Format};
+    use pyrographer_core::codec::contents::{Checksum, Contents, Format};
     use pyrographer_core::codec::splhdr::Origin;
     use pyrographer_core::partition::{Overlap, Partition, TableFormat, TableRecovery};
     use pyrographer_core::recovery::{PlannedStage, StageKind};
@@ -5782,6 +5793,7 @@ mod tests {
                     holds: None,
                 }]),
                 read_back: ReadBack::PerWindow,
+                unpartitioned: None,
             },
         };
 
@@ -6005,6 +6017,7 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
+            unpartitioned: None,
         };
 
         let rendered = render_plan(&Chosen::Block(a_card()), "boot.img", &plan);
@@ -6056,6 +6069,7 @@ mod tests {
                 soc: None,
                 touches: Touches::NoTable,
                 read_back: ReadBack::PerWindow,
+                unpartitioned: None,
             },
         };
 
@@ -6168,6 +6182,7 @@ mod tests {
                 holds: None,
             }]),
             read_back: ReadBack::PerWindow,
+            unpartitioned: None,
         };
 
         let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
@@ -6228,6 +6243,7 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
+            unpartitioned: None,
         };
         let per_window = render_plan(&a_chosen_board(), "boot.img", &plan);
         assert!(
@@ -6267,6 +6283,7 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
+            unpartitioned: None,
         };
 
         let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
@@ -6506,7 +6523,7 @@ mod tests {
             },
         ]);
 
-        let rendered = render_touches(&touches);
+        let rendered = render_touches(&touches, None);
         assert!(
             rendered.contains("now holds a devicetree blob, such as a DTB or a FIT image"),
             "what the write destroys, under the partition it is in: {rendered}"
@@ -6533,9 +6550,46 @@ mod tests {
     /// meant or a write into a gap, and the plan says it cannot tell which.
     #[test]
     fn a_write_that_lands_in_no_partition_says_so_rather_than_saying_nothing() {
-        let rendered = render_touches(&Touches::Partitions(Vec::new()));
+        let rendered = render_touches(&Touches::Partitions(Vec::new()), None);
         assert!(rendered.contains("no partition"), "{rendered}");
         assert!(rendered.contains("outside"), "{rendered}");
+    }
+
+    /// A write that begins outside every partition, on a bootloader the plan
+    /// recognized, leads with core's sentence for it. With no partition after it,
+    /// that sentence replaces the plain "no partition" line, which it already says.
+    #[test]
+    fn a_write_outside_every_partition_names_the_bootloader_it_replaces() {
+        let boot0 = Unpartitioned {
+            first_lba: 16,
+            sectors: 1008,
+            holds: Format::AllwinnerBoot0(Checksum::Intact),
+        };
+        let rendered = render_touches(&Touches::Partitions(Vec::new()), Some(&boot0));
+        assert!(
+            rendered.contains(
+                "touches      sectors 16-1023 lie outside every partition, and hold an Allwinner \
+                 boot0 (eGON.BT0, checksum intact)"
+            ),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("no partition:"), "{rendered}");
+
+        // A write that runs on into a partition names the stretch first, then the
+        // partition, in the order they sit on the flash.
+        let touches = Touches::Partitions(vec![Overlap {
+            name: "1".to_string(),
+            first_lba: 2048,
+            covered: 100,
+            total: 100_000,
+            holds: Some(Contents::Format(Format::Fat(32))),
+        }]);
+        let rendered = render_touches(&touches, Some(&boot0));
+        let stretch = rendered.find("sectors 16-1023").expect("the stretch");
+        let partition = rendered
+            .find("100 of its 100000 sectors")
+            .expect("the partition");
+        assert!(stretch < partition, "{rendered}");
     }
 
     /// pyrographer can fail to know in two different ways. A board with no table
@@ -6544,13 +6598,16 @@ mod tests {
     /// that nothing was there.
     #[test]
     fn a_plan_that_cannot_read_the_table_says_which_kind_of_cannot() {
-        let rendered = render_touches(&Touches::NoTable);
+        let rendered = render_touches(&Touches::NoTable, None);
         assert!(rendered.contains("no partition table"), "{rendered}");
 
-        let rendered = render_touches(&Touches::UnreadableTable {
-            format: "GPT",
-            detail: "the header's CRC is 0x1 and the header says 0x2".to_string(),
-        });
+        let rendered = render_touches(
+            &Touches::UnreadableTable {
+                format: "GPT",
+                detail: "the header's CRC is 0x1 and the header says 0x2".to_string(),
+            },
+            None,
+        );
         assert!(rendered.contains("GPT"), "{rendered}");
         assert!(rendered.contains("is damaged"), "{rendered}");
         assert!(rendered.contains("CRC"), "the detail: {rendered}");
@@ -6574,7 +6631,7 @@ mod tests {
                 .collect(),
         );
 
-        let rendered = render_touches(&touches);
+        let rendered = render_touches(&touches, None);
         assert!(rendered.contains("part0"), "{rendered}");
         assert!(
             rendered.contains(&format!("part{}", PARTITIONS_LISTED - 1)),

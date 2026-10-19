@@ -214,6 +214,32 @@ impl PartitionTable {
             .collect()
     }
 
+    /// Where the stretch outside every partition that begins at `lba` ends, or
+    /// `None` for an `lba` inside a partition.
+    ///
+    /// The stretch ends at the first sector of the next partition. Where no
+    /// partition follows, it runs to the end of the sector address, `u64::MAX`, and
+    /// a caller bounds it by the device. A write plan asks this to read what a write
+    /// that begins outside every partition lands on, which on most boards is a
+    /// bootloader.
+    pub fn unpartitioned_from(&self, lba: u64) -> Option<u64> {
+        let inside = self
+            .partitions
+            .iter()
+            .any(|partition| partition.first_lba <= lba && lba < partition.end_lba());
+        if inside {
+            return None;
+        }
+        Some(
+            self.partitions
+                .iter()
+                .map(|partition| partition.first_lba)
+                .filter(|&first| first > lba)
+                .min()
+                .unwrap_or(u64::MAX),
+        )
+    }
+
     /// Which partitions the `sectors` sectors starting at `lba` land in, and how
     /// much of each.
     ///
@@ -2183,6 +2209,27 @@ mod tests {
     #[test]
     fn a_write_outside_every_partition_overlaps_nothing() {
         assert!(a_table().overlaps(64, 8192).is_empty());
+    }
+
+    /// A range that begins in the bootloader region runs outside every partition
+    /// up to the first one. A range that begins inside a partition has no such
+    /// stretch, and one past the last partition runs to the end of the address.
+    #[test]
+    fn a_stretch_outside_every_partition_ends_where_the_next_one_begins() {
+        let table = a_table();
+        assert_eq!(table.unpartitioned_from(64), Some(16384));
+        assert_eq!(table.unpartitioned_from(0), Some(16384));
+        assert_eq!(
+            table.unpartitioned_from(16384),
+            None,
+            "the first sector of uboot"
+        );
+        assert_eq!(
+            table.unpartitioned_from(262_143),
+            None,
+            "the last sector of boot"
+        );
+        assert_eq!(table.unpartitioned_from(262_144), Some(u64::MAX));
     }
 
     /// The overlaps are ordered by their position on the flash, not by the order

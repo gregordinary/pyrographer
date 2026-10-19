@@ -60,7 +60,8 @@ half-written table therefore stays visible to whoever writes to the board next.
 A write can be aimed at a partition by name. That is the only form that knows where the
 partition ends. It is therefore the only one that can refuse an image too large to fit.
 Whichever way a write is aimed, its plan names the partitions it will land in, how much of each,
-and what each holds now. That plan is shown before the write is confirmed.
+and what each holds now. A write that begins outside every partition is read there too, and the
+plan names a bootloader it finds. That plan is shown before the write is confirmed.
 
 ## Verbs
 

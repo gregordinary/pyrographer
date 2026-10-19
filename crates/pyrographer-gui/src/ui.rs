@@ -29,7 +29,7 @@ use pyrographer_core::soc::Soc;
 use pyrographer_core::uboot::Gadget;
 use pyrographer_core::verbs::{
     ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, ParamMedium, SegmentedPlan,
-    TableAction, Touches, WritePlan,
+    TableAction, Touches, Unpartitioned, WritePlan,
 };
 
 use crate::app::{App, AuthorSourceKind, FirmwareFileKind, Tab, Which};
@@ -6084,7 +6084,7 @@ fn write_plan(app: &App, plan: &WritePlan, ui: &mut egui::Ui) {
             ui.end_row();
 
             ui.label("touches");
-            touches(&plan.touches, ui);
+            touches(&plan.touches, plan.unpartitioned.as_ref(), ui);
             ui.end_row();
 
             ui.label("flash");
@@ -6138,7 +6138,7 @@ fn clone_plan(app: &App, plan: &ClonePlan, ui: &mut egui::Ui) {
             ui.end_row();
 
             ui.label("touches");
-            touches(&write.touches, ui);
+            touches(&write.touches, write.unpartitioned.as_ref(), ui);
             ui.end_row();
 
             ui.label("destination flash");
@@ -6548,8 +6548,24 @@ fn loader_rows(chip_version: &[u8], soc: &Option<Soc>, ui: &mut egui::Ui) {
 /// board, which they can check. This line is therefore the one that stops a write
 /// aimed at the wrong place. Where the plan read a partition's start, its row also
 /// says what the partition holds now, which is what the write destroys.
-fn touches(touches: &Touches, ui: &mut egui::Ui) {
-    ui.vertical(|ui| match touches {
+///
+/// A write that begins outside every partition, on a format the plan recognized
+/// there, leads with core's sentence for it, the one the CLI prints. That is the
+/// bootloader the write replaces.
+fn touches(touches: &Touches, unpartitioned: Option<&Unpartitioned>, ui: &mut egui::Ui) {
+    ui.vertical(|ui| {
+        if let Some(unpartitioned) = unpartitioned {
+            prose(ui, unpartitioned.describe());
+        }
+        partition_rows(touches, unpartitioned.is_some(), ui);
+    });
+}
+
+/// The rows of [`touches`] that the table supplies. `named_outside` says the
+/// sentence for a stretch outside every partition is already drawn, so an empty
+/// list does not say the same thing twice.
+fn partition_rows(touches: &Touches, named_outside: bool, ui: &mut egui::Ui) {
+    match touches {
         Touches::NoTable => {
             ui.label("nothing that can be named: this board has no partition table");
             ui.weak("A write is planned against the flash's geometry alone.");
@@ -6571,7 +6587,9 @@ fn touches(touches: &Touches, ui: &mut egui::Ui) {
         }
 
         Touches::Partitions(overlaps) if overlaps.is_empty() => {
-            ui.label("no partition: these sectors lie outside every one of them");
+            if !named_outside {
+                ui.label("no partition: these sectors lie outside every one of them");
+            }
             prose(
                 ui,
                 "On a Rockchip board, the bootloader is stored there. pyrographer cannot tell \
@@ -6596,7 +6614,7 @@ fn touches(touches: &Touches, ui: &mut egui::Ui) {
                 });
             }
         }
-    });
+    }
 }
 
 /// The act that turns a plan into a write.
@@ -7396,7 +7414,7 @@ mod tests {
     use pyrographer_core::agent::FlashInfo;
     use pyrographer_core::agent::ReadBack;
     use pyrographer_core::agent::{DfuAgent, FlashAgent};
-    use pyrographer_core::codec::contents::{self, Contents, Format};
+    use pyrographer_core::codec::contents::{self, Checksum, Contents, Format};
     use pyrographer_core::partition::{Overlap, TableFormat};
     use pyrographer_core::soc::Soc;
     use pyrographer_core::transport::testing::ScriptedTransport;
@@ -7851,6 +7869,38 @@ mod tests {
         );
     }
 
+    /// A write that begins outside every partition, on a bootloader the plan
+    /// recognized, names it in core's sentence. With no partition after it, the
+    /// plain "no partition" line is not drawn as well.
+    #[test]
+    fn the_plan_screen_names_the_bootloader_a_write_outside_every_partition_replaces() {
+        let app = an_app();
+        let mut plan = a_plan();
+        plan.lba = 16;
+        plan.sectors = 1008;
+        plan.touches = Touches::Partitions(Vec::new());
+        plan.unpartitioned = Some(Unpartitioned {
+            first_lba: 16,
+            sectors: 1008,
+            holds: Format::AllwinnerBoot0(Checksum::Intact),
+        });
+
+        let words = drawn(|ui| write_plan(&app, &plan, ui));
+        assert!(
+            words.contains(
+                "sectors 16-1023 lie outside every partition, and hold an Allwinner boot0 \
+                 (eGON.BT0, checksum intact)"
+            ),
+            "{words}"
+        );
+        assert!(!words.contains("no partition:"), "{words}");
+
+        // With nothing recognized there, the plain line is drawn.
+        plan.unpartitioned = None;
+        let words = drawn(|ui| write_plan(&app, &plan, ui));
+        assert!(words.contains("no partition:"), "{words}");
+    }
+
     /// The caution for an untried mode is drawn, not hidden behind a hover.
     ///
     /// The plain reboot, which a board has answered, draws none. A caution on every
@@ -8053,6 +8103,7 @@ mod tests {
                 },
             ]),
             read_back: ReadBack::PerWindow,
+            unpartitioned: None,
         }
     }
 

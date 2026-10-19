@@ -177,6 +177,29 @@ error: invalid request: both copies of this device's GPT are intact and agree, s
 nothing to repair
 ```
 
+### A bootloader where the primary GPT goes
+
+Before it rebuilds a primary, `repair-table` reads the sectors the primary would overwrite. If
+one of them begins with a bootloader, it refuses. An Allwinner boot0 sits at sector 16, inside a
+GPT's entry array. Written over a disk that had a GPT, it damages the primary and leaves the
+backup intact. The repair would then put the old table back over the boot0:
+
+```text
+error: invalid request: sector 16 holds an Allwinner boot0 (eGON.BT0, checksum intact).
+Repairing the primary GPT rewrites sectors 1-33 from the backup, so the repair would destroy it.
+The likely cause is a bootloader written over a disk that had a GPT. It overwrote part of the
+primary's entry array, and the backup in the last sector still describes the old table. Dump the
+disk before you change its table
+```
+
+The check names the bootloaders pyrographer recognizes: a Rockchip ID block, an Allwinner boot0
+and an Amlogic boot image. `author-gpt` makes the same check over the sectors its new primary
+covers, from sector 0, and refuses in the same way. A board reads its bootloader from that sector,
+and a GPT's entry array cannot share it. To replace the bootloader with a GPT, overwrite it with
+a plain `flash` first.
+
+### Repairing a parameter block
+
 `repair-param` does the same for Rockchip's parameter block. Raw NAND keeps several copies of
 it, so `repair-param` rewrites a damaged copy from an intact one. An eMMC keeps a single copy,
 with no other copy to rebuild it from. On an eMMC, [author a fresh
