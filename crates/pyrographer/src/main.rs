@@ -1304,9 +1304,9 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
     } = parse_flash(&mut args)?;
     no_more(args)?;
 
-    // A package or a loader container written raw is refused before a device is
+    // A file a tool unpacks first, written raw, is refused before a device is
     // chosen. `flash` makes the same refusal on the image's first bytes.
-    refuse_container(&path)?;
+    refuse_packed_image(&path)?;
 
     let file = File::open(&path).map_err(|e| Error::Io(format!("cannot open {path}: {e}")))?;
     let image_bytes = file
@@ -1400,6 +1400,10 @@ const PARTITIONS_LISTED: usize = 12;
 /// it. This line is how a person catches a write aimed at the wrong place. A
 /// flashing tool without a table cannot print it.
 ///
+/// Under each partition the plan read, a second line says what it holds now:
+/// "now holds an ext4 filesystem". That is what the write destroys, where the
+/// first line says only where it lands.
+///
 /// It also states what it does not know. A device with no table, and a device
 /// whose table is damaged, both still get a planned write, and the plan says so
 /// plainly. An empty list of partitions would read as "this write touches
@@ -1421,18 +1425,18 @@ fn render_touches(touches: &Touches) -> String {
         }
 
         Touches::Partitions(overlaps) => {
-            let mut lines: Vec<String> = overlaps
-                .iter()
-                .take(PARTITIONS_LISTED)
-                .map(|overlap| {
-                    let extent = if overlap.is_whole() {
-                        format!("the whole of it ({} sectors)", overlap.total)
-                    } else {
-                        format!("{} of its {} sectors", overlap.covered, overlap.total)
-                    };
-                    format!("{:<16} {extent}", overlap.name)
-                })
-                .collect();
+            let mut lines = Vec::new();
+            for overlap in overlaps.iter().take(PARTITIONS_LISTED) {
+                let extent = if overlap.is_whole() {
+                    format!("the whole of it ({} sectors)", overlap.total)
+                } else {
+                    format!("{} of its {} sectors", overlap.covered, overlap.total)
+                };
+                lines.push(format!("{:<16} {extent}", overlap.name));
+                if let Some(holds) = &overlap.holds {
+                    lines.push(format!("{:<16} now {}", "", holds.describe()));
+                }
+            }
 
             if let Some(dropped) = overlaps.len().checked_sub(PARTITIONS_LISTED)
                 && dropped > 0
@@ -2553,16 +2557,18 @@ fn loader_claim(chip: Option<[u8; 4]>) -> String {
     }
 }
 
-/// Refuse a file that is a container a tool unpacks, before a device is chosen.
+/// Refuse a file a tool unpacks before it is written, before a device is chosen.
 ///
 /// Core's [`verbs::image_refusal`] judges the file's first bytes, and `flash`
 /// makes the same refusal on the image it is given. Asked here first, the person
-/// is told which command writes what they picked.
-fn refuse_container(path: &str) -> std::result::Result<(), CliError> {
-    let mut head = Vec::with_capacity(verbs::CONTAINER_MAGIC_LEN);
+/// is told what to do with what they picked. A Rockchip container gets the
+/// command that writes it. A compressed or archived file gets the refusal alone,
+/// which already names what to run on it.
+fn refuse_packed_image(path: &str) -> std::result::Result<(), CliError> {
+    let mut head = Vec::with_capacity(verbs::IMAGE_HEAD_LEN);
     File::open(path)
         .and_then(|file| {
-            file.take(verbs::CONTAINER_MAGIC_LEN as u64)
+            file.take(verbs::IMAGE_HEAD_LEN as u64)
                 .read_to_end(&mut head)
         })
         .map_err(|e| Error::Io(format!("cannot read {path}: {e}")))?;
@@ -2571,18 +2577,19 @@ fn refuse_container(path: &str) -> std::result::Result<(), CliError> {
     };
     let next = match rkfw::identify(&head) {
         Some(rkfw::Container::Package) => {
-            "Run `pyrographer flash-firmware <file>` to write a firmware package."
+            " Run `pyrographer flash-firmware <file>` to write a firmware package."
         }
         Some(rkfw::Container::Archive) => {
-            "A bare archive is the inner layer of an update.img. Run `pyrographer \
+            " A bare archive is the inner layer of an update.img. Run `pyrographer \
              flash-firmware` on the package it came from."
         }
-        Some(rkfw::Container::Loader) | None => {
-            "Run `pyrographer write-idb --loader <file>` to write its ID block, or \
+        Some(rkfw::Container::Loader) => {
+            " Run `pyrographer write-idb --loader <file>` to write its ID block, or \
              `pyrographer db --loader <file>` to upload it to a board in maskrom."
         }
+        None => "",
     };
-    Err(CliError::Usage(format!("{refusal}. {next}")))
+    Err(CliError::Usage(format!("{refusal}.{next}")))
 }
 
 /// Read and check the firmware package at `path`: the one forward pass, with its
@@ -5230,6 +5237,7 @@ mod tests {
     use super::*;
     use pyrographer_core::agent::FlashInfo;
     use pyrographer_core::agent::ReadBack;
+    use pyrographer_core::codec::contents::{Contents, Format};
     use pyrographer_core::codec::splhdr::Origin;
     use pyrographer_core::partition::{Overlap, Partition, TableFormat, TableRecovery};
     use pyrographer_core::recovery::{PlannedStage, StageKind};
@@ -5762,6 +5770,7 @@ mod tests {
                     first_lba: 0,
                     covered: 8,
                     total: 8,
+                    holds: None,
                 }]),
                 read_back: ReadBack::PerWindow,
             },
@@ -6147,6 +6156,7 @@ mod tests {
                 first_lba: 64,
                 covered: 2,
                 total: 8192,
+                holds: None,
             }]),
             read_back: ReadBack::PerWindow,
         };
@@ -6476,16 +6486,27 @@ mod tests {
                 first_lba: 16384,
                 covered: 8192,
                 total: 8192,
+                holds: Some(Contents::Format(Format::DeviceTree)),
             },
             Overlap {
                 name: "trust".to_string(),
                 first_lba: 24576,
                 covered: 100,
                 total: 8192,
+                holds: None,
             },
         ]);
 
         let rendered = render_touches(&touches);
+        assert!(
+            rendered.contains("now holds a devicetree blob, such as a DTB or a FIT image"),
+            "what the write destroys, under the partition it is in: {rendered}"
+        );
+        assert_eq!(
+            rendered.matches("now ").count(),
+            1,
+            "a partition nothing read gets no second line: {rendered}"
+        );
 
         assert!(
             rendered.contains("uboot") && rendered.contains("the whole of it (8192 sectors)"),
@@ -6539,6 +6560,7 @@ mod tests {
                     first_lba: i as u64 * 1024,
                     covered: 1024,
                     total: 1024,
+                    holds: None,
                 })
                 .collect(),
         );
@@ -7280,19 +7302,27 @@ mod tests {
         };
 
         let package = write("package", b"RKFW and the rest");
-        let error = refuse_container(&package).expect_err("a package");
+        let error = refuse_packed_image(&package).expect_err("a package");
         assert!(error.to_string().contains("flash-firmware"), "{error}");
 
         let loader = write("loader", b"LDR and the rest");
-        let error = refuse_container(&loader).expect_err("a loader container");
+        let error = refuse_packed_image(&loader).expect_err("a loader container");
         assert!(error.to_string().contains("write-idb"), "{error}");
 
-        let image = write("image", b"ANDROID! boot image");
-        refuse_container(&image).expect("an ordinary image");
-        let tiny = write("tiny", b"RK");
-        refuse_container(&tiny).expect("two bytes begin nothing");
+        let xz = write("xz", &[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x04]);
+        let error = refuse_packed_image(&xz).expect_err("a compressed image");
+        assert!(error.to_string().contains("`xz -dk`"), "{error}");
+        assert!(
+            !error.to_string().contains("pyrographer"),
+            "no pyrographer command writes a compressed image: {error}"
+        );
 
-        for path in [package, loader, image, tiny] {
+        let image = write("image", b"ANDROID! boot image");
+        refuse_packed_image(&image).expect("an ordinary image");
+        let tiny = write("tiny", b"RK");
+        refuse_packed_image(&tiny).expect("two bytes begin nothing");
+
+        for path in [package, loader, xz, image, tiny] {
             let _ = std::fs::remove_file(path);
         }
     }

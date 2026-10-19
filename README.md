@@ -119,7 +119,8 @@ documents every command and option.
   devices.
 - **Gated writes.** Every write runs plan, confirmation, write and read-back, in that order.
   StarFive recovery and a fastboot write cannot read back, and their plans say so. The plan
-  names each partition the write touches. On a Rockchip board, the write is refused
+  names each partition the write touches, and what each holds now. A compressed or archived
+  image is refused rather than written raw. On a Rockchip board, the write is refused
   unless the loader identifies the SoC you named. In the library, a write without a
   confirmation does not compile.
 

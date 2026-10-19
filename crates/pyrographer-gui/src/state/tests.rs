@@ -22,8 +22,8 @@ use pyrographer_core::image::{SyncReader, SyncWriter};
 use pyrographer_core::partition::TableFormat;
 use pyrographer_core::testing::{
     CHIP_VERSION, FLASH_SECTORS, a_boards_partitions, cbw, cbw_with_subcode, gpt_copy, gpt_table,
-    scripted_chip_version, scripted_gpt, scripted_info, scripted_plan, scripted_plan_with_gpt,
-    scripted_read, sector,
+    partition_head, scripted_chip_version, scripted_gpt, scripted_holdings, scripted_info,
+    scripted_plan, scripted_plan_with_gpt, scripted_read, sector,
 };
 use pyrographer_core::transport::testing::{ScriptedSerial, ScriptedTransport, SerialStep, Step};
 use pyrographer_core::uboot::{Gadget, GadgetDevice, INTERRUPT};
@@ -416,7 +416,10 @@ fn an_agent_that_falls_out_of_step_leaves_a_connection_that_has_to_be_reopened()
 /// describes the write that would run.
 #[test]
 fn planning_a_write_asks_the_board_and_leaves_a_plan_waiting_to_be_agreed_to() {
-    let mut session = a_session(scripted_plan_with_gpt(1, &a_boards_partitions()));
+    // The survey, then the read of `uboot`'s start that says what it holds.
+    let mut steps = scripted_plan_with_gpt(1, &a_boards_partitions());
+    steps.extend(scripted_holdings(6, 16384, &partition_head(b"ANDROID!")).0);
+    let mut session = a_session(steps);
 
     run(
         &mut session,
@@ -447,6 +450,11 @@ fn planning_a_write_asks_the_board_and_leaves_a_plan_waiting_to_be_agreed_to() {
     };
     assert_eq!(overlaps.len(), 1);
     assert_eq!(overlaps[0].name, "uboot");
+    assert_eq!(
+        overlaps[0].holds.map(|holds| holds.describe()).as_deref(),
+        Some("holds an Android boot image, header version 0"),
+        "and what the write would destroy there"
+    );
 
     assert!(
         session.target.connection.is_idle(),
@@ -951,9 +959,17 @@ fn a_busy_board_cannot_be_re_pointed_and_its_agent_comes_home_to_it() {
 /// cover.
 #[test]
 fn a_clone_plan_borrows_both_boards_and_hands_both_back() {
-    // The target (destination) answers a full survey; the source answers one info
-    // read, which is all `plan_clone` asks of the board being copied.
-    let mut session = a_session(scripted_plan_with_gpt(1, &a_boards_partitions()));
+    // The target (destination) answers a full survey and the reads of each
+    // partition's start. The source answers one info read, which is all
+    // `plan_clone` asks of the board being copied.
+    let mut steps = scripted_plan_with_gpt(1, &a_boards_partitions());
+    let mut tag = 6;
+    for lba in [16384, 24576, 32768] {
+        let (reads, next) = scripted_holdings(tag, lba, &partition_head(b""));
+        steps.extend(reads);
+        tag = next;
+    }
+    let mut session = a_session(steps);
     session.select_source(a_device("003", 14), a_device("003", 14));
     session.source.opened(an_agent(scripted_info(1)));
 

@@ -204,5 +204,5 @@ pyrographer flash 0 update.img
 error: invalid request: the image is a Rockchip firmware package (RKFW, an update.img), which a tool unpacks before anything of it goes to the flash. Written raw, it does not boot. A package is written as a whole: its partition images, its partition table and its ID block, each where it belongs. Run `pyrographer flash-firmware <file>` to write a firmware package.
 ```
 
-The refusal reads the file's first four bytes. A prebuilt ID block, which begins `RKNS`, is not
+The refusal reads the file's first bytes. A prebuilt ID block, which begins `RKNS`, is not
 refused, so `flash 64 idbloader.img` writes one as it is.

@@ -6546,7 +6546,8 @@ fn loader_rows(chip_version: &[u8], soc: &Option<Soc>, ui: &mut egui::Ui) {
 /// "LBA 16384, 8192 sectors" is a fact about arithmetic, and a person cannot check
 /// it against anything they know. "The whole of `uboot`" is a fact about their
 /// board, which they can check. This line is therefore the one that stops a write
-/// aimed at the wrong place.
+/// aimed at the wrong place. Where the plan read a partition's start, its row also
+/// says what the partition holds now, which is what the write destroys.
 fn touches(touches: &Touches, ui: &mut egui::Ui) {
     ui.vertical(|ui| match touches {
         Touches::NoTable => {
@@ -6580,11 +6581,15 @@ fn touches(touches: &Touches, ui: &mut egui::Ui) {
 
         Touches::Partitions(overlaps) => {
             for overlap in overlaps {
-                let extent = if overlap.is_whole() {
+                let mut extent = if overlap.is_whole() {
                     format!("the whole of it ({} sectors)", overlap.total)
                 } else {
                     format!("{} of its {} sectors", overlap.covered, overlap.total)
                 };
+                // What the write destroys, where the extent says only where it lands.
+                if let Some(holds) = &overlap.holds {
+                    extent.push_str(&format!(", now {}", holds.describe()));
+                }
                 ui.horizontal(|ui| {
                     ui.monospace(egui::RichText::new(&overlap.name).strong());
                     ui.label(extent);
@@ -7391,6 +7396,7 @@ mod tests {
     use pyrographer_core::agent::FlashInfo;
     use pyrographer_core::agent::ReadBack;
     use pyrographer_core::agent::{DfuAgent, FlashAgent};
+    use pyrographer_core::codec::contents::{self, Contents, Format};
     use pyrographer_core::partition::{Overlap, TableFormat};
     use pyrographer_core::soc::Soc;
     use pyrographer_core::transport::testing::ScriptedTransport;
@@ -8033,12 +8039,17 @@ mod tests {
                     first_lba: 16384,
                     covered: 8192,
                     total: 8192,
+                    holds: Some(Contents::Format(Format::DeviceTree)),
                 },
                 Overlap {
                     name: "trust".to_string(),
                     first_lba: 24576,
                     covered: 100,
                     total: 8192,
+                    holds: Some(Contents::Uniform {
+                        byte: 0xff,
+                        len: contents::PROBE_LEN,
+                    }),
                 },
             ]),
             read_back: ReadBack::PerWindow,
@@ -8176,7 +8187,7 @@ mod tests {
     ///
     /// - Which board
     /// - Where the bytes land
-    /// - Which partitions they land in, and how much of each
+    /// - Which partitions they land in, how much of each, and what each holds now
     /// - The loader's own account of itself
     /// - The coordinate to type to go ahead
     #[test]
@@ -8207,6 +8218,14 @@ mod tests {
         assert!(
             words.contains("100 of its 8192 sectors"),
             "and how far into it: {words}"
+        );
+        assert!(
+            words.contains("now holds a devicetree blob, such as a DTB or a FIT image"),
+            "what the write destroys: {words}"
+        );
+        assert!(
+            words.contains("now reads as 0xff throughout its first 68 KiB"),
+            "and what the start of the next partition reads as: {words}"
         );
 
         assert!(

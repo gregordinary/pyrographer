@@ -31,6 +31,14 @@
 //! range an end, so [`plan_write_partition`] refuses an image too big for the
 //! partition it names.
 //!
+//! The plan then reads the start of each of those partitions, and [`contents`]
+//! names what it finds. *"The whole of `rootfs`, which now holds an ext4
+//! filesystem"* says what the write destroys as well as where it lands.
+//!
+//! The image is judged too. [`image_refusal`] reads its first bytes and refuses a
+//! file a tool unpacks first, such as a compressed stream or an archive. A front-end
+//! asks it before it plans, and [`flash`] asks it again before the first window.
+//!
 //! A front-end can learn whether a write will be refused before it asks a person to
 //! confirm one. [`write_refusal`] answers before any plan exists, and
 //! [`plan_refusal`] answers for the write a plan describes. On a backend with a
@@ -62,6 +70,7 @@
 use crate::agent::{AddressCeiling, FlashAgent, FlashInfo, ReadBack};
 use crate::bootstrap;
 use crate::bootstrap::ingenic::IngenicLoader;
+use crate::codec::contents::{self, Contents, Format};
 use crate::codec::crc::crc32;
 use crate::codec::gpt;
 use crate::codec::idb::{self, IdbImage};
@@ -456,6 +465,44 @@ async fn read_table<T: Transport>(agent: &mut FlashAgent<T>, flash: &FlashInfo) 
     }
 }
 
+/// Read the start of every partition a planned write lands in, and record what
+/// each holds.
+///
+/// Each read starts at the partition's first sector and runs for at most
+/// [`contents::PROBE_LEN`] bytes. It stops short at the partition's end, the
+/// flash's end, and the backend's address ceiling. A partition that starts past
+/// the last two is left unread. Only read commands are sent, so this is on the dry
+/// run's path too. A read that fails ends the plan, as a failure in [`survey`] does.
+///
+/// A DFU region is read from its start, which is the one place a DFU read can
+/// begin.
+async fn read_holdings<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    touches: &mut Touches,
+    flash: &FlashInfo,
+    ceiling: AddressCeiling,
+) -> Result<()> {
+    let Touches::Partitions(overlaps) = touches else {
+        return Ok(());
+    };
+    // `plan` refused a zero sector size before any caller reaches this.
+    let sector_size = u64::from(flash.sector_size);
+    let readable = (flash.size_bytes / sector_size).min(ceiling.past_last);
+    let probe_sectors = (contents::PROBE_LEN as u64).div_ceil(sector_size);
+    for overlap in overlaps.iter_mut() {
+        let sectors = probe_sectors
+            .min(overlap.total)
+            .min(readable.saturating_sub(overlap.first_lba));
+        if sectors == 0 {
+            continue;
+        }
+        let mut head = vec![0u8; (sectors * sector_size) as usize];
+        agent.read(overlap.first_lba, &mut head).await?;
+        overlap.holds = Some(contents::identify(&head));
+    }
+    Ok(())
+}
+
 /// What the device's partition table says about the range a write covers.
 ///
 /// It names what the write would overwrite. A write plan reads the device's
@@ -484,6 +531,9 @@ pub enum Touches {
     },
 
     /// The table was read, and these are the partitions the range lands in.
+    ///
+    /// A plain write's plan also reads what each partition holds now, into
+    /// [`Overlap::holds`].
     ///
     /// **An empty list does not mean the write is safe.** It means the range is in
     /// no partition. On a Rockchip board, the bootloader lives outside every
@@ -567,8 +617,8 @@ pub struct WritePlan {
     /// The SoC travels with the plan, so the plan a person confirms is the plan the
     /// gate checks.
     pub soc: Option<Soc>,
-    /// Which of the device's partitions the write would land in, and how much of
-    /// each.
+    /// Which of the device's partitions the write would land in, how much of each,
+    /// and what each holds now.
     ///
     /// This is the part of the plan a person checks against their intent.
     /// `LBA 16384, 8192 sectors` is a fact about arithmetic. *"The whole of `uboot`,
@@ -628,6 +678,10 @@ impl ConfirmedWrite {
 /// device, so a caller may plan freely. A write that cannot be carried
 /// out is refused here, with an error.
 ///
+/// Last, it reads the start of each partition the range lands in, and records what
+/// each holds in [`Overlap::holds`]. The plan then says what the write destroys as
+/// well as where it lands. Each read is at most [`contents::PROBE_LEN`] bytes.
+///
 /// A raw LBA is planned against the table, but not *gated* on it. The table is read
 /// so the plan can say what the range holds, as [`Touches`] describes. A device
 /// with no table, or a damaged one, is planned for all the same. Writing a fresh
@@ -650,7 +704,7 @@ pub async fn plan_write<T: Transport>(
     let read_back = agent.read_back();
     let ceiling = agent.address_ceiling();
     let (flash, chip_version, table) = survey(agent).await?;
-    plan(
+    let mut planned = plan(
         lba,
         image_bytes,
         flash,
@@ -659,7 +713,9 @@ pub async fn plan_write<T: Transport>(
         &table,
         read_back,
         ceiling,
-    )
+    )?;
+    read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
+    Ok(planned)
 }
 
 /// Plan a write into the partition called `name`: the dry run.
@@ -685,7 +741,7 @@ pub async fn plan_write_partition<T: Transport>(
     partition.must_hold(image_bytes, flash.sector_size)?;
     let lba = partition.first_lba;
 
-    plan(
+    let mut planned = plan(
         lba,
         image_bytes,
         flash,
@@ -694,7 +750,9 @@ pub async fn plan_write_partition<T: Transport>(
         &table,
         read_back,
         ceiling,
-    )
+    )?;
+    read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
+    Ok(planned)
 }
 
 /// Ask the device everything a plan is made of, once.
@@ -704,9 +762,11 @@ pub async fn plan_write_partition<T: Transport>(
 /// dry run's path and changes nothing. A plan built without asking the device
 /// would be a guess, and the write path admits no guesses.
 ///
-/// Every question to the device is asked here, so that [`plan`] can be a pure
-/// function of the answers. The two entry points, an LBA and a partition name,
-/// therefore share one geometry check.
+/// Every question that does not depend on the range is asked here, so that
+/// [`plan`] can be a pure function of the answers. The two entry points, an LBA and
+/// a partition name, therefore share one geometry check. What the partitions in the
+/// range hold depends on the range, so [`read_holdings`] asks it once the plan has
+/// one.
 async fn survey<T: Transport>(agent: &mut FlashAgent<T>) -> Result<(FlashInfo, Vec<u8>, Table)> {
     let flash = agent.info().await?;
     let chip_version = agent.chip_version().await?;
@@ -874,11 +934,11 @@ pub async fn flash<T: Transport>(
     loader_match(agent, write.plan())?;
     let plan = write.plan();
 
-    // The image's first bytes, judged before anything is written. A container a
-    // tool unpacks is refused here by the same function a front-end asks, and the
-    // bytes read to judge it go to the flash first, so nothing is read twice.
-    let head_len = plan.image_bytes.min(CONTAINER_MAGIC_LEN as u64) as usize;
-    let mut head = [0u8; CONTAINER_MAGIC_LEN];
+    // The image's first bytes, judged before anything is written. A file a tool
+    // unpacks is refused here by the same function a front-end asks, and the bytes
+    // read to judge it go to the flash first, so nothing is read twice.
+    let head_len = plan.image_bytes.min(IMAGE_HEAD_LEN as u64) as usize;
+    let mut head = [0u8; IMAGE_HEAD_LEN];
     image
         .read_exact(&mut head[..head_len])
         .await
@@ -913,36 +973,75 @@ pub async fn flash<T: Transport>(
 }
 
 /// How many of an image's first bytes [`image_refusal`] judges.
-pub const CONTAINER_MAGIC_LEN: usize = 4;
+///
+/// The deepest magic it reads is a tar archive's `ustar`, at byte 257.
+pub const IMAGE_HEAD_LEN: usize = 512;
 
 /// Why an image that begins with `first` would be refused, or `None`.
 ///
-/// A Rockchip firmware package, its `RKAF` archive and an RKBOOT loader container
-/// are each a container a tool unpacks. Written raw, none of them boots, and the
-/// write would have replaced whatever was there with something that cannot run.
-/// `first` is the image's first [`CONTAINER_MAGIC_LEN`] bytes. An ID block, which
-/// begins `RKNS`, is written raw at sector 64 and is not refused.
+/// It refuses a file a tool unpacks before anything of it goes to the flash.
+/// Written raw, none of these boots, and the write replaces what was there with
+/// bytes that cannot run. [`contents::identify`] names the format, and four kinds
+/// are refused:
+///
+/// - A Rockchip firmware package, its `RKAF` archive, or an RKBOOT loader
+///   container.
+/// - A compressed stream, in any format [`Compression`](contents::Compression)
+///   names. A disk image is often published compressed, and is decompressed first.
+/// - An Android sparse image, which fastboot expands on the device as it writes.
+///   pyrographer writes an image's bytes as they are.
+/// - A zip or tar archive, which holds files rather than being an image.
+///
+/// `first` is the image's first [`IMAGE_HEAD_LEN`] bytes, or the whole image when
+/// it is shorter. An ID block, which begins `RKNS`, is written raw at sector 64
+/// and is not refused. Neither is a filesystem image, whatever its format.
 ///
 /// [`flash`] enforces this answer on the image it is given, through this function,
 /// before a byte goes out. A front-end asks it of a file's first bytes before it
 /// plans. A person is then not asked to confirm a write that will be refused.
 pub fn image_refusal(first: &[u8]) -> Option<Error> {
-    let container = rkfw::identify(first)?;
-    let unpack = match container {
-        rkfw::Container::Package | rkfw::Container::Archive => {
-            "A package is written as a whole: its partition images, its partition table and its \
-             ID block, each where it belongs"
-        }
-        rkfw::Container::Loader => {
-            "Its flash stages are laid out as an ID block, written at sector 64, and its USB \
-             stages are uploaded to a board in maskrom"
-        }
+    let Contents::Format(format) = contents::identify(first) else {
+        return None;
     };
-    Some(Error::InvalidRequest(format!(
-        "the image is {}, which a tool unpacks before anything of it goes to the flash. Written \
-         raw, it does not boot. {unpack}",
-        container.describe()
-    )))
+    let why = match format {
+        Format::Rockchip(container) => {
+            let unpack = match container {
+                rkfw::Container::Package | rkfw::Container::Archive => {
+                    "A package is written as a whole: its partition images, its partition table \
+                     and its ID block, each where it belongs"
+                }
+                rkfw::Container::Loader => {
+                    "Its flash stages are laid out as an ID block, written at sector 64, and its \
+                     USB stages are uploaded to a board in maskrom"
+                }
+            };
+            format!(
+                "the image is {}, which a tool unpacks before anything of it goes to the flash. \
+                 Written raw, it does not boot. {unpack}",
+                container.describe()
+            )
+        }
+        Format::Compressed(compression) => format!(
+            "the image is {}, which is decompressed before it is written. Written raw, the flash \
+             holds the compressed bytes, and nothing boots from them. Decompress it first, with \
+             `{}` for example, and write the file that produces",
+            compression.describe(),
+            compression.decompress_command()
+        ),
+        Format::AndroidSparse => "the image is an Android sparse image, which fastboot expands \
+             on the device as it writes. pyrographer writes an image's bytes as they are, so the \
+             flash would hold the sparse encoding. Expand it to a raw image first, with \
+             `simg2img` for example"
+            .to_string(),
+        Format::Zip | Format::Tar => format!(
+            "the image is {}, which holds files rather than being an image. Written raw, the \
+             flash holds the archive, and nothing boots from it. Extract the image from the \
+             archive first, and write that",
+            format.describe()
+        ),
+        _ => return None,
+    };
+    Some(Error::InvalidRequest(why))
 }
 
 /// An image whose first bytes were already read, read again from the start.
@@ -3355,12 +3454,25 @@ mod tests {
     use crate::agent::RockusbAgent;
     use crate::image::{SyncReader, SyncWriter};
     use crate::testing::{
-        CHIP_VERSION, FLASH_SECTORS, a_boards_partitions, gpt_entry, param_block,
-        scripted_chip_version, scripted_chip_version_of, scripted_gpt, scripted_info,
-        scripted_info_of, scripted_no_table, scripted_plan, scripted_plan_with_gpt, scripted_read,
-        scripted_transfer, scripted_write, sector,
+        CHIP_VERSION, FLASH_SECTORS, a_boards_partitions, gpt_entry, param_block, partition_head,
+        scripted_chip_version, scripted_chip_version_of, scripted_gpt, scripted_holdings,
+        scripted_info, scripted_info_of, scripted_no_table, scripted_plan, scripted_plan_with_gpt,
+        scripted_read, scripted_transfer, scripted_write, sector,
     };
     use crate::transport::testing::{ScriptedTransport, Step};
+
+    /// A plan on a board with [`a_boards_partitions`], and the probe reads it makes
+    /// of each partition its range lands in, at those partitions' first sectors.
+    fn scripted_plan_reading(heads: &[(u64, Vec<u8>)]) -> Vec<Step> {
+        let mut steps = scripted_plan_with_gpt(1, &a_boards_partitions());
+        let mut tag = 6; // after the geometry, the loader and the two table reads
+        for (lba, head) in heads {
+            let (reads, next) = scripted_holdings(tag, *lba, head);
+            steps.extend(reads);
+            tag = next;
+        }
+        steps
+    }
 
     /// The ceiling a rockusb agent answers, for the `plan` tests that call the
     /// pure function directly rather than through an agent.
@@ -4403,9 +4515,14 @@ mod tests {
     /// A rockusb plan says per window, and a DFU plan says after the commit.
     #[test]
     fn a_plan_says_when_the_write_would_be_checked() {
-        let mut dfu = dfu_board(4, crate::testing::DFU_FULLY_CAPABLE, Vec::new());
+        // The plan reads the region's four blocks to say what it holds.
+        let mut dfu = dfu_board(
+            4,
+            crate::testing::DFU_FULLY_CAPABLE,
+            dfu_readback_steps(&[0u8; 4 * DFU_XFER as usize]),
+        );
         let plan = pollster::block_on(plan_write_partition(&mut dfu, "boot", 64, None))
-            .expect("a DFU plan needs no transfers");
+            .expect("a DFU plan");
         assert_eq!(plan.read_back, ReadBack::AfterCommit);
 
         let rockusb =
@@ -4492,7 +4609,12 @@ mod tests {
             "a GPT authoring",
         );
 
-        pollster::block_on(plan_write_partition(&mut board(), "boot", 64, None))
+        let mut named = dfu_board(
+            4,
+            crate::testing::DFU_FULLY_CAPABLE,
+            dfu_readback_steps(&[0u8; 4 * DFU_XFER as usize]),
+        );
+        pollster::block_on(plan_write_partition(&mut named, "boot", 64, None))
             .expect("a write aimed by name still plans");
     }
 
@@ -5255,8 +5377,9 @@ mod tests {
     /// reads the plan before confirming, and can recognize the second as wrong.
     #[test]
     fn a_plan_says_which_partitions_the_write_would_destroy() {
+        // `uboot` holds a FIT image, which begins with a devicetree's magic.
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            scripted_plan_with_gpt(1, &a_boards_partitions()),
+            scripted_plan_reading(&[(16384, partition_head(&[0xd0, 0x0d, 0xfe, 0xed]))]),
         )));
 
         // 4 MiB at sector 16384: the whole of `uboot`, and nothing else.
@@ -5269,7 +5392,44 @@ mod tests {
         assert_eq!(overlaps.len(), 1);
         assert_eq!(overlaps[0].name, "uboot");
         assert!(overlaps[0].is_whole());
+        assert_eq!(
+            overlaps[0].holds,
+            Some(Contents::Format(Format::DeviceTree)),
+            "what the write destroys, read from the partition's start"
+        );
 
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// The probe stops at the flash's end, even where a table claims more.
+    ///
+    /// The last partition here says it runs 1000 sectors past the device's last
+    /// one. Reading its full probe length would ask for sectors that do not exist,
+    /// so the probe asks for the eight that do.
+    #[test]
+    fn the_probe_of_a_partition_stops_at_the_end_of_the_flash() {
+        let first = FLASH_SECTORS - 8;
+        let entries = vec![gpt_entry(first, first + 1000, "tail")];
+        let mut steps = scripted_plan_with_gpt(1, &entries);
+        steps.extend(scripted_holdings(6, first, &[0u8; 8 * 512]).0);
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+
+        let plan =
+            pollster::block_on(plan_write(&mut agent, first, 8 * 512, None)).expect("a plan");
+
+        let Touches::Partitions(overlaps) = &plan.touches else {
+            panic!("the device has a table: {:?}", plan.touches);
+        };
+        assert_eq!(
+            overlaps[0].holds,
+            Some(Contents::Uniform {
+                byte: 0,
+                len: 8 * 512
+            })
+        );
         let FlashAgent::Rockusb(agent) = &agent else {
             unreachable!("the test built a Rockusb agent")
         };
@@ -5283,8 +5443,13 @@ mod tests {
     /// sectors. Only the table says that they belong to `trust`.
     #[test]
     fn a_plan_says_when_a_write_would_run_out_of_one_partition_and_into_the_next() {
+        // `uboot` holds a FIT image and `trust` reads as erased flash. The probe
+        // reads the start of `trust`, though the write covers only its front.
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            scripted_plan_with_gpt(1, &a_boards_partitions()),
+            scripted_plan_reading(&[
+                (16384, partition_head(&[0xd0, 0x0d, 0xfe, 0xed])),
+                (24576, vec![0xff; contents::PROBE_LEN]),
+            ]),
         )));
 
         // A hundred sectors more than `uboot` holds.
@@ -5303,6 +5468,18 @@ mod tests {
             !overlaps[1].is_whole(),
             "the front of it, and not the whole"
         );
+        assert_eq!(
+            overlaps[1].holds,
+            Some(Contents::Uniform {
+                byte: 0xff,
+                len: contents::PROBE_LEN
+            })
+        );
+
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
     }
 
     /// An image within a sector of `u64::MAX` would wrap the padded byte count.
@@ -5477,7 +5654,7 @@ mod tests {
     #[test]
     fn a_write_into_a_named_partition_takes_its_range_from_the_device() {
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            scripted_plan_with_gpt(1, &a_boards_partitions()),
+            scripted_plan_reading(&[(24576, partition_head(b""))]),
         )));
 
         let plan = pollster::block_on(plan_write_partition(&mut agent, "trust", 4096, None))
@@ -5517,7 +5694,7 @@ mod tests {
         // And exactly filling it is not too big: the refusal is a bound, not a
         // blanket.
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            scripted_plan_with_gpt(1, &a_boards_partitions()),
+            scripted_plan_reading(&[(16384, partition_head(b""))]),
         )));
         pollster::block_on(plan_write_partition(&mut agent, "uboot", 8192 * 512, None))
             .expect("an image that exactly fills the partition fits it");
@@ -5593,7 +5770,11 @@ mod tests {
             scripted_info_of(1, FLASH_SECTORS as u32),
         )));
         let mut dst = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            scripted_plan_with_gpt(1, &a_boards_partitions()),
+            scripted_plan_reading(&[
+                (16384, partition_head(b"")),
+                (24576, partition_head(b"")),
+                (32768, partition_head(b"ANDROID!")),
+            ]),
         )));
 
         let plan = pollster::block_on(plan_clone(&mut src, &mut dst, None)).expect("a plan");
@@ -5605,6 +5786,11 @@ mod tests {
         assert!(
             overlaps.iter().all(Overlap::is_whole),
             "all of all of them: {overlaps:?}"
+        );
+        assert_eq!(
+            overlaps[2].holds,
+            Some(Contents::Format(Format::AndroidBoot(Some(0)))),
+            "every partition is read, the last as much as the first"
         );
     }
 
@@ -6760,6 +6946,54 @@ mod tests {
         );
     }
 
+    /// A compressed stream, a sparse image and an archive are each refused by
+    /// their first bytes, and each refusal says what to run first.
+    #[test]
+    fn image_refusal_names_the_files_a_tool_unpacks_first() {
+        let refused = |head: &[u8]| {
+            image_refusal(head)
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| panic!("{head:02x?} is refused"))
+        };
+
+        let xz = refused(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00, 0x00, 0x04]);
+        assert!(
+            xz.contains("an xz stream") && xz.contains("`xz -dk`"),
+            "{xz}"
+        );
+        let gzip = refused(&[0x1f, 0x8b, 0x08, 0x00]);
+        assert!(
+            gzip.contains("a gzip stream") && gzip.contains("`gzip -dk`"),
+            "{gzip}"
+        );
+        assert!(refused(&[0x28, 0xb5, 0x2f, 0xfd]).contains("a zstd stream"));
+        assert!(refused(&[0x04, 0x22, 0x4d, 0x18]).contains("an LZ4 frame"));
+        assert!(refused(b"BZh9").contains("a bzip2 stream"));
+
+        let sparse = refused(&crate::codec::sparse::MAGIC);
+        assert!(sparse.contains("`simg2img`"), "{sparse}");
+
+        assert!(refused(b"PK\x03\x04").contains("a zip archive"));
+        let mut tar = vec![0u8; IMAGE_HEAD_LEN];
+        tar[257..263].copy_from_slice(b"ustar\0");
+        assert!(refused(&tar).contains("a tar archive"));
+    }
+
+    /// An image that is what it says it is goes through, whatever it holds.
+    #[test]
+    fn image_refusal_passes_a_raw_image() {
+        // A whole-disk image: an MBR's signature and nothing else in its first
+        // sector.
+        let mut disk = vec![0u8; IMAGE_HEAD_LEN];
+        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+        assert!(image_refusal(&disk).is_none());
+
+        // A FIT U-Boot, an Android boot image, and a SquashFS root.
+        assert!(image_refusal(&[0xd0, 0x0d, 0xfe, 0xed]).is_none());
+        assert!(image_refusal(b"ANDROID!").is_none());
+        assert!(image_refusal(b"hsqs\0\0\0\0").is_none());
+    }
+
     /// `flash` refuses a firmware package written raw, from its first bytes,
     /// before a command reaches the device. The empty script after the plan proves
     /// it: a write, or even the loader re-check, would find nothing scripted.
@@ -6780,6 +7014,32 @@ mod tests {
         ))
         .expect_err("a package is not written raw");
         assert!(error.to_string().contains("firmware package"), "{error}");
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// `flash` refuses a compressed image the same way, before a command reaches
+    /// the device.
+    #[test]
+    fn flash_refuses_a_compressed_image_before_touching_the_device() {
+        let soc = Soc::parse("rk3576").expect("pinned");
+        let mut bytes = vec![0u8; 4096];
+        bytes[..6].copy_from_slice(&[0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]);
+        let mut agent =
+            FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(scripted_plan(1))));
+        let plan = pollster::block_on(plan_write(&mut agent, 0x800, bytes.len() as u64, Some(soc)))
+            .expect("a plan");
+        let error = pollster::block_on(flash(
+            &mut agent,
+            plan.confirm(),
+            &mut SyncReader::new(bytes.as_slice()),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("an xz stream is not written raw");
+        assert!(error.to_string().contains("an xz stream"), "{error}");
         let FlashAgent::Rockusb(agent) = &agent else {
             unreachable!("the test built a Rockusb agent")
         };

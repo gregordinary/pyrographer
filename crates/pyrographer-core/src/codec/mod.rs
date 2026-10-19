@@ -25,6 +25,10 @@
 //! This codec therefore parses a name and an optional range. It also owns the LBA
 //! packing that lets a set of alt-settings share the verbs' one flat address space.
 //!
+//! [`contents`] names what a run of bytes holds, from the magic numbers at its
+//! start. A write plan reads it for each partition the write lands in. A raw write
+//! reads it to refuse an image that is compressed or archived.
+//!
 //! # Bootstrap
 //!
 //! [`rkboot`] is the loader container `db` takes, and the payload the maskrom
@@ -108,6 +112,7 @@ pub mod adb;
 pub mod android_image;
 pub mod bot;
 pub mod console;
+pub mod contents;
 pub mod crc;
 pub mod dfu;
 pub mod dfu_alt;

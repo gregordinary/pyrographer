@@ -78,7 +78,9 @@ This will overwrite 4.01 MiB of flash on 2207:350e.
   LBA range    16384 through 24589 (8206 sectors)
   byte range   8388608 through 12590079
   touches      uboot            the whole of it (8192 sectors)
+                                now holds a devicetree blob, such as a DTB or a FIT image
                trust            14 of its 8192 sectors
+                                now holds data in no format pyrographer recognizes
   flash        58.24 GiB (122142720 sectors of 512 bytes)
   loader says  36 37 35 33 00 00 00 00 00 00 00 00 00 00 00 00  "6753............"
   named SoC    rk3576: the loader's answer matches
@@ -92,9 +94,30 @@ pyrographer builds the plan by querying the device, through the same code path a
 `--dry-run` prints the plan and stops there, and `--yes` skips the question. If no terminal is
 attached and `--yes` is absent, `flash` refuses.
 
-`flash` also refuses a Rockchip firmware package and a loader container, which do not boot when
-written raw. [Firmware files written raw](firmware.md#firmware-files-written-raw) shows the
-refusal and the commands that write each.
+### Files that are unpacked first
+
+`flash` refuses a file that a tool unpacks before it is written, because none of these boots when
+written raw:
+
+- A compressed image, such as an `.img.xz` or `.img.gz` download. Decompress it, and write the
+  file that produces.
+- An Android sparse image. Expand it to a raw image with `simg2img`.
+- A zip or tar archive. Extract the image from it.
+- A Rockchip firmware package or loader container.
+  [Firmware files written raw](firmware.md#firmware-files-written-raw) shows the commands that
+  write each.
+
+The refusal reads the file's first bytes, before a device is chosen:
+
+```sh
+pyrographer flash --soc rk3588 0 openwrt.img.gz
+```
+
+```text
+error: invalid request: the image is a gzip stream, which is decompressed before it is written. Written raw, the flash holds the compressed bytes, and nothing boots from them. Decompress it first, with `gzip -dk` for example, and write the file that produces.
+```
+
+A filesystem image and a whole-disk image are written as they are, whatever they hold.
 
 ### The touches line
 
@@ -102,6 +125,25 @@ Read the `touches` line before you confirm. It names the partitions the range la
 you can check against what you intended. The LBA range is arithmetic, and is correct whether or
 not it is what you meant. In the plan above, the write covers the whole of `uboot` and 14
 sectors of `trust`. If you meant to write `boot`, answer `n`.
+
+The line under each partition says what it holds now, which is what the write destroys. The plan
+reads the first 68 KiB of each partition the range lands in, and names the format whose magic
+number it finds there. It recognizes the common filesystems, boot images, compressed streams and
+archives. A recognized format is still a reading of a few bytes,
+so check it against what you expect the partition to hold.
+
+Most raw images carry no magic number, so `holds data in no format pyrographer recognizes` is a
+common answer and not a sign of damage. A partition whose first 68 KiB repeat one byte names the
+byte:
+
+```text
+               misc             the whole of it (8192 sectors)
+                                now reads as 0x00 throughout its first 68 KiB
+```
+
+Erased flash reads as `0xff`, and unwritten eMMC usually reads as `0x00`. Any other repeated byte
+can be a loader's answer to a read it cannot serve, as
+[Constant-fill warnings](#constant-fill-warnings) describes.
 
 The image in this plan is 14 sectors too long for `uboot`. The device accepts the write, because
 the sectors after `uboot` are valid sectors. pyrographer refuses the same write aimed by name,
@@ -276,10 +318,15 @@ This will overwrite the whole of 2207:350e on bus 003 address 14.
                58.24 GiB (122142720 sectors of 512 bytes)
   LBA range    0 through 122142719 (122142720 sectors)
   touches      uboot            the whole of it (8192 sectors)
+                                now holds a devicetree blob, such as a DTB or a FIT image
                trust            the whole of it (8192 sectors)
+                                now holds data in no format pyrographer recognizes
                misc             the whole of it (8192 sectors)
+                                now reads as 0x00 throughout its first 68 KiB
                boot             the whole of it (229376 sectors)
+                                now holds a devicetree blob, such as a DTB or a FIT image
                rootfs           the whole of it (121872384 sectors)
+                                now holds an ext4 filesystem
   loader says  36 37 35 33 00 00 00 00 00 00 00 00 00 00 00 00  "6753............"
   named SoC    rk3576: the loader's answer matches
 
@@ -288,8 +335,8 @@ Nothing here can be undone.
 Type the destination (003:14) to confirm, or anything else to stop:
 ```
 
-The `touches` list names every partition on the destination in full, because a clone overwrites
-all of it.
+The `touches` list names every partition on the destination in full, and what each holds now,
+because a clone overwrites all of it.
 
 Name both boards with `--from` and `--to`. `clone` infers neither, even with exactly two boards
 connected, because that choice decides which board is overwritten. `--dry-run` and `--yes` work

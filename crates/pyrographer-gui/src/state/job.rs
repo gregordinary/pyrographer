@@ -156,7 +156,7 @@ pub enum Task {
         image_bytes: u64,
         /// The image, read only as far as its first bytes.
         ///
-        /// A firmware package or a loader container written raw does not boot, and
+        /// A file a tool unpacks first does not boot when written raw, and
         /// [`verbs::image_refusal`] judges an image by its first bytes. The plan
         /// asks it here, before the board is asked anything, so a person is not
         /// shown a plan for a write that will be refused. The write opens the image
@@ -945,9 +945,9 @@ async fn execute<T: Transport>(
             soc,
         } => {
             // The image's first bytes, judged by the function `flash` enforces, so a
-            // container is refused before the board is asked anything.
-            let head_len = image_bytes.min(verbs::CONTAINER_MAGIC_LEN as u64) as usize;
-            let mut head = [0u8; verbs::CONTAINER_MAGIC_LEN];
+            // file a tool unpacks first is refused before the board is asked anything.
+            let head_len = image_bytes.min(verbs::IMAGE_HEAD_LEN as u64) as usize;
+            let mut head = [0u8; verbs::IMAGE_HEAD_LEN];
             image.read_exact(&mut head[..head_len]).await?;
             if let Some(refusal) = verbs::image_refusal(&head[..head_len]) {
                 return Err(refusal);

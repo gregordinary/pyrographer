@@ -44,7 +44,7 @@ Ingenic SoC is pinned against real hardware.
 
 A write permanently replaces the existing data on its target. Before each write, pyrographer
 presents a plan of the changes and proceeds only on explicit confirmation. The plan names the
-device and each partition the write touches.
+device, each partition the write touches, and what each of those partitions holds now.
 
 ## Disks
 

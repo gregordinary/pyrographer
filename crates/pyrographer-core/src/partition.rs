@@ -22,6 +22,7 @@
 //! [`WritePlan`]: crate::verbs::WritePlan
 
 use crate::agent::{FlashAgent, FlashInfo};
+use crate::codec::contents::Contents;
 use crate::codec::{dfu_alt, gpt, rkparam};
 use crate::transport::Transport;
 use crate::{Error, Result};
@@ -230,6 +231,7 @@ impl PartitionTable {
                     first_lba: partition.first_lba,
                     covered,
                     total: partition.sectors,
+                    holds: None,
                 })
             })
             .collect();
@@ -251,6 +253,16 @@ pub struct Overlap {
     pub covered: u64,
     /// How many sectors the partition has in all.
     pub total: u64,
+    /// What the partition's first sectors held when a write plan read them, or
+    /// `None` when nothing read them.
+    ///
+    /// A table answers where a range lands, and only the device answers what is
+    /// there. [`PartitionTable::overlaps`] reads no sectors, so it leaves this
+    /// `None`. A write plan reads the start of each partition its range lands in
+    /// and fills it in, as [`verbs::plan_write`] describes.
+    ///
+    /// [`verbs::plan_write`]: crate::verbs::plan_write
+    pub holds: Option<Contents>,
 }
 
 impl Overlap {

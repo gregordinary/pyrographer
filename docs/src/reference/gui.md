@@ -332,19 +332,20 @@ The plan names:
 - The flash the range sits in
 - The loader's raw answer, and the gate's verdict on it
 - When the write is read back and compared
-- The partitions the write lands in, and how much of each
+- The partitions the write lands in, how much of each, and what each holds now
 
 The last of these is the line to check:
 
 ```text
-  touches      uboot            the whole of it (8192 sectors)
-               trust            100 of its 8192 sectors
+  touches      uboot            the whole of it (8192 sectors), now holds a devicetree blob, such as a DTB or a FIT image
+               trust            100 of its 8192 sectors, now reads as 0xff throughout its first 68 KiB
 ```
 
 It is the one line you can check against what you know about your board. A range such as "LBA
 16384 through 24675" is correct arithmetic whether or not it is the range you meant. "The whole
 of `uboot`, and 100 sectors of `trust`" names what the write replaces. If you meant to write
-`boot`, cancel the plan.
+`boot`, cancel the plan. What each partition holds now is read from its first 68 KiB, as
+[The touches line](cli/flash.md#the-touches-line) describes.
 
 ### Typed confirmation
 
@@ -451,8 +452,10 @@ refusal.
 firmware package whose loader is used. It writes the ID block alone, and leaves the partition
 table as it is.
 
-A firmware package and a loader container do not boot when written raw. *Plan a write...*
-refuses either as soon as it reads the file's first bytes, before the board is asked anything.
+A file that a tool unpacks first, such as a firmware package or a compressed image, does not boot
+when written raw. *Plan a write...* refuses one as soon as it reads the file's first bytes, before
+the board is asked anything.
+[Files that are unpacked first](cli/flash.md#files-that-are-unpacked-first) lists them.
 
 On a DFU board, both firmware buttons are disabled, and the reason is shown above them.
 

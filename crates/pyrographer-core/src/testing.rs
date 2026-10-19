@@ -23,6 +23,7 @@
 //! A codec that read a field from the wrong place therefore fails against them.
 
 use crate::codec::bot::{self, Direction};
+use crate::codec::contents::PROBE_LEN;
 use crate::codec::crc::crc32_rockchip;
 use crate::codec::dfu::{self, Functional};
 use crate::codec::rc4::{MASKROM_RC4_KEY, rc4};
@@ -257,6 +258,25 @@ pub fn scripted_transfer(first_tag: u32, lba: u64, body: &[u8], write: bool) -> 
         tag += 1;
     }
     (steps, tag)
+}
+
+/// The read a write plan makes of a partition's first sectors, answered with
+/// `head`, to say what the partition holds.
+///
+/// A plan reads [`PROBE_LEN`] bytes from the start of each partition its range
+/// lands in, or the whole partition when it is smaller. `head` is what the device
+/// answers, so its length is what the plan asks for. The read is split as
+/// [`scripted_transfer`] splits any other, and this returns the next free tag.
+pub fn scripted_holdings(first_tag: u32, first_lba: u64, head: &[u8]) -> (Vec<Step>, u32) {
+    scripted_transfer(first_tag, first_lba, head, false)
+}
+
+/// The first [`PROBE_LEN`] bytes of a partition holding `magic` at its start, and
+/// zeros after it.
+pub fn partition_head(magic: &[u8]) -> Vec<u8> {
+    let mut head = vec![0u8; PROBE_LEN];
+    head[..magic.len()].copy_from_slice(magic);
+    head
 }
 
 /// A whole sector, holding `body` and zeros after it.

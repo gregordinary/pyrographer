@@ -58,8 +58,8 @@ to whoever writes to the board next.
 
 A write can be aimed at a partition by name. That is the only form that knows where the
 partition ends. It is therefore the only one that can refuse an image too large to fit.
-Whichever way a write is aimed, its plan names the partitions it will land in, and how much of
-each. That plan is shown before the write is confirmed.
+Whichever way a write is aimed, its plan names the partitions it will land in, how much of each,
+and what each holds now. That plan is shown before the write is confirmed.
 
 ## Verbs
 
