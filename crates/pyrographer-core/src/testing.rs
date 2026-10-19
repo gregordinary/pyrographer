@@ -493,6 +493,34 @@ pub fn scripted_plan_with_gpt(tag: u32, entries: &[Vec<u8>]) -> Vec<Step> {
     steps
 }
 
+/// One MBR partition entry, as sector 0 or an extended boot record stores it.
+///
+/// Its CHS fields carry the values tools write for a sector past the reach of CHS,
+/// which nothing reads.
+pub fn mbr_entry(status: u8, kind: u8, first_lba: u32, sectors: u32) -> [u8; 16] {
+    let mut entry = [0u8; 16];
+    entry[0] = status;
+    entry[1..4].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    entry[4] = kind;
+    entry[5..8].copy_from_slice(&[0xfe, 0xff, 0xff]);
+    entry[8..12].copy_from_slice(&first_lba.to_le_bytes());
+    entry[12..16].copy_from_slice(&sectors.to_le_bytes());
+    entry
+}
+
+/// A 512-byte MBR or extended boot record: `entries` in the first slots from byte
+/// 446, zeros before them, and the boot signature at byte 510.
+pub fn mbr_sector(entries: &[[u8; 16]]) -> Vec<u8> {
+    let mut sector = vec![0u8; 512];
+    for (slot, entry) in entries.iter().enumerate() {
+        let at = 446 + slot * 16;
+        sector[at..at + 16].copy_from_slice(entry);
+    }
+    sector[510] = 0x55;
+    sector[511] = 0xaa;
+    sector
+}
+
 /// A Rockchip board's partitions, as a GPT records them: a bootloader region
 /// outside every partition, then contiguous partitions.
 pub fn a_boards_partitions() -> Vec<Vec<u8>> {

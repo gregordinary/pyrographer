@@ -14,11 +14,11 @@
 //!
 //! # On-flash formats
 //!
-//! [`gpt`] is the UEFI GUID Partition Table, and [`rkparam`] is Rockchip's own
-//! parameter block. A device stores these, and they are read back through the block
-//! interface like any other sectors. They are parsed here for the same reason the
-//! wire formats are: they have an endianness and a checksum, and testing them needs
-//! no device.
+//! [`gpt`] is the UEFI GUID Partition Table, [`rkparam`] is Rockchip's own
+//! parameter block, and [`mbr`] is the PC's partition table in sector 0. A device
+//! stores these, and they are read back through the block interface like any other
+//! sectors. They are parsed here for the same reason the wire formats are. Each has
+//! an endianness and a layout to get wrong, and testing them needs no device.
 //!
 //! [`dfu_alt`] is the third partition source, a DFU board's own alt-settings. The
 //! device reports these as interface strings and does not store them on the flash.
@@ -120,6 +120,7 @@ pub mod fastboot;
 pub mod gpt;
 pub mod idb;
 pub mod ingenic_boot;
+pub mod mbr;
 pub mod mtk_brom;
 pub mod mtk_uartdl;
 pub mod rc4;

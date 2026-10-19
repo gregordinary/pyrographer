@@ -1928,7 +1928,7 @@ impl<T: Transport> FlashAgent<T> {
     /// It is the DFU partition source. A DFU board's partitions are its
     /// alt-settings, which the device reports as interface strings rather than
     /// storing them on the flash. [`partition::read`] therefore takes the table from
-    /// here, rather than probing sectors for a GPT or a Rockchip parameter block. A
+    /// here, rather than probing sectors for a table stored on the flash. A
     /// backend whose table is on the flash returns `None`, and [`partition::read`]
     /// probes for that table instead. [`crate::codec::dfu_alt`] describes the
     /// format.

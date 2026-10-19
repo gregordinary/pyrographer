@@ -408,6 +408,8 @@ already agree, or the board has no table of that format, there is nothing to rep
 says so, and nothing is written. An eMMC keeps a single parameter copy, so a damaged one there
 has no other copy to be rebuilt from. Author a fresh table instead.
 
+An MBR is read and shown, and has no repair button.
+
 ### Authoring a table
 
 **Author a fresh table**, inside the section, opens a form with these fields:

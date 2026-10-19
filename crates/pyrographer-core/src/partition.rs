@@ -3,10 +3,13 @@
 //! [`FlashAgent`] addresses sectors and has no knowledge of what they hold, and the
 //! verbs move bytes. This module turns a sector number into a name.
 //!
-//! Two table formats share one uniform [`PartitionTable`]. Every modern Rockchip
-//! board boots from the UEFI [`gpt`]. Older ones use Rockchip's own [`rkparam`]
-//! block. Sans-I/O codecs parse both. Three functions here touch a device: [`read`],
-//! [`read_gpt_repair_source`] and [`read_param_repair_source`]. All three only read.
+//! Three on-flash table formats share one uniform [`PartitionTable`]. Every modern
+//! Rockchip board boots from the UEFI [`gpt`]. Older ones use Rockchip's own
+//! [`rkparam`] block. Allwinner and Amlogic SD cards, and OpenWrt's Rockchip
+//! images, use an [`mbr`]. Sans-I/O codecs parse all three.
+//!
+//! Three functions here touch a device: [`read`], [`read_gpt_repair_source`] and
+//! [`read_param_repair_source`]. All three only read.
 //!
 //! # Write plans
 //!
@@ -23,7 +26,7 @@
 
 use crate::agent::{FlashAgent, FlashInfo};
 use crate::codec::contents::Contents;
-use crate::codec::{dfu_alt, gpt, rkparam};
+use crate::codec::{dfu_alt, gpt, mbr, rkparam};
 use crate::transport::Transport;
 use crate::{Error, Result};
 
@@ -34,6 +37,10 @@ pub enum TableFormat {
     Gpt,
     /// Rockchip's parameter block, whose `CMDLINE` names the partitions.
     RockchipParam,
+    /// The PC's partition table in sector 0, with any logical partitions its
+    /// extended partition chains. It names no partition, so [`read`] names each by
+    /// its number. pyrographer reads an MBR, and neither repairs nor authors one.
+    Mbr,
     /// A DFU board's alt-settings, read from its interface descriptors rather than
     /// from the flash. It is not a stored table, so it has no checksum to verify and
     /// no copy to repair. The device is authoritative about what it exposes.
@@ -47,6 +54,7 @@ impl TableFormat {
         match self {
             TableFormat::Gpt => "GPT",
             TableFormat::RockchipParam => "Rockchip parameter",
+            TableFormat::Mbr => "MBR",
             TableFormat::DfuAltInfo => "DFU alt-settings",
         }
     }
@@ -54,17 +62,23 @@ impl TableFormat {
 
 /// One partition, in the form every table format can express.
 ///
-/// It has the three fields every format has: a name, where it starts, and how long
-/// it is. Each format records more. GPT has type and instance GUIDs and attribute
-/// bits, and a Rockchip parameter carries a kernel command line around its
-/// partition list. The codecs parse all of it.
+/// It has the three fields every format can express: a name, where it starts, and
+/// how long it is. An MBR stores no name, and [`read`] names its partitions by
+/// number. Each format records more. GPT has type and instance GUIDs and attribute
+/// bits. A Rockchip parameter carries a kernel command line around its partition
+/// list, and an MBR entry carries a type byte and a boot flag. The codecs parse all
+/// of it.
 ///
 /// This type carries none of the extras, because nothing that consumes it reads
-/// them. A uniform type carrying both formats' extras would promise fields that a
-/// third format cannot fill.
+/// them. A uniform type carrying every format's extras would promise fields that
+/// the other formats cannot fill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Partition {
     /// The name its table gives it: `uboot`, `trust`, `rootfs`.
+    ///
+    /// An MBR gives none, so an MBR partition is named by its number. An entry of
+    /// sector 0 is `1` to `4`, and a logical partition is `5` onward. [`read`]
+    /// describes the numbering.
     pub name: String,
     /// The first sector it occupies.
     pub first_lba: u64,
@@ -286,7 +300,7 @@ impl Overlap {
 /// `flash` is the geometry [`info`](FlashAgent::info) reported. Every caller has
 /// already asked for it, so it is passed in. A Rockchip parameter can name a
 /// partition that runs to the end of the flash, and only the flash's size gives
-/// that end.
+/// that end. An MBR partition that runs past it is damage.
 ///
 /// **Only read commands are sent.** This function is on the dry run's path, and the
 /// dry run changes nothing. A DFU board's table is built from its alt-settings, and
@@ -299,6 +313,21 @@ impl Overlap {
 /// Only a device without one is searched for a Rockchip parameter. A board can
 /// carry a stale parameter block from an earlier install and the GPT it boots from.
 /// The GPT is the current one.
+///
+/// An MBR is looked for last, in sector 0. A GPT disk carries an MBR there too, a
+/// protective one, so the GPT must answer first. A Rockchip board that boots from a
+/// parameter block can carry stale bytes in sector 0 from an earlier install. The
+/// parameter therefore answers before the MBR does. [`mbr::parse`] decides what
+/// sector 0 holds, and refuses a protective MBR and a volume's boot sector.
+///
+/// # MBR partition names
+///
+/// An MBR names no partition, so each is named by the number Linux gives it, which
+/// is what `--partition 1` finds. An entry of sector 0 is numbered by its slot, `1`
+/// to `4`, and an empty slot leaves a gap. The logical partitions follow, numbered
+/// from `5` in the order the chain of extended boot records reaches them. An
+/// extended partition holds that chain and no data, so it is not listed, and its
+/// number is not used.
 ///
 /// # A damaged primary GPT
 ///
@@ -314,7 +343,8 @@ impl Overlap {
 ///
 /// A primary whose signature is gone entirely reads as a device with no GPT, and
 /// the parameter search runs. A damaged primary is reported only while its
-/// signature survives.
+/// signature survives. The MBR probe that follows finds the disk's protective MBR,
+/// which is not an MBR table, so such a disk reads as having no table.
 pub async fn read<T: Transport>(
     agent: &mut FlashAgent<T>,
     flash: &FlashInfo,
@@ -338,7 +368,14 @@ pub async fn read<T: Transport>(
         return Ok(Some(read_gpt(agent, &sector, sector_size, flash).await?));
     }
 
-    read_param(agent, flash, sector_size).await
+    // The parameter search reads sector 0, where a NAND copy is kept, and hands the
+    // sector on so the MBR probe does not read it twice.
+    let mut sector_zero = None;
+    if let Some(table) = read_param(agent, flash, sector_size, &mut sector_zero).await? {
+        return Ok(Some(table));
+    }
+
+    read_mbr(agent, flash, sector_size, sector_zero).await
 }
 
 /// Build a DFU board's partition table from its alt-settings.
@@ -804,10 +841,14 @@ fn headers_agree(a: &gpt::Header, b: &gpt::Header) -> bool {
 /// read the block's length. Only a sector that carries the magic costs a second
 /// read. Probing all nine locations with a parameter's 64 KiB maximum would move
 /// half a megabyte to find a kilobyte of text.
+///
+/// The probe of sector 0 is kept in `sector_zero`, for the MBR probe that follows a
+/// search that finds nothing.
 async fn read_param<T: Transport>(
     agent: &mut FlashAgent<T>,
     flash: &FlashInfo,
     sector_size: usize,
+    sector_zero: &mut Option<Vec<u8>>,
 ) -> Result<Option<PartitionTable>> {
     let flash_sectors = flash.size_bytes / u64::from(flash.sector_size);
     let mut probe = vec![0u8; sector_size];
@@ -822,6 +863,9 @@ async fn read_param<T: Transport>(
         }
 
         agent.read(location.lba, &mut probe).await?;
+        if location.lba == 0 {
+            *sector_zero = Some(probe.clone());
+        }
         if !rkparam::has_magic(&probe) {
             continue;
         }
@@ -887,6 +931,72 @@ async fn read_param_at<T: Transport>(
         // a caller about is the GPT backup.
         recovery: None,
     })
+}
+
+/// Read an MBR from sector 0, and the logical partitions its extended partitions
+/// chain, or `None` when sector 0 holds no MBR table.
+///
+/// `sector_zero` is the sector the parameter search already read, and sector 0 is
+/// read here only when the search did not. [`mbr::parse`] reads it, and each
+/// extended partition's chain is followed one EBR at a time through
+/// [`mbr::Chain`]. Each EBR costs one read of one sector. The partitions come back
+/// named and ordered as [`read`] describes.
+async fn read_mbr<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    flash: &FlashInfo,
+    sector_size: usize,
+    sector_zero: Option<Vec<u8>>,
+) -> Result<Option<PartitionTable>> {
+    let flash_sectors = flash.size_bytes / u64::from(flash.sector_size);
+    let sector = match sector_zero {
+        Some(sector) => sector,
+        // A device with no sectors has no sector 0 to hold a table.
+        None if flash_sectors == 0 => return Ok(None),
+        None => {
+            let mut sector = vec![0u8; sector_size];
+            agent.read(0, &mut sector).await?;
+            sector
+        }
+    };
+
+    let mbr::Probe::Table(table) = mbr::parse(&sector, flash_sectors)? else {
+        return Ok(None);
+    };
+
+    let mut partitions: Vec<Partition> = table
+        .primaries
+        .iter()
+        .filter(|primary| !primary.entry.is_extended())
+        .map(|primary| Partition {
+            name: primary.number.to_string(),
+            first_lba: primary.entry.first_lba,
+            sectors: primary.entry.sectors,
+        })
+        .collect();
+
+    let mut number = 5u32;
+    let mut ebr = vec![0u8; sector_size];
+    for extended in table.primaries.iter().filter(|p| p.entry.is_extended()) {
+        let mut chain = mbr::Chain::new(&extended.entry);
+        while let Some(lba) = chain.next_ebr() {
+            agent.read(lba, &mut ebr).await?;
+            if let Some(logical) = chain.read(&ebr)? {
+                partitions.push(Partition {
+                    name: number.to_string(),
+                    first_lba: logical.first_lba,
+                    sectors: logical.sectors,
+                });
+                number += 1;
+            }
+        }
+    }
+
+    Ok(Some(PartitionTable {
+        format: TableFormat::Mbr,
+        partitions,
+        // An MBR keeps one copy, so there is no backup to recover from.
+        recovery: None,
+    }))
 }
 
 /// What reading a device for a Rockchip parameter repair found.
@@ -1124,7 +1234,8 @@ mod tests {
     use crate::agent::RockusbAgent;
     use crate::codec::rkparam;
     use crate::testing::{
-        gpt_entry, param_block, scripted_gpt, scripted_no_table, scripted_read, sector,
+        gpt_entry, mbr_entry, mbr_sector, param_block, scripted_gpt, scripted_no_table,
+        scripted_read, sector,
     };
     use crate::transport::testing::{ScriptedTransport, Step};
 
@@ -1434,6 +1545,173 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// The reads a lookup makes of a device with no GPT and no parameter, with
+    /// `sector_zero` answering the parameter search's probe of sector 0. The tags
+    /// run from 1 to 10, so an EBR read that follows is tag 11.
+    fn scripted_scan_with_sector_zero(sector_zero: &[u8]) -> Vec<Step> {
+        let mut steps = scripted_read(1, gpt::HEADER_LBA, vec![0u8; 512]);
+        for (index, location) in rkparam::LOCATIONS.iter().enumerate() {
+            let body = match location.lba {
+                0 => sector_zero.to_vec(),
+                _ => vec![0u8; 512],
+            };
+            steps.extend(scripted_read(2 + index as u32, location.lba, body));
+        }
+        steps
+    }
+
+    /// A device with no GPT and no parameter is read for an MBR, from the sector 0
+    /// the parameter search already read. Its primaries are named by slot, and the
+    /// logical partitions its extended partition chains are named from `5`. Each
+    /// EBR costs one read, and sector 0 is not read twice.
+    #[test]
+    fn an_mbr_is_read_when_there_is_no_gpt_or_parameter() {
+        let sector_zero = mbr_sector(&[
+            mbr_entry(0x80, 0x0c, 2048, 63488),    // 1: a FAT32 boot partition
+            mbr_entry(0x00, 0x0f, 65536, 400_000), // 2: extended
+            mbr_entry(0x00, 0x83, 465_536, 100_000), // 3: Linux
+        ]);
+        // The first EBR, at the extended partition's start: a logical partition
+        // 2048 sectors on, and a link 150,000 sectors into the extended partition.
+        let first_ebr = mbr_sector(&[
+            mbr_entry(0x00, 0x83, 2048, 100_000),
+            mbr_entry(0x00, 0x05, 150_000, 102_048),
+        ]);
+        let last_ebr = mbr_sector(&[mbr_entry(0x00, 0x83, 2048, 50_000)]);
+
+        let mut steps = scripted_scan_with_sector_zero(&sector_zero);
+        steps.extend(scripted_read(11, 65536, first_ebr));
+        steps.extend(scripted_read(12, 215_536, last_ebr));
+
+        let table = read_from(steps)
+            .expect("a well-formed MBR")
+            .expect("the device has one");
+
+        assert_eq!(table.format, TableFormat::Mbr);
+        assert_eq!(table.format.name(), "MBR");
+        assert_eq!(table.names(), ["1", "3", "5", "6"]);
+        assert_eq!(table.partitions[0].first_lba, 2048);
+        assert_eq!(
+            table.partitions[2].first_lba, 67584,
+            "the first EBR's sector, plus 2048"
+        );
+        assert_eq!(
+            table.partitions[3].first_lba, 217_584,
+            "the second EBR's, plus 2048"
+        );
+        assert_eq!(table.partitions[3].sectors, 50_000);
+
+        // `--partition 1` finds the first partition, and the extended partition's
+        // own number names nothing.
+        assert_eq!(table.find("1").expect("partition 1").sectors, 63488);
+        assert!(matches!(
+            table.find("2"),
+            Err(Error::NoSuchPartition { .. })
+        ));
+    }
+
+    /// A GPT disk whose GPT signature is gone keeps its protective MBR in sector 0.
+    /// That is not an MBR table, so the disk reads as having none, rather than as
+    /// one partition covering the disk.
+    #[test]
+    fn a_protective_mbr_under_a_missing_gpt_is_no_table() {
+        let flash_sectors = a_flash().size_bytes / 512;
+        let protective = mbr_sector(&[mbr_entry(0x00, 0xee, 1, (flash_sectors - 1) as u32)]);
+
+        let table = read_from(scripted_scan_with_sector_zero(&protective)).expect("nothing failed");
+        assert!(table.is_none(), "{table:?}");
+    }
+
+    /// A damaged MBR is reported as damage, not as a device with no table.
+    #[test]
+    fn an_mbr_whose_entries_overlap_is_reported_as_damaged() {
+        let sector_zero = mbr_sector(&[
+            mbr_entry(0x00, 0x0c, 2048, 8192),
+            mbr_entry(0x00, 0x83, 8192, 8192),
+        ]);
+        let error = read_from(scripted_scan_with_sector_zero(&sector_zero))
+            .expect_err("the two entries share sectors");
+        assert!(
+            matches!(error, Error::CorruptTable { format: "MBR", .. }),
+            "{error:?}"
+        );
+    }
+
+    /// A GPT answers before sector 0 is read, whatever sector 0 holds. The script
+    /// has the GPT's two reads and nothing else, so a lookup that read sector 0 for
+    /// an MBR would run off its end.
+    #[test]
+    fn a_gpt_answers_before_any_mbr_is_looked_for() {
+        let table = read_from(scripted_gpt(1, &[gpt_entry(2048, 4095, "boot")]))
+            .expect("a well-formed GPT")
+            .expect("the device has one");
+        assert_eq!(table.format, TableFormat::Gpt);
+    }
+
+    /// End to end over a block device: an MBR card reads as an MBR, and a GPT disk
+    /// that also carries a hybrid MBR in sector 0 reads as a GPT.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_mbr_card_and_a_gpt_disk_read_end_to_end_over_a_block_device() {
+        const SECTORS: u64 = 0x2000; // 4 MiB
+
+        let read_disk = |what: &str, disk: &[u8]| {
+            let path = std::env::temp_dir().join(format!(
+                "pyrographer-partition-{what}-{}.img",
+                std::process::id()
+            ));
+            std::fs::write(&path, disk).expect("a scratch file");
+            let mut agent: FlashAgent<ScriptedTransport> = FlashAgent::Block(
+                crate::block::agent_over_file(
+                    &path,
+                    disk.len() as u64,
+                    512,
+                    crate::block::Access::Read,
+                )
+                .expect("an agent"),
+            );
+            let flash = pollster::block_on(agent.info()).expect("geometry");
+            let table = pollster::block_on(read(&mut agent, &flash));
+            let _ = std::fs::remove_file(&path);
+            table
+        };
+
+        // A card laid out as an Allwinner image is: a boot partition at 1 MiB and a
+        // root partition after it.
+        let mut card = vec![0u8; (SECTORS * 512) as usize];
+        card[..512].copy_from_slice(&mbr_sector(&[
+            mbr_entry(0x80, 0x0c, 2048, 2048),
+            mbr_entry(0x00, 0x83, 4096, 4096),
+        ]));
+        let table = read_disk("mbr", &card)
+            .expect("nothing failed")
+            .expect("the card has a table");
+        assert_eq!(table.format, TableFormat::Mbr);
+        assert_eq!(table.names(), ["1", "2"]);
+
+        // A GPT disk, with a hybrid MBR written over its protective one.
+        let layout = crate::layout::Layout::parse_native(
+            "boot 2048 2048
+",
+            SECTORS,
+        )
+        .expect("a well-formed layout");
+        let gpt = crate::verbs::author_gpt(&layout, SECTORS, 512).expect("a table");
+        let mut disk = vec![0u8; (SECTORS * 512) as usize];
+        disk[..gpt.primary.bytes.len()].copy_from_slice(&gpt.primary.bytes);
+        let at = (gpt.backup.lba * 512) as usize;
+        disk[at..at + gpt.backup.bytes.len()].copy_from_slice(&gpt.backup.bytes);
+        disk[..512].copy_from_slice(&mbr_sector(&[
+            mbr_entry(0x00, 0xee, 1, 2047),
+            mbr_entry(0x80, 0x0c, 2048, 2048),
+        ]));
+        let table = read_disk("gpt", &disk)
+            .expect("nothing failed")
+            .expect("the disk has a table");
+        assert_eq!(table.format, TableFormat::Gpt);
+        assert_eq!(table.names(), ["boot"]);
     }
 
     /// Read the repair source from a scripted device, and drain the whole script. A

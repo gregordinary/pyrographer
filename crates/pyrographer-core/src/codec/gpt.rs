@@ -27,9 +27,11 @@ pub const SIGNATURE: &[u8; 8] = b"EFI PART";
 
 /// The sector that holds the primary GPT header.
 ///
-/// Sector 0 holds the protective MBR, which pyrographer does not read. A GPT is
+/// Sector 0 holds the protective MBR, which a GPT read does not consult. A GPT is
 /// identified by its own header and checked by its own CRCs. A board with a
-/// malformed protective MBR and an intact GPT therefore still reads.
+/// malformed protective MBR and an intact GPT therefore still reads. A disk with no
+/// GPT is read for an MBR table, and [`mbr`](super::mbr) refuses a protective MBR
+/// as one.
 pub const HEADER_LBA: u64 = 1;
 
 /// The smallest valid declared size of a GPT header, in bytes: the size of the

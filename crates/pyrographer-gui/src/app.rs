@@ -1505,16 +1505,24 @@ impl App {
                 soc,
             },
             // The authoring form offers only GPT and Rockchip parameter (see the
-            // radio in `ui::author_form`), so this is unreachable today. Refused
+            // radio in `ui::author_form`), so these are unreachable today. Refused
             // rather than `unreachable!`: this is a button handler on the frame
             // thread, and a panic there takes the window down. A DFU board's table
             // is its alt-settings, which the device owns -- there is nothing to
-            // author onto the flash -- so the refusal is also the true answer if a
-            // third format is ever added to the radio.
+            // author onto the flash -- and pyrographer reads an MBR without
+            // authoring one, so each refusal is also the true answer.
             TableFormat::DfuAltInfo => {
                 self.failed(Error::InvalidRequest(
                     "a DFU board's partition table is its alt-settings, which the device owns. \
                      There is no table to author onto its flash"
+                        .to_string(),
+                ));
+                return;
+            }
+            TableFormat::Mbr => {
+                self.failed(Error::InvalidRequest(
+                    "pyrographer reads an MBR and does not author one. Author a GPT, or write \
+                     an MBR with a partitioning tool"
                         .to_string(),
                 ));
                 return;

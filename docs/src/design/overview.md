@@ -45,16 +45,17 @@ whole. In both cases the read-back is mandatory, and its memory use stays bounde
 ## Partitions
 
 The partition layer maps a sector number to a name, and a name to a range the device itself
-supplied. It reads two formats, the UEFI GPT and Rockchip's own parameter block, and one uniform
-type covers both.
+supplied. It reads three formats, the UEFI GPT, Rockchip's own parameter block and the MBR, and
+one uniform type covers all three. An MBR names no partition, so its partitions are named by
+number.
 
-It also writes both formats, through the same gated, read-back write path every other write
-uses. It repairs a damaged copy from an intact one, and authors a fresh table from a layout you
-supply.
+It also writes the GPT and the parameter block, through the same gated, read-back write path
+every other write uses. It repairs a damaged copy from an intact one, and authors a fresh table
+from a layout you supply. It reads an MBR and writes none.
 
-Each format keeps more than one copy, and the reader uses the redundancy. A table that fails its
-own checksum is reported as damaged, not as absent. A half-written table therefore stays visible
-to whoever writes to the board next.
+The GPT and the parameter block each keep more than one copy, and the reader uses the
+redundancy. A table that fails its own checks is reported as damaged, not as absent. A
+half-written table therefore stays visible to whoever writes to the board next.
 
 A write can be aimed at a partition by name. That is the only form that knows where the
 partition ends. It is therefore the only one that can refuse an image too large to fit.

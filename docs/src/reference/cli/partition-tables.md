@@ -1,8 +1,9 @@
 # Partition tables
 
-pyrographer reads two partition-table formats, GPT and Rockchip's `parameter` block. It repairs
-a damaged copy of either from an intact one, and writes a fresh table from a layout. A table also
-lets you aim `dump`, `flash` and `verify` at a partition by its name.
+pyrographer reads three partition-table formats: GPT, Rockchip's `parameter` block and the MBR.
+It repairs a damaged copy of a GPT or a parameter block from an intact one, and writes a fresh
+one from a layout. It reads an MBR, and neither repairs nor writes one. A table also lets you aim
+`dump`, `flash` and `verify` at a partition by its name.
 
 ## Reading the partition table
 
@@ -29,13 +30,43 @@ The table records where each partition ends, so on a write, only a name
 can refuse an image too big to fit in it.
 ```
 
-A board carries one of two table formats. Modern Rockchip boards use a standard GPT. Older ones
-use Rockchip's own parameter block, whose `CMDLINE` line lists the partitions. pyrographer
-detects the format by probing for each in turn: `EFI PART` at sector 1, then a `PARM` block
-where one is kept.
+A board carries one of three table formats. Modern Rockchip boards use a standard GPT. Older
+ones use Rockchip's own parameter block, whose `CMDLINE` line lists the partitions. Allwinner and
+Amlogic SD cards use an MBR, and so does OpenWrt's image for a Rockchip board. pyrographer
+detects the format by probing for each in turn:
 
-pyrographer does not read an MBR. A disk laid out with an MBR alone reads as having no partition
-table, and is aimed by LBA. OpenWrt's image for a Rockchip board is one such disk.
+1. `EFI PART` at sector 1
+2. A `PARM` block, at each sector where one is kept
+3. An MBR in sector 0
+
+### MBR partitions
+
+An MBR names no partition, so pyrographer names each by the number Linux gives it. The four
+entries of sector 0 are `1` to `4`, by slot, and an empty slot leaves a gap. Logical partitions
+in an extended partition follow from `5`, in the order their chain reaches them. The extended
+partition holds only that chain, so it is not listed and its number names nothing:
+
+```text
+Partition table: MBR (3 partitions)
+
+  NAME                    FIRST LBA      SECTORS  SIZE
+  1                            2048        63488  31.00 MiB
+  3                          465536       100000  48.83 MiB
+  5                           67584       100000  48.83 MiB
+```
+
+Aim a write at an MBR partition by its number, such as `--partition 1`.
+
+Sector 0 ends in the bytes `55 AA` on more disks than carry an MBR. pyrographer reads no table
+from three of them:
+
+- A GPT disk's protective MBR, whose entry has type `0xEE`. The GPT is read first, so only a
+  disk whose GPT signature is gone shows one, and it reads as having no table.
+- The boot sector of a FAT, exFAT or NTFS volume that fills a card with no table.
+- A sector whose entries hold bytes no entry carries, such as boot code.
+
+An MBR whose partitions overlap, or run past the end of the device, is damaged, and `partitions`
+fails as it does for a damaged GPT.
 
 A board with no partition table is in a valid state. `partitions` says so, and succeeds:
 
@@ -134,8 +165,8 @@ The rewritten copy is byte-faithful. `repair-table` copies the intact copy's par
 exactly, so every partition keeps its type GUID and unique GUID. It never writes the intact copy,
 so one good copy survives throughout the repair.
 
-If both copies are intact and agree, or the device has no GPT, there is nothing to repair.
-`repair-table` says so and writes nothing:
+If both copies are intact and agree, or the device has no GPT, there is nothing to repair. An
+MBR disk has no GPT. `repair-table` says so and writes nothing:
 
 ```sh
 pyrographer repair-table --soc rk3576

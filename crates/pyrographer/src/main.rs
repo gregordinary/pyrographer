@@ -5636,6 +5636,15 @@ mod tests {
         assert!(!args.yes, "and it still asks");
     }
 
+    /// An MBR partition is named by its number, and the number is a name like any
+    /// other, so it is not read as an LBA.
+    #[test]
+    fn an_mbr_partition_is_aimed_at_by_its_number() {
+        let args = parse_flash(&mut arguments(&["--partition", "1", "boot.vfat"]))
+            .expect("a valid flash into a partition");
+        assert_eq!(args.target, Target::Partition("1".to_string()));
+    }
+
     /// When a partition is named, the flags still come off before the
     /// positionals, so `--yes` cannot be mistaken for the file.
     #[test]

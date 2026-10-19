@@ -200,8 +200,10 @@ pub enum Error {
     /// but a CRC that disagrees with it has damage. Reporting that as "no
     /// partitions" would hide it behind an empty list.
     CorruptTable {
-        /// The format the table announced itself as: `"GPT"`, `"Rockchip
-        /// parameter"`.
+        /// The format the table announced itself as, as [`TableFormat::name`]
+        /// spells it: `"GPT"`, `"Rockchip parameter"` or `"MBR"`.
+        ///
+        /// [`TableFormat::name`]: crate::partition::TableFormat::name
         format: &'static str,
         /// The check the table failed, and the values it compared.
         detail: String,
@@ -352,18 +354,30 @@ impl Error {
                  does not clear the error, replug the board."
                     .to_string(),
             ),
-            Error::CorruptTable { format, .. } => Some(format!(
-                "pyrographer cannot determine the partition layout of this device, so operations \
-                 that name a partition cannot run. Operations that take a raw LBA (dump, flash, \
-                 and verify) do not read the table and still work. A write through them is \
-                 planned against the flash geometry alone, so its plan cannot show which \
-                 partition the write lands in.\n\
-                 \n\
-                 A {format} keeps more than one copy, so a repair can rewrite a damaged copy from \
-                 an intact one. A repair refuses, and says why, when no intact copy remains. In \
-                 that case, author a fresh table from a layout you supply. Dump the device first, \
-                 so the damaged table is preserved."
-            )),
+            Error::CorruptTable { format, .. } => {
+                let fix = if *format == "MBR" {
+                    "An MBR keeps a single copy, and pyrographer reads one without repairing or \
+                     authoring it. Rewrite it with a partitioning tool, or write a whole-disk \
+                     image over it. Dump the device first, so the damaged table is preserved."
+                        .to_string()
+                } else {
+                    format!(
+                        "A {format} keeps more than one copy, so a repair can rewrite a damaged \
+                         copy from an intact one. A repair refuses, and says why, when no intact \
+                         copy remains. In that case, author a fresh table from a layout you \
+                         supply. Dump the device first, so the damaged table is preserved."
+                    )
+                };
+                Some(format!(
+                    "pyrographer cannot determine the partition layout of this device, so \
+                     operations that name a partition cannot run. Operations that take a raw LBA \
+                     (dump, flash, and verify) do not read the table and still work. A write \
+                     through them is planned against the flash geometry alone, so its plan \
+                     cannot show which partition the write lands in.\n\
+                     \n\
+                     {fix}"
+                ))
+            }
             Error::LoaderBlobMismatch { named, .. } => Some(format!(
                 "check which loader file was chosen. A {named} board needs a {named} loader, and \
                  this file names a different SoC. If the file is the right one, its container was \
@@ -714,6 +728,26 @@ mod tests {
             !hint.contains("2207"),
             "an Ingenic device was told to write a Rockchip rule: {hint}"
         );
+    }
+
+    /// A damaged GPT or parameter is pointed at a repair, and a damaged MBR is
+    /// not, because pyrographer repairs no MBR and an MBR keeps no second copy.
+    #[test]
+    fn a_damaged_mbr_is_not_promised_a_repair() {
+        let gpt = Error::CorruptTable {
+            format: "GPT",
+            detail: String::new(),
+        };
+        let hint = gpt.hint().expect("a damaged table carries a hint");
+        assert!(hint.contains("A GPT keeps more than one copy"), "{hint}");
+
+        let mbr = Error::CorruptTable {
+            format: "MBR",
+            detail: String::new(),
+        };
+        let hint = mbr.hint().expect("a damaged table carries a hint");
+        assert!(hint.contains("An MBR keeps a single copy"), "{hint}");
+        assert!(!hint.contains("repair can"), "{hint}");
     }
 
     /// A timeout gets the same advice as any device that stopped answering,
