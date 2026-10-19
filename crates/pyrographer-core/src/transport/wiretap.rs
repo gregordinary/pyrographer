@@ -91,8 +91,8 @@ impl<S: Serial> Serial for Wiretap<'_, S> {
 }
 
 impl<T: Transport> Transport for Wiretap<'_, T> {
-    async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>> {
-        self.line.control(req).await
+    async fn control_within(&mut self, req: Control<'_>, deadline: Duration) -> Result<Vec<u8>> {
+        self.line.control_within(req, deadline).await
     }
 
     async fn write_bulk(&mut self, data: &[u8]) -> Result<()> {

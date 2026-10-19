@@ -61,6 +61,17 @@ pub enum Error {
     /// the poll budget runs out.
     Protocol(String),
 
+    /// The device stalled a transfer: it refused the request outright.
+    ///
+    /// It is the device's answer, not the host giving up, so it is kept apart from
+    /// [`Timeout`](Error::Timeout). A caller that knows a device refuses a request
+    /// once and then recovers can tell this refusal from every other failure. The
+    /// DFU agent's first block of a region is that case.
+    Stalled {
+        /// What was refused: `"control OUT"`, `"bulk IN"`.
+        what: &'static str,
+    },
+
     /// The host can no longer tell where the device is in the conversation, so
     /// the agent that raised this refuses every further command.
     ///
@@ -509,6 +520,12 @@ impl fmt::Display for Error {
             ),
             Error::Transport(m) => write!(f, "transport error: {m}"),
             Error::Protocol(m) => write!(f, "protocol error: {m}"),
+            Error::Stalled { what } => {
+                write!(
+                    f,
+                    "the device stalled {what}: it refused the command outright"
+                )
+            }
             Error::Desynchronized => {
                 write!(f, "the device and the host are no longer synchronized")
             }

@@ -45,13 +45,24 @@ pub const INGENIC_VID: u16 = 0xa108;
 /// [`classify_ingenic`] rule classifies it.
 pub const INGENIC_VID_LEGACY: u16 = 0x601a;
 
-/// The product ID Ingenic's post-bootstrap DFU gadget always enumerates at.
+/// The product ID Ingenic's post-bootstrap DFU gadget enumerates at:
+/// `a108:4d44`, "USB download gadget". **\[COMMUNITY\]** thingino-dfu.
 ///
-/// The Ingenic mode convention rests on this one PID. The DFU gadget enumerates at
-/// `0x4d44` on every SoC, and no boot ROM PID is `0x4d44`. The rule "this PID means
-/// DFU, and any other PID on the vendor's VID means boot ROM" therefore needs no
-/// per-SoC table. [`classify_ingenic`] applies it.
+/// It is the second of two signs [`classify_ingenic`] reads. The first is the DFU
+/// interface itself, because a gadget can be built with another product ID. The
+/// boot ROM's own `c309` is one. thingino-dfu matches either sign for that reason,
+/// though no such gadget has been reported. No boot ROM PID is `0x4d44`.
 pub const INGENIC_DFU_PID: u16 = 0x4d44;
+
+/// The interface a DFU device presents in DFU mode: application-specific class
+/// `0xfe`, DFU subclass `0x01`. **\[DOC\]** the USB DFU 1.1 specification.
+///
+/// The protocol byte is `0x01` in run-time mode and `0x02` in DFU mode, and
+/// [`classify_ingenic`] reads neither, as thingino-dfu does not.
+pub const DFU_INTERFACE_CLASS: u8 = 0xfe;
+
+/// The DFU interface subclass. [`DFU_INTERFACE_CLASS`] describes the pair.
+pub const DFU_INTERFACE_SUBCLASS: u8 = 0x01;
 
 /// The USB Mass Storage interface class.
 ///
@@ -290,7 +301,10 @@ pub fn classify(
         .any(|interface| interface.class == CLASS_MASS_STORAGE);
     match Vendor::from_vid(vendor_id)? {
         Vendor::Rockchip => Some((Vendor::Rockchip, classify_rockchip(bcd_usb, mass_storage))),
-        Vendor::Ingenic => Some((Vendor::Ingenic, classify_ingenic(product_id, mass_storage))),
+        Vendor::Ingenic => Some((
+            Vendor::Ingenic,
+            classify_ingenic(product_id, mass_storage, interfaces),
+        )),
         Vendor::Android => None,
     }
 }
@@ -389,27 +403,35 @@ pub fn classify_rockchip(bcd_usb: u16, mass_storage: bool) -> Mode {
 
 /// Classify an Ingenic device from its descriptors.
 ///
-/// Ingenic encodes the mode in the product ID, not `bcdUSB`, which is the reverse
-/// of [`classify_rockchip`]. The post-bootstrap DFU gadget always enumerates at
-/// [`INGENIC_DFU_PID`] (`0x4d44`), whatever the SoC. The boot ROM's PID varies by
-/// family (`c309` on T-series, `1000` on X1000, ...), but is never `0x4d44`.
+/// Ingenic encodes the mode in what the device presents, not in `bcdUSB`, which is
+/// the reverse of [`classify_rockchip`]. A device that presents the DFU interface
+/// ([`DFU_INTERFACE_CLASS`]) is the post-bootstrap DFU gadget, whatever its product
+/// ID. So is a device at [`INGENIC_DFU_PID`] whose interfaces could not be read, as
+/// on a browser that has not opened it. Any other device on the vendor's VID is the
+/// boot ROM, whose PID varies by family (`c309` on the T-series, `1000` on the
+/// X1000, ...).
 ///
-/// The rule is therefore one known PID for DFU, and "any other PID on the vendor's
-/// VID is the boot ROM". It needs no per-SoC PID table. The Rockchip rule also
-/// avoids a product-ID table. There the product ID is ignored, and here one fixed
-/// PID decides the mode.
+/// The interface is read first because the product ID is what a U-Boot build sets.
+/// A gadget at the boot ROM's PID classified by its PID alone would be sent `VR_*`
+/// requests it does not implement. The rule needs no per-SoC PID table either way.
 ///
 /// Mass storage is checked first, for the same reason it is in
 /// [`classify_rockchip`]. An Ingenic board running a Linux mass-storage gadget
-/// belongs to the operating system's block layer, not to a boot protocol. Its PID
-/// would otherwise read as a boot ROM.
+/// belongs to the operating system's block layer, not to a boot protocol.
 ///
 /// Like the Rockchip rule, this takes plain arguments rather than a device, so
 /// either build can supply them.
-pub fn classify_ingenic(product_id: u16, mass_storage: bool) -> Mode {
+pub fn classify_ingenic(
+    product_id: u16,
+    mass_storage: bool,
+    interfaces: &[InterfaceClass],
+) -> Mode {
+    let dfu = interfaces.iter().any(|interface| {
+        interface.class == DFU_INTERFACE_CLASS && interface.subclass == DFU_INTERFACE_SUBCLASS
+    });
     if mass_storage {
         Mode::MassStorage
-    } else if product_id == INGENIC_DFU_PID {
+    } else if dfu || product_id == INGENIC_DFU_PID {
         Mode::Dfu
     } else {
         Mode::BootRom
@@ -547,23 +569,42 @@ mod tests {
         assert_eq!(classify_rockchip(0x0200, true), Mode::MassStorage);
     }
 
+    /// The DFU interface the post-bootstrap gadget presents.
+    const DFU: InterfaceClass = InterfaceClass::new(DFU_INTERFACE_CLASS, DFU_INTERFACE_SUBCLASS, 2);
+
     #[test]
     fn ingenics_dfu_pid_is_dfu_and_every_other_pid_is_the_boot_rom() {
-        // The one fixed PID the DFU gadget always enumerates at.
-        assert_eq!(classify_ingenic(INGENIC_DFU_PID, false), Mode::Dfu);
+        // The PID the DFU gadget enumerates at, read where the interfaces cannot be.
+        assert_eq!(classify_ingenic(INGENIC_DFU_PID, false, &[]), Mode::Dfu);
         // The boot-ROM PIDs vary by SoC family; none of them is the DFU one, so
         // the rule reports every one of them as the boot ROM without a table.
-        assert_eq!(classify_ingenic(0xc309, false), Mode::BootRom); // T-series
-        assert_eq!(classify_ingenic(0x1000, false), Mode::BootRom); // X1000
-        assert_eq!(classify_ingenic(0xeaef, false), Mode::BootRom); // X2000E
+        assert_eq!(classify_ingenic(0xc309, false, &[]), Mode::BootRom); // T-series
+        assert_eq!(classify_ingenic(0x1000, false, &[]), Mode::BootRom); // X1000
+        assert_eq!(classify_ingenic(0xeaef, false, &[]), Mode::BootRom); // X2000E
+    }
+
+    /// A gadget built with the boot ROM's own product ID is still the gadget, by
+    /// the interface it presents. Read by its PID alone, it would be sent `VR_*`
+    /// requests.
+    #[test]
+    fn a_dfu_interface_is_dfu_at_any_product_id() {
+        assert_eq!(classify_ingenic(0xc309, false, &[DFU]), Mode::Dfu);
+        let run_time = InterfaceClass::new(DFU_INTERFACE_CLASS, DFU_INTERFACE_SUBCLASS, 1);
+        assert_eq!(classify_ingenic(0xc309, false, &[run_time]), Mode::Dfu);
+        // The boot ROM's own vendor interface is not one.
+        let vendor = InterfaceClass::new(0xff, 0x00, 0x50);
+        assert_eq!(classify_ingenic(0xc309, false, &[vendor]), Mode::BootRom);
     }
 
     #[test]
     fn a_mass_storage_interface_outranks_the_ingenic_pid_rule() {
         // Even at the DFU PID, a mass-storage interface means the OS owns the
         // flash, so it is reported first.
-        assert_eq!(classify_ingenic(INGENIC_DFU_PID, true), Mode::MassStorage);
-        assert_eq!(classify_ingenic(0xc309, true), Mode::MassStorage);
+        assert_eq!(
+            classify_ingenic(INGENIC_DFU_PID, true, &[]),
+            Mode::MassStorage
+        );
+        assert_eq!(classify_ingenic(0xc309, true, &[DFU]), Mode::MassStorage);
     }
 
     /// The browser splits `bcdUSB` into three numbers, and the mode convention is

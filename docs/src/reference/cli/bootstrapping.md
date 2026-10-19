@@ -128,7 +128,10 @@ a DFU device, `a108:4d44`.
 
 A DFU board addresses named regions, its DFU alt-settings, rather than a device-wide LBA.
 `partitions` lists those regions, and `dump`, `verify` and `flash` aim at one with `--partition`.
-They refuse a raw LBA. `clone` and the partition-table commands refuse a DFU board outright,
-because each addresses a device-wide LBA. All three reads are `[UNVERIFIED]` on a DFU board. A
+Thingino's loaders expose one region, `flash`, which is the whole boot flash. `[COMMUNITY]`
+
+The same loaders also expose `erase` and `reboot`, which are commands to the loader. pyrographer
+does not list them, read them, or write them. Every verb refuses a raw LBA. `clone` and the
+partition-table commands refuse a DFU board outright, because each addresses a device-wide LBA. All three reads are `[UNVERIFIED]` on a DFU board. A
 DFU write is built, and refuses at the [wrong-loader gate](flash.md#the-wrong-loader-gate)
 because no Ingenic SoC is pinned.

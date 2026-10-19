@@ -37,15 +37,10 @@ use crate::codec::dfu_alt::{self, AltSetting};
 use crate::discovery::{DeviceInfo, InterfaceClass, Mode};
 use crate::{Error, Result};
 
-/// How long a control transfer can take before it is abandoned.
-///
-/// The deadline is generous on purpose. A 1-second deadline is too short: the
-/// first download-boot chunk sent to a real RK3576 in maskrom did not complete
-/// inside it. Whether that BootROM is slow to arm its first data stage, or was
-/// never going to answer, is unsettled. A usbmon capture taken alongside the
-/// reference tool can settle it. The deadline costs time only on a device that
-/// has already stopped answering, so it errs long.
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a descriptor read made while opening a device can take: the seam's
+/// [`CONTROL_DEADLINE`](super::CONTROL_DEADLINE), which says why it is what it is.
+/// A transfer through the seam takes its deadline from its caller.
+const CONTROL_TIMEOUT: Duration = super::CONTROL_DEADLINE;
 
 /// How long one bulk write can take before it is abandoned: the seam's
 /// [`BULK_DEADLINE`](super::BULK_DEADLINE), which says why it is what it is.
@@ -289,6 +284,21 @@ impl UsbTransport {
     pub async fn open_dfu(info: &DeviceInfo) -> Result<DfuOpen<Self>> {
         let device = open_device(info)?;
 
+        // A gadget with no driver bound often has no configuration set, and an
+        // unconfigured device has no interface to claim. The first configuration it
+        // describes is set then, and only then. **\[COMMUNITY\]** thingino-dfu
+        // does the same.
+        if device.active_configuration().is_err()
+            && let Some(value) = device
+                .configurations()
+                .next()
+                .map(|config| config.configuration_value())
+        {
+            device
+                .set_configuration(value)
+                .wait()
+                .map_err(|e| Error::Transport(format!("cannot set configuration {value}: {e}")))?;
+        }
         let config = device
             .active_configuration()
             .map_err(|e| Error::Transport(format!("cannot read the active configuration: {e}")))?;
@@ -372,11 +382,7 @@ impl UsbTransport {
     }
 }
 
-/// The DFU interface class (application-specific), from the DFU 1.1 spec.
-const DFU_INTERFACE_CLASS: u8 = 0xFE;
-
-/// The DFU interface subclass, from the DFU 1.1 spec.
-const DFU_INTERFACE_SUBCLASS: u8 = 0x01;
+use crate::discovery::{DFU_INTERFACE_CLASS, DFU_INTERFACE_SUBCLASS};
 
 /// Find and parse the DFU functional descriptor carried on the DFU interface.
 ///
@@ -497,15 +503,13 @@ fn transfer_error(err: TransferError, what: &'static str, waited: Duration) -> E
     match err {
         TransferError::Disconnected => Error::Disconnected,
         TransferError::Cancelled => Error::Timeout { what, waited },
-        TransferError::Stall => Error::Protocol(format!(
-            "the device stalled {what}: it refused the command outright"
-        )),
+        TransferError::Stall => Error::Stalled { what },
         other => Error::Transport(format!("{what}: {other}")),
     }
 }
 
 impl Transport for UsbTransport {
-    async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>> {
+    async fn control_within(&mut self, req: Control<'_>, deadline: Duration) -> Result<Vec<u8>> {
         match req {
             Control::In {
                 request_type,
@@ -524,10 +528,10 @@ impl Transport for UsbTransport {
                         index,
                         length,
                     },
-                    CONTROL_TIMEOUT,
+                    deadline,
                 )
                 .wait()
-                .map_err(|e| transfer_error(e, "control IN", CONTROL_TIMEOUT)),
+                .map_err(|e| transfer_error(e, "control IN", deadline)),
             Control::Out {
                 request_type,
                 request,
@@ -545,10 +549,10 @@ impl Transport for UsbTransport {
                             index,
                             data,
                         },
-                        CONTROL_TIMEOUT,
+                        deadline,
                     )
                     .wait()
-                    .map_err(|e| transfer_error(e, "control OUT", CONTROL_TIMEOUT))?;
+                    .map_err(|e| transfer_error(e, "control OUT", deadline))?;
                 Ok(Vec::new())
             }
         }

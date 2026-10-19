@@ -115,6 +115,15 @@ pub const READ_DEADLINE: Duration = Duration::from_secs(1);
 /// is written.
 pub const BULK_DEADLINE: Duration = Duration::from_secs(10);
 
+/// How long a control transfer waits, unless its caller names a deadline of its
+/// own through [`Transport::control_within`].
+///
+/// Each maskrom download-boot transfer writes a 4 KiB chunk into the chip's SRAM.
+/// The first such chunk to a real RK3576 took longer than a second. The deadline is
+/// ten seconds for that reason. Both USB transports read this one constant. It
+/// costs time only on a device that has already stopped answering, so it errs long.
+pub const CONTROL_DEADLINE: Duration = Duration::from_secs(10);
+
 /// The default baud rate for a serial line.
 ///
 /// It is the JH7110 recovery UART's rate. A board's console runs at whatever rate
@@ -168,11 +177,27 @@ pub enum Control<'a> {
 /// the set: rockusb and Ingenic stage2 each use one pair, and DFU uses control
 /// transfers alone.
 pub trait Transport {
-    /// Issue a control transfer.
+    /// Issue a control transfer, waiting up to [`CONTROL_DEADLINE`].
     ///
     /// Returns the data-phase bytes for an [`In`](Control::In) transfer, and no
     /// bytes for an [`Out`](Control::Out).
-    async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>>;
+    ///
+    /// It is [`control_within`](Self::control_within) at the seam's one control
+    /// deadline.
+    async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>> {
+        self.control_within(req, CONTROL_DEADLINE).await
+    }
+
+    /// Issue a control transfer, waiting up to `deadline`.
+    ///
+    /// It is [`control`](Self::control) with a deadline the caller names. It exists
+    /// for a request a device answers only once slow work is done. A DFU loader
+    /// with a full buffer writes it to flash before it takes the next block. It
+    /// holds the request off while it does.
+    ///
+    /// The wait is one transfer, for the reason
+    /// [`read_bulk_within`](Self::read_bulk_within) gives.
+    async fn control_within(&mut self, req: Control<'_>, deadline: Duration) -> Result<Vec<u8>>;
 
     /// Write `data` to the bulk OUT endpoint.
     async fn write_bulk(&mut self, data: &[u8]) -> Result<()>;
@@ -243,6 +268,10 @@ pub trait Transport {
 impl<T: Transport + ?Sized> Transport for &mut T {
     async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>> {
         (**self).control(req).await
+    }
+
+    async fn control_within(&mut self, req: Control<'_>, deadline: Duration) -> Result<Vec<u8>> {
+        (**self).control_within(req, deadline).await
     }
 
     async fn write_bulk(&mut self, data: &[u8]) -> Result<()> {
@@ -636,6 +665,9 @@ pub mod testing {
         /// does not accept. A test can then pin the upload driver's report of
         /// where it stopped, without a board.
         StallControlOut,
+        /// The device stalls the next control-IN, as a DFU loader does when it is
+        /// asked for a block its counter does not expect.
+        StallControlIn,
         /// The next transfer waits out its deadline and receives nothing, as on a
         /// wedged device.
         ///
@@ -663,6 +695,7 @@ pub mod testing {
     /// the wire format as well as the control flow.
     pub struct ScriptedTransport {
         steps: VecDeque<Step>,
+        control_deadlines: Vec<Duration>,
     }
 
     impl ScriptedTransport {
@@ -670,7 +703,14 @@ pub mod testing {
         pub fn new(steps: Vec<Step>) -> Self {
             Self {
                 steps: steps.into(),
+                control_deadlines: Vec::new(),
             }
+        }
+
+        /// The deadline each control transfer was given, in the order they were
+        /// issued, so a test can pin how long a driver chose to wait.
+        pub fn control_deadlines(&self) -> &[Duration] {
+            &self.control_deadlines
         }
 
         /// Panics unless every scripted step was used.
@@ -691,7 +731,12 @@ pub mod testing {
     }
 
     impl Transport for ScriptedTransport {
-        async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>> {
+        async fn control_within(
+            &mut self,
+            req: Control<'_>,
+            deadline: Duration,
+        ) -> Result<Vec<u8>> {
+            self.control_deadlines.push(deadline);
             match req {
                 Control::Out {
                     request_type,
@@ -719,14 +764,11 @@ pub mod testing {
                         );
                         Ok(Vec::new())
                     }
-                    // A stall the same shape the real transports raise it:
-                    // `Protocol`, worded exactly as `usb.rs` and `webusb.rs`
-                    // word a stalled control OUT, so a test sees what hardware
-                    // would send.
-                    Step::StallControlOut => Err(Error::Protocol(
-                        "the device stalled control OUT: it refused the command outright"
-                            .to_string(),
-                    )),
+                    // A stall the same shape the real transports raise it, so a
+                    // test sees what hardware would send.
+                    Step::StallControlOut => Err(Error::Stalled {
+                        what: "control OUT",
+                    }),
                     // A device that leaves the bus as it acknowledges the
                     // command, which is what an Ingenic board does on the
                     // `VR_PROGRAM_START2` jump into U-Boot -- the same shape the
@@ -738,7 +780,7 @@ pub mod testing {
                     // whose blocks go out as control transfers.
                     Step::Timeout => Err(Error::Timeout {
                         what: "control OUT",
-                        waited: std::time::Duration::from_secs(10),
+                        waited: deadline,
                     }),
                     other => {
                         panic!("the host issued a control-OUT when the script expected {other:?}")
@@ -779,8 +821,9 @@ pub mod testing {
                     // pinned without a board.
                     Step::Timeout => Err(Error::Timeout {
                         what: "control IN",
-                        waited: std::time::Duration::from_secs(10),
+                        waited: deadline,
                     }),
+                    Step::StallControlIn => Err(Error::Stalled { what: "control IN" }),
                     Step::Disconnect => Err(Error::Disconnected),
                     other => {
                         panic!("the host issued a control-IN when the script expected {other:?}")

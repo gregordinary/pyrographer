@@ -42,6 +42,7 @@
 //! it shares with the native path. This file itself is **\[UNVERIFIED\]** against
 //! a browser and a board.
 
+use crate::discovery::{DFU_INTERFACE_CLASS, DFU_INTERFACE_SUBCLASS};
 use std::time::Duration;
 
 use js_sys::{Array, Promise, Uint8Array};
@@ -60,28 +61,9 @@ use crate::codec::dfu_alt::{self, AltSetting};
 use crate::discovery::{self, InterfaceClass, Mode};
 use crate::{Error, Result};
 
-/// How long the host waits for one control transfer.
-///
-/// It is ten seconds, matching the native transport. Four paths share it: the
-/// maskrom download-boot, the Ingenic boot ROM's `VR_*` requests, DFU's requests,
-/// and the `GET_DESCRIPTOR` in [`open_dfu`](WebUsbTransport::open_dfu). The
-/// download-boot sets the length.
-///
-/// Each download-boot transfer writes a 4 KiB chunk into the chip's SRAM. The
-/// first such chunk to a real RK3576 maskrom took longer than a second. The native
-/// constant is ten seconds rather than one for that reason. A shorter deadline here
-/// would abort the browser "Upload loader" flow at byte 0 with a spurious timeout.
-const CONTROL_DEADLINE: Duration = Duration::from_secs(10);
-
 /// How long the host waits for one bulk write: the seam's
 /// [`BULK_DEADLINE`](super::BULK_DEADLINE), which the native transport reads too.
 const BULK_DEADLINE: Duration = super::BULK_DEADLINE;
-
-/// The DFU interface class (application-specific), from the DFU 1.1 spec.
-const DFU_INTERFACE_CLASS: u8 = 0xFE;
-
-/// The DFU interface subclass, from the DFU 1.1 spec.
-const DFU_INTERFACE_SUBCLASS: u8 = 0x01;
 
 /// The standard `GET_DESCRIPTOR` request.
 const GET_DESCRIPTOR: u8 = 0x06;
@@ -658,7 +640,7 @@ fn bulk_pair(device: &UsbDevice, wanted: Option<InterfaceClass>) -> Option<BulkP
 }
 
 impl Transport for WebUsbTransport {
-    async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>> {
+    async fn control_within(&mut self, req: Control<'_>, deadline: Duration) -> Result<Vec<u8>> {
         match req {
             Control::In {
                 request_type,
@@ -670,7 +652,7 @@ impl Transport for WebUsbTransport {
                 let setup = setup(request_type, request, value, index)?;
                 let result: UsbInTransferResult = raced(
                     self.device.control_transfer_in(&setup, length),
-                    CONTROL_DEADLINE,
+                    deadline,
                     "control IN",
                 )
                 .await?;
@@ -697,7 +679,7 @@ impl Transport for WebUsbTransport {
                                 describe(&e)
                             ))
                         })?,
-                    CONTROL_DEADLINE,
+                    deadline,
                     "control OUT",
                 )
                 .await?;
@@ -932,9 +914,7 @@ fn check(status: UsbTransferStatus, what: &'static str) -> Result<()> {
         UsbTransferStatus::Ok => Ok(()),
         // The device refused the command outright. It is not a timeout and not a
         // broken pipe: it is an answer, and it is "no".
-        UsbTransferStatus::Stall => Err(Error::Protocol(format!(
-            "the device stalled {what}: it refused the command outright"
-        ))),
+        UsbTransferStatus::Stall => Err(Error::Stalled { what }),
         UsbTransferStatus::Babble => Err(Error::Protocol(format!(
             "the device sent more on {what} than the endpoint can carry"
         ))),

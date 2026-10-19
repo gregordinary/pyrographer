@@ -20,6 +20,22 @@
 //! [`AltSetting::size`] is therefore an [`Option`]. A string that exposes a byte
 //! length gives `Some`, and one that does not gives `None`, the *names-only* case.
 //!
+//! thingino-dfu reports that its loaders name each alt-setting and carry no range
+//! in the string **\[COMMUNITY\]**. `flash` is the whole boot flash, from byte zero
+//! to the chip's size, and a T41 loader adds `sdcard`. The range is in U-Boot's own
+//! `dfu_alt_info`, which the host cannot read. On such a board the alt-settings are
+//! one region per medium, not a partition table. The partitions inside `flash` are
+//! the firmware image's own, and the device names none of them.
+//!
+//! # Command alt-settings
+//!
+//! The same loaders add two alt-settings that are commands to the loader, not
+//! regions of flash: `erase` and `reboot`. A download of a token to `erase` wipes
+//! the boot flash, and one to `reboot` restarts the board **\[COMMUNITY\]**. What
+//! an upload from either returns is unmeasured. [`AltSetting::is_command`]
+//! recognizes them by name, the partition table lists neither, and the DFU agent
+//! reads and writes neither.
+//!
 //! The parser recognizes U-Boot's `raw <addr> <len>` form as the one plausible
 //! size-bearing shape, and reads a bare name otherwise. A board that names its
 //! ranges some other way needs a change to [`parse_alt`] and nothing else.
@@ -110,7 +126,18 @@ pub struct AltSetting {
     pub size: Option<u64>,
 }
 
+/// The names of the alt-settings an Ingenic DFU loader adds as commands rather
+/// than regions: `erase` and `reboot`, matched exactly. **\[COMMUNITY\]**
+/// thingino-dfu.
+pub const COMMAND_NAMES: [&str; 2] = ["erase", "reboot"];
+
 impl AltSetting {
+    /// Whether this alt-setting is a command to the loader rather than a region of
+    /// flash. The module documentation describes the two.
+    pub fn is_command(&self) -> bool {
+        COMMAND_NAMES.contains(&self.name.as_str())
+    }
+
     /// How many `sector_size`-byte sectors the region spans, or zero for an
     /// unknown size.
     ///
@@ -285,5 +312,20 @@ mod tests {
         let (alt, offset) = split_lba(wild);
         assert_eq!(alt, 300);
         assert_eq!(offset, 0);
+    }
+
+    /// The two command alt-settings are recognized by their exact names, and a
+    /// region is not.
+    #[test]
+    fn the_loaders_commands_are_not_regions() {
+        let named = |name: &str| AltSetting {
+            index: 0,
+            name: name.to_string(),
+            size: None,
+        };
+        assert!(named("erase").is_command());
+        assert!(named("reboot").is_command());
+        assert!(!named("flash").is_command());
+        assert!(!named("Erase").is_command(), "matched exactly");
     }
 }

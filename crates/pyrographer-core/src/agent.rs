@@ -12,6 +12,7 @@ use crate::codec::dfu_alt::{self, AltSetting};
 use crate::codec::rockusb::{self, Opcode, ResetMode};
 use crate::transport::{Control, Transport};
 use crate::{Error, Result};
+use std::time::Duration;
 
 /// The storage medium a backend is writing to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +273,57 @@ const DOWNLOAD_BLOCK_POLLS: u32 = 1024;
 /// manifestation the device erases and programs everything it has been holding.
 /// It is the longest wait of a write, so it gets the larger budget.
 const MANIFEST_POLLS: u32 = 4096;
+
+/// How long a DFU download request waits for the device to take it.
+///
+/// A loader that has buffered as much as it holds writes the buffer to flash
+/// inside the request that crosses the line, and holds the request off until it is
+/// done. thingino-dfu measured that hold at more than five seconds on a T40XP's
+/// NAND at the 2 MiB line, and gives every download request thirty seconds.
+/// **\[COMMUNITY\]** The deadline costs time only on a device that has stopped
+/// answering.
+const DNLOAD_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How many status polls in a row a download block can lose before the agent
+/// gives up on the device.
+///
+/// A loader writing its buffer to flash can leave a status poll unanswered, then
+/// answer the next. thingino-dfu forgives twelve in a row after a block, waiting
+/// half a second between them. **\[COMMUNITY\]**
+///
+/// A lost poll is not a lost conversation. A control transfer opens with a SETUP
+/// packet the device has to accept, so a poll that went unanswered leaves nothing
+/// in flight for the next one to collect, where a bulk transfer would. Asking
+/// again is safe. A browser cannot take back a timed-out transfer, and whether a
+/// pending control transfer there gets in the way of the next is
+/// **\[UNVERIFIED\]**.
+const LOST_POLLS_PER_BLOCK: u32 = 12;
+
+/// How many status polls in a row the commit at the end of a download can lose:
+/// the counterpart of [`LOST_POLLS_PER_BLOCK`] for the longest wait of a write.
+/// **\[COMMUNITY\]** thingino-dfu forgives thirty-six.
+const LOST_POLLS_PER_COMMIT: u32 = 36;
+
+/// How long the agent waits after a lost status poll before it asks again, in
+/// milliseconds. **\[COMMUNITY\]** thingino-dfu waits half a second. A test waits
+/// no real time.
+const LOST_POLL_WAIT_MS: u32 = if cfg!(test) { 0 } else { 500 };
+
+/// How many times the agent asks a device back to `dfuIDLE` before a region's
+/// first block. **\[COMMUNITY\]** thingino-dfu tries three times.
+const IDLE_TRIES: u32 = 3;
+
+/// Whether a failed status poll is one a download can lose and ask again after.
+///
+/// It is a poll the device did not answer, refused, or answered with something that
+/// is not a status. A device that has left the bus has not lost a poll, and is not
+/// asked again.
+fn is_lost_poll(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Timeout { .. } | Error::Stalled { .. } | Error::Transport(_) | Error::Protocol(_)
+    )
+}
 
 /// Check that `bytes` starting at `lba` is a range the protocol can address, and
 /// return the base LBA as the command block carries it.
@@ -833,6 +885,27 @@ impl<T: Transport> RockusbAgent<T> {
 /// or a device off the bus, leaves the host unable to say where the device is. The
 /// agent is then [`Desynchronized`](Error::Desynchronized), and refuses every
 /// command until the device is reopened. [`RockusbAgent`] follows the same rule.
+///
+/// Two failures are known to be survivable, and are survived:
+///
+/// - A status poll lost during a download is asked again, up to twelve in a row
+///   after a block and thirty-six after the commit. A loader writing its buffer to
+///   flash can let one go unanswered.
+/// - A region's first block refused with a stall is asked for once more, after the
+///   device is brought back to `dfuIDLE`. An older Ingenic loader keeps its block
+///   counter across a `DFU_ABORT` and a `SET_INTERFACE`. It refuses the next block
+///   zero, and then resets the counter. **\[COMMUNITY\]** thingino-dfu.
+///
+/// Every region starts from `dfuIDLE`. Before a region's first block, the agent
+/// asks the device its state, ends any transfer left open with `DFU_ABORT`, and
+/// clears a `dfuERROR` with `DFU_CLRSTATUS`. A read that stopped before a region's
+/// end leaves the device mid-transfer, and this is what ends it.
+///
+/// # Command alt-settings
+///
+/// An Ingenic DFU loader adds two alt-settings that are commands rather than
+/// regions, `erase` and `reboot` ([`AltSetting::is_command`]). The agent reads and
+/// writes neither, and the partition table lists neither.
 pub struct DfuAgent<T: Transport> {
     transport: T,
     /// The DFU interface number, carried in `wIndex` on every request.
@@ -974,7 +1047,12 @@ impl<T: Transport> DfuAgent<T> {
     /// partitions without ranges, which reports the extent as unknown rather than
     /// guessing one. A DFU board reports no medium or chip ID, so those are `None`.
     pub fn info(&self) -> FlashInfo {
-        let size_bytes: u64 = self.alts.iter().filter_map(|alt| alt.size).sum();
+        let size_bytes: u64 = self
+            .alts
+            .iter()
+            .filter(|alt| !alt.is_command())
+            .filter_map(|alt| alt.size)
+            .sum();
         FlashInfo {
             size_bytes,
             sector_size: u32::from(self.functional.transfer_size),
@@ -992,25 +1070,42 @@ impl<T: Transport> DfuAgent<T> {
     /// Issue one DFU request, returning the data-in bytes for a read and nothing
     /// for a write. The [`Setup`](dfu::Setup) carries the direction.
     async fn send(&mut self, setup: dfu::Setup, data: &[u8]) -> Result<Vec<u8>> {
+        self.send_within(setup, data, crate::transport::CONTROL_DEADLINE)
+            .await
+    }
+
+    /// [`send`](Self::send), waiting up to `deadline`.
+    async fn send_within(
+        &mut self,
+        setup: dfu::Setup,
+        data: &[u8],
+        deadline: Duration,
+    ) -> Result<Vec<u8>> {
         if setup.is_in() {
             self.transport
-                .control(Control::In {
-                    request_type: setup.request_type,
-                    request: setup.request,
-                    value: setup.value,
-                    index: setup.index,
-                    length: setup.length,
-                })
+                .control_within(
+                    Control::In {
+                        request_type: setup.request_type,
+                        request: setup.request,
+                        value: setup.value,
+                        index: setup.index,
+                        length: setup.length,
+                    },
+                    deadline,
+                )
                 .await
         } else {
             self.transport
-                .control(Control::Out {
-                    request_type: setup.request_type,
-                    request: setup.request,
-                    value: setup.value,
-                    index: setup.index,
-                    data,
-                })
+                .control_within(
+                    Control::Out {
+                        request_type: setup.request_type,
+                        request: setup.request,
+                        value: setup.value,
+                        index: setup.index,
+                        data,
+                    },
+                    deadline,
+                )
                 .await
         }
     }
@@ -1022,6 +1117,61 @@ impl<T: Transport> DfuAgent<T> {
         GetStatus::parse(&reply)
     }
 
+    /// Poll `GETSTATUS` until the device answers, asking again after each of up to
+    /// `lost_budget` polls in a row that it loses. [`LOST_POLLS_PER_BLOCK`] says why
+    /// that is safe. The device leaving the bus, or a poll lost past the budget, is
+    /// returned as it happened.
+    async fn poll_status(&mut self, lost_budget: u32) -> Result<GetStatus> {
+        let mut lost = 0;
+        loop {
+            match self.read_status().await {
+                Ok(status) => return Ok(status),
+                Err(error) if lost < lost_budget && is_lost_poll(&error) => {
+                    lost += 1;
+                    crate::progress::settle(LOST_POLL_WAIT_MS).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Bring the device to `dfuIDLE`, ready for a region's first block.
+    ///
+    /// A device mid-transfer is sent `DFU_ABORT`, and one in `dfuERROR` is sent
+    /// `DFU_CLRSTATUS`, up to [`IDLE_TRIES`] times. A device that answers every time
+    /// and never reaches `dfuIDLE` is reported, and stays synchronized, because it
+    /// answered. A transport failure finishes the agent.
+    async fn make_idle(&mut self) -> Result<()> {
+        if self.desynchronized {
+            return Err(Error::Desynchronized);
+        }
+        self.desynchronized = true;
+        for _ in 0..IDLE_TRIES {
+            let status = self.read_status().await?;
+            match status.state {
+                State::DfuIdle => {
+                    self.desynchronized = false;
+                    return Ok(());
+                }
+                State::DfuError => {
+                    self.send(dfu::clear_status(self.interface), &[]).await?;
+                }
+                _ => {
+                    self.send(dfu::abort(self.interface), &[]).await?;
+                }
+            }
+        }
+        self.desynchronized = false;
+        Err(Error::Protocol(format!(
+            "the DFU device did not return to dfuIDLE after {IDLE_TRIES} tries"
+        )))
+    }
+
+    /// Select a region and bring the device to `dfuIDLE` before its first block.
+    async fn start_region(&mut self, alt: u8) -> Result<()> {
+        self.select_alt(alt).await?;
+        self.make_idle().await
+    }
     /// Read the device's DFU status once.
     ///
     /// The write and read primitives poll status on their own, so this is a
@@ -1079,14 +1229,15 @@ impl<T: Transport> DfuAgent<T> {
         }
         self.desynchronized = true;
 
-        self.send(
+        self.send_within(
             dfu::download(self.interface, block_num, data.len() as u16),
             data,
+            DNLOAD_DEADLINE,
         )
         .await?;
 
         for _ in 0..DOWNLOAD_BLOCK_POLLS {
-            let status = self.read_status().await?;
+            let status = self.poll_status(LOST_POLLS_PER_BLOCK).await?;
             if status.status.is_error() {
                 // The device answered and named its own reason: the conversation is
                 // intact and `clear_status` can recover it, so this is a reported
@@ -1146,11 +1297,15 @@ impl<T: Transport> DfuAgent<T> {
         }
         self.desynchronized = true;
 
-        self.send(dfu::download(self.interface, block_num, 0), &[])
-            .await?;
+        self.send_within(
+            dfu::download(self.interface, block_num, 0),
+            &[],
+            DNLOAD_DEADLINE,
+        )
+        .await?;
 
         for _ in 0..MANIFEST_POLLS {
-            let status = self.read_status().await?;
+            let status = self.poll_status(LOST_POLLS_PER_COMMIT).await?;
             if status.status.is_error() {
                 self.desynchronized = false;
                 return Err(Error::CommandFailed {
@@ -1205,13 +1360,49 @@ impl<T: Transport> DfuAgent<T> {
         Ok(data)
     }
 
+    /// Read a region's first block, asking once more if the device refuses it with a
+    /// stall.
+    ///
+    /// An older Ingenic loader keeps its block counter across `DFU_ABORT` and
+    /// `SET_INTERFACE`. It refuses the next block zero with a stall, resets the
+    /// counter, and serves the block when it is asked again. **\[COMMUNITY\]**
+    /// thingino-dfu. A stall is the device's answer, so the conversation is intact.
+    /// The device is brought back to `dfuIDLE` and asked once more, and a second
+    /// refusal is returned as it happened.
+    async fn upload_first_block(&mut self) -> Result<Vec<u8>> {
+        match self.upload_block(0).await {
+            Err(Error::Stalled { .. }) => {
+                self.desynchronized = false;
+                self.make_idle().await?;
+                self.upload_block(0).await
+            }
+            other => other,
+        }
+    }
+
+    /// Write a region's first block, asking once more if the device refuses it with
+    /// a stall, for the reason [`upload_first_block`](Self::upload_first_block)
+    /// gives.
+    async fn download_first_block(&mut self, data: &[u8]) -> Result<()> {
+        match self.download_block(0, data).await {
+            Err(Error::Stalled { .. }) => {
+                self.desynchronized = false;
+                self.make_idle().await?;
+                self.download_block(0, data).await
+            }
+            other => other,
+        }
+    }
+
     /// Select an alt-setting, so the next transfer addresses that region.
     ///
     /// This is a standard USB `SET_INTERFACE` request, not a DFU-class one. It
     /// therefore goes through [`Transport::select_alt_setting`] rather than the
     /// [`dfu`] codec. It picks which of the device's alt-settings (its partitions)
-    /// the following `UPLOAD` and `DNLOAD` blocks read or write. It also resets the
-    /// device's transfer to that region's start.
+    /// the following `UPLOAD` and `DNLOAD` blocks read or write. It does not reset
+    /// the device's block counter on every loader: an older Ingenic loader keeps it
+    /// **\[COMMUNITY\]**. [`make_idle`](Self::make_idle) and the block-zero retry in
+    /// [`read`](Self::read) and [`write`](Self::write) cover that.
     ///
     /// The transport decides which request reaches the device, so the request is
     /// not built here. A native transport sends the standard request itself. A
@@ -1285,20 +1476,12 @@ impl<T: Transport> DfuAgent<T> {
         }
 
         let (alt_wide, offset_sectors) = dfu_alt::split_lba(lba);
-        let alt = u8::try_from(alt_wide)
-            .ok()
-            .filter(|alt| usize::from(*alt) < self.alts.len())
-            .ok_or_else(|| {
-                Error::InvalidRequest(format!(
-                    "LBA {lba} names DFU alt-setting {alt_wide}, past the {} this device exposes",
-                    self.alts.len()
-                ))
-            })?;
+        let alt = self.region(lba, alt_wide)?;
 
         if offset_sectors == 0 {
-            // The start of a region: select it -- which resets the device's
-            // transfer -- and begin the block counter at zero.
-            self.select_alt(alt).await?;
+            // The start of a region: select it, bring the device to `dfuIDLE`, and
+            // begin the block counter at zero.
+            self.start_region(alt).await?;
             self.read_cursor = Some(ReadCursor {
                 alt,
                 next_block: 0,
@@ -1323,7 +1506,13 @@ impl<T: Transport> DfuAgent<T> {
         let mut filled = 0;
         while filled < buf.len() {
             let slot = &mut buf[filled..filled + block_bytes];
-            let data = self.upload_block(cursor.next_block).await?;
+            // The region's first block, and not block zero after the counter
+            // wraps, is the one an older loader can refuse once.
+            let data = if offset_sectors == 0 && cursor.next_lba == lba {
+                self.upload_first_block().await?
+            } else {
+                self.upload_block(cursor.next_block).await?
+            };
             let got = data.len().min(slot.len());
             slot[..got].copy_from_slice(&data[..got]);
 
@@ -1392,15 +1581,7 @@ impl<T: Transport> DfuAgent<T> {
         }
 
         let (alt_wide, offset_sectors) = dfu_alt::split_lba(lba);
-        let alt = u8::try_from(alt_wide)
-            .ok()
-            .filter(|alt| usize::from(*alt) < self.alts.len())
-            .ok_or_else(|| {
-                Error::InvalidRequest(format!(
-                    "LBA {lba} names DFU alt-setting {alt_wide}, past the {} this device exposes",
-                    self.alts.len()
-                ))
-            })?;
+        let alt = self.region(lba, alt_wide)?;
 
         if offset_sectors == 0 {
             // The start of a region: select it, which resets the device's transfer,
@@ -1422,7 +1603,7 @@ impl<T: Transport> DfuAgent<T> {
                     open.alt
                 )));
             }
-            self.select_alt(alt).await?;
+            self.start_region(alt).await?;
             self.write_cursor = Some(WriteCursor {
                 alt,
                 next_block: 0,
@@ -1446,7 +1627,11 @@ impl<T: Transport> DfuAgent<T> {
             // A failed block leaves the cursor dropped: the session is in an unknown
             // place and the next write must start a region over rather than continue
             // from a counter nobody can trust.
-            self.download_block(cursor.next_block, block).await?;
+            if offset_sectors == 0 && cursor.next_lba == lba {
+                self.download_first_block(block).await?;
+            } else {
+                self.download_block(cursor.next_block, block).await?;
+            }
             cursor.next_block = cursor.next_block.wrapping_add(1);
             cursor.next_lba += 1;
             sent += block_bytes;
@@ -1522,6 +1707,29 @@ impl<T: Transport> DfuAgent<T> {
     /// told to commit.
     pub fn has_open_download(&self) -> bool {
         self.write_cursor.is_some()
+    }
+
+    /// The alt-setting an LBA's high bits name, where it is a region this device
+    /// exposes. An index past the device's alt-settings is refused, and so is a
+    /// command alt-setting, which is not a region of flash.
+    fn region(&self, lba: u64, alt_wide: u64) -> Result<u8> {
+        let setting = usize::try_from(alt_wide)
+            .ok()
+            .and_then(|index| self.alts.iter().find(|alt| usize::from(alt.index) == index))
+            .ok_or_else(|| {
+                Error::InvalidRequest(format!(
+                    "LBA {lba} names DFU alt-setting {alt_wide}, past the {} this device exposes",
+                    self.alts.len()
+                ))
+            })?;
+        if setting.is_command() {
+            return Err(Error::InvalidRequest(format!(
+                "DFU alt-setting {} ('{}') is a command to the loader, not a region of flash, so \
+                 pyrographer neither reads nor writes it",
+                setting.index, setting.name
+            )));
+        }
+        Ok(setting.index)
     }
 }
 
@@ -2882,6 +3090,15 @@ mod tests {
         )
     }
 
+    /// The `GETSTATUS` exchange that opens every region: the device answers that
+    /// it is in `dfuIDLE`, so nothing needs ending first.
+    fn idle() -> Step {
+        dfu_in(
+            dfu::get_status(DFU_IFACE),
+            dfu_status(dfu::Status::Ok, State::DfuIdle),
+        )
+    }
+
     /// The `SET_INTERFACE` a DFU read issues to select an alt-setting, as a
     /// scripted control-OUT.
     ///
@@ -3065,32 +3282,109 @@ mod tests {
         agent.transport().assert_drained();
     }
 
-    /// A transport failure during the status poll leaves the host unable to say
-    /// where the device is, so the agent is finished. A device-reported error, by
-    /// contrast, is recoverable. Every later command is refused before anything is
-    /// sent.
+    /// A status poll the device loses during a download is asked again, and the
+    /// download goes on. A loader writing its buffer to flash can leave one
+    /// unanswered.
     #[test]
-    fn a_dfu_download_whose_status_poll_times_out_finishes_the_agent() {
+    fn a_lost_status_poll_is_asked_again() {
         let block = vec![0x11; 8];
         let steps = vec![
             dfu_out(
                 dfu::download(DFU_IFACE, 0, block.len() as u16),
                 block.clone(),
             ),
-            Step::Timeout, // GETSTATUS never answers
+            Step::Timeout,
+            Step::StallControlIn,
+            dfu_in(
+                dfu::get_status(DFU_IFACE),
+                dfu_status(dfu::Status::Ok, State::DownloadIdle),
+            ),
         ];
+        let mut agent = dfu_agent(steps);
+        pollster::block_on(agent.download_block(0, &block)).expect("the third poll answered");
+        assert!(!agent.is_desynchronized());
+        agent.transport().assert_drained();
+    }
+
+    /// A device that loses more polls in a row than the budget forgives has left
+    /// the host unable to say where it is, and the agent is finished. Every later
+    /// command is refused before anything is sent.
+    #[test]
+    fn a_download_that_loses_more_polls_than_its_budget_finishes_the_agent() {
+        let block = vec![0x11; 8];
+        let mut steps = vec![dfu_out(
+            dfu::download(DFU_IFACE, 0, block.len() as u16),
+            block.clone(),
+        )];
+        steps.extend((0..=LOST_POLLS_PER_BLOCK).map(|_| Step::Timeout));
 
         let mut agent = dfu_agent(steps);
         let err = pollster::block_on(agent.download_block(0, &block))
-            .expect_err("the status poll timed out");
+            .expect_err("the status poll was lost past the budget");
         assert!(matches!(err, Error::Timeout { .. }), "{err:?}");
         assert!(
             agent.is_desynchronized(),
-            "a torn poll leaves the agent finished, not merely failed"
+            "a device that stopped answering leaves the agent finished"
         );
+        agent.transport().assert_drained();
 
         let next = pollster::block_on(agent.status()).expect_err("the agent is finished for good");
         assert!(matches!(next, Error::Desynchronized), "{next:?}");
+    }
+
+    /// A device that leaves the bus during a poll has not lost a poll, and is not
+    /// asked again. The script ends at the disconnect, so a second poll would panic.
+    #[test]
+    fn a_device_gone_during_a_poll_is_not_asked_again() {
+        let block = vec![0x11; 8];
+        let steps = vec![
+            dfu_out(
+                dfu::download(DFU_IFACE, 0, block.len() as u16),
+                block.clone(),
+            ),
+            Step::Disconnect,
+        ];
+        let mut agent = dfu_agent(steps);
+        let err = pollster::block_on(agent.download_block(0, &block)).expect_err("gone");
+        assert!(matches!(err, Error::Disconnected), "{err:?}");
+        agent.transport().assert_drained();
+    }
+
+    /// A download request waits thirty seconds for the device to take it, because a
+    /// loader writing its buffer to flash holds the request off. A status poll
+    /// keeps the seam's own deadline.
+    #[test]
+    fn a_download_request_waits_longer_than_a_status_poll() {
+        let block = vec![0x11; 8];
+        let steps = vec![
+            dfu_out(
+                dfu::download(DFU_IFACE, 0, block.len() as u16),
+                block.clone(),
+            ),
+            dfu_in(
+                dfu::get_status(DFU_IFACE),
+                dfu_status(dfu::Status::Ok, State::DownloadIdle),
+            ),
+            dfu_out(dfu::download(DFU_IFACE, 1, 0), Vec::new()),
+            dfu_in(
+                dfu::get_status(DFU_IFACE),
+                dfu_status(dfu::Status::Ok, State::DfuIdle),
+            ),
+        ];
+        let mut agent = dfu_agent(steps);
+        pollster::block_on(async {
+            agent.download_block(0, &block).await.expect("block 0");
+            agent.finish_download(1).await.expect("the commit");
+        });
+        assert_eq!(
+            agent.transport().control_deadlines(),
+            &[
+                DNLOAD_DEADLINE,
+                crate::transport::CONTROL_DEADLINE,
+                DNLOAD_DEADLINE,
+                crate::transport::CONTROL_DEADLINE,
+            ]
+        );
     }
 
     /// A block larger than the device's transfer size is a caller error, refused
@@ -3135,6 +3429,7 @@ mod tests {
         let steps = vec![
             // Window one: select alt 1, then block 0.
             set_interface(1),
+            idle(),
             dfu_in(dfu::upload(DFU_IFACE, 0, DFU_XFER), first.clone()),
             // Window two continues: block 1, and no second SET_INTERFACE.
             dfu_in(dfu::upload(DFU_IFACE, 1, DFU_XFER), second.clone()),
@@ -3169,6 +3464,7 @@ mod tests {
 
         let steps = vec![
             set_interface(0),
+            idle(),
             dfu_in(dfu::upload(DFU_IFACE, 0, DFU_XFER), head.clone()),
             dfu_in(dfu::upload(DFU_IFACE, 1, DFU_XFER), tail.clone()),
         ];
@@ -3208,6 +3504,7 @@ mod tests {
 
         let steps = vec![
             set_interface(0),
+            idle(),
             dfu_in(dfu::upload(DFU_IFACE, 0, DFU_XFER), head.clone()),
             dfu_in(dfu::upload(DFU_IFACE, 1, DFU_XFER), tail.clone()),
         ];
@@ -3377,6 +3674,7 @@ mod tests {
         let mut agent = DfuAgent::new(
             ScriptedTransport::new(vec![
                 set_interface(0),
+                idle(),
                 dfu_out(dfu::download(DFU_IFACE, 0, DFU_XFER), first.clone()),
                 dfu_in(
                     dfu::get_status(DFU_IFACE),
@@ -3435,6 +3733,7 @@ mod tests {
         let mut agent = DfuAgent::new(
             ScriptedTransport::new(vec![
                 set_interface(0),
+                idle(),
                 dfu_out(dfu::download(DFU_IFACE, 0, DFU_XFER), block.clone()),
                 dfu_in(
                     dfu::get_status(DFU_IFACE),
@@ -3478,6 +3777,7 @@ mod tests {
         let block = vec![0xc3; DFU_XFER as usize];
         let mut steps = vec![
             set_interface(0),
+            idle(),
             dfu_out(dfu::download(DFU_IFACE, 0, DFU_XFER), block.clone()),
         ];
         // One more busy reply than the budget allows, so a loop that ignored the
@@ -3534,5 +3834,108 @@ mod tests {
         let mut agent = dfu_flash_agent(vec![alt(0, "boot", Some(64))], vec![]);
         let reply = pollster::block_on(agent.chip_version()).expect("DFU answers, with nothing");
         assert!(reply.is_empty(), "DFU has no chip-version bytes to give");
+    }
+
+    /// A region's first block refused with a stall is asked for once more, after
+    /// the device is brought back to `dfuIDLE`. An older Ingenic loader keeps its
+    /// block counter across a `SET_INTERFACE`, refuses block zero once, and then
+    /// resets it.
+    #[test]
+    fn a_regions_first_block_refused_once_is_asked_for_again() {
+        let alts = vec![alt(0, "flash", Some(64))];
+        let block = vec![0xaa; DFU_XFER as usize];
+        let steps = vec![
+            set_interface(0),
+            idle(),
+            Step::StallControlIn,
+            // The device went to dfuERROR on the refusal, and is cleared.
+            dfu_in(
+                dfu::get_status(DFU_IFACE),
+                dfu_status(dfu::Status::StalledPacket, State::DfuError),
+            ),
+            dfu_out(dfu::clear_status(DFU_IFACE), Vec::new()),
+            idle(),
+            dfu_in(dfu::upload(DFU_IFACE, 0, DFU_XFER), block.clone()),
+        ];
+        let mut agent = dfu_flash_agent(alts, steps);
+        let mut buf = vec![0u8; DFU_XFER as usize];
+        pollster::block_on(agent.read(0, &mut buf)).expect("asked again, it answered");
+        assert_eq!(buf, block);
+        assert!(!agent.is_desynchronized());
+        let FlashAgent::Dfu(agent) = &agent else {
+            unreachable!("built a DFU agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// A second refusal of the first block is returned as it happened, and is not
+    /// asked again.
+    #[test]
+    fn a_first_block_refused_twice_is_a_refusal() {
+        let alts = vec![alt(0, "flash", Some(64))];
+        let steps = vec![
+            set_interface(0),
+            idle(),
+            Step::StallControlIn,
+            idle(),
+            Step::StallControlIn,
+        ];
+        let mut agent = dfu_flash_agent(alts, steps);
+        let mut buf = vec![0u8; DFU_XFER as usize];
+        let err = pollster::block_on(agent.read(0, &mut buf)).expect_err("refused twice");
+        assert!(matches!(err, Error::Stalled { .. }), "{err:?}");
+        let FlashAgent::Dfu(agent) = &agent else {
+            unreachable!("built a DFU agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// A device left mid-transfer by a read that stopped before its region ended is
+    /// sent `DFU_ABORT` before the next region's first block.
+    #[test]
+    fn a_transfer_left_open_is_ended_before_the_next_region() {
+        let alts = vec![alt(0, "flash", Some(64)), alt(1, "sdcard", Some(64))];
+        let block = vec![0xaa; DFU_XFER as usize];
+        let steps = vec![
+            set_interface(1),
+            dfu_in(
+                dfu::get_status(DFU_IFACE),
+                dfu_status(dfu::Status::Ok, State::UploadIdle),
+            ),
+            dfu_out(dfu::abort(DFU_IFACE), Vec::new()),
+            idle(),
+            dfu_in(dfu::upload(DFU_IFACE, 0, DFU_XFER), block.clone()),
+        ];
+        let mut agent = dfu_flash_agent(alts, steps);
+        let mut buf = vec![0u8; DFU_XFER as usize];
+        pollster::block_on(agent.read(dfu_alt::alt_base_lba(1), &mut buf)).expect("read");
+        assert_eq!(buf, block);
+        let FlashAgent::Dfu(agent) = &agent else {
+            unreachable!("built a DFU agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// A loader's `erase` and `reboot` alt-settings are commands, and are neither
+    /// read nor written. The script is empty, so a transfer would panic.
+    #[test]
+    fn a_command_alt_setting_is_neither_read_nor_written() {
+        let alts = vec![
+            alt(0, "flash", Some(64)),
+            alt(1, "erase", None),
+            alt(2, "reboot", None),
+        ];
+        let mut agent = dfu_flash_agent(alts, vec![]);
+        let mut buf = vec![0u8; DFU_XFER as usize];
+        for index in [1, 2] {
+            let lba = dfu_alt::alt_base_lba(index);
+            let read = pollster::block_on(agent.read(lba, &mut buf)).expect_err("a command");
+            assert!(
+                matches!(&read, Error::InvalidRequest(why) if why.contains("command")),
+                "{read:?}"
+            );
+            let write = pollster::block_on(agent.write(lba, &buf)).expect_err("a command");
+            assert!(matches!(write, Error::InvalidRequest(_)), "{write:?}");
+        }
     }
 }

@@ -411,8 +411,9 @@ pub async fn read<T: Transport>(
 /// exposes, so there is no stored table to parse and no checksum to verify. The
 /// device is authoritative.
 ///
-/// Each alt-setting becomes a partition placed at its own slice of the LBA space
-/// (see [`dfu_alt`]). A names-only alt-setting reports a zero sector count, which
+/// Each alt-setting that is a region becomes a partition placed at its own slice
+/// of the LBA space (see [`dfu_alt`]). A command alt-setting, such as a loader's
+/// `erase`, is left out, because it is not a region of flash. A names-only alt-setting reports a zero sector count, which
 /// means its extent is unknown, not that it is empty. The table never carries a
 /// `recovery` and is never a `CorruptTable`, because there is no copy to go bad.
 fn dfu_table(alts: &[dfu_alt::AltSetting], sector_size: u32) -> PartitionTable {
@@ -420,6 +421,7 @@ fn dfu_table(alts: &[dfu_alt::AltSetting], sector_size: u32) -> PartitionTable {
         format: TableFormat::DfuAltInfo,
         partitions: alts
             .iter()
+            .filter(|alt| !alt.is_command())
             .map(|alt| Partition {
                 name: alt.name.clone(),
                 first_lba: dfu_alt::alt_base_lba(alt.index),

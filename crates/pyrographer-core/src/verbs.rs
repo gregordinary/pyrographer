@@ -4558,7 +4558,10 @@ mod tests {
     /// The write selects the region, then sends a `DNLOAD` and a ready poll per
     /// block. It ends with the zero-length block and manifestation.
     fn dfu_write_steps(image: &[u8]) -> Vec<Step> {
-        let mut steps = vec![crate::testing::dfu_set_interface(DFU_IFACE, 0)];
+        let mut steps = vec![
+            crate::testing::dfu_set_interface(DFU_IFACE, 0),
+            crate::testing::dfu_ok(DFU_IFACE, dfu::State::DfuIdle),
+        ];
         for (index, block) in image.chunks(DFU_XFER as usize).enumerate() {
             steps.push(crate::testing::dfu_out(
                 dfu::download(DFU_IFACE, index as u16, block.len() as u16),
@@ -4578,7 +4581,10 @@ mod tests {
     /// The steps the post-commit read-back puts on the wire: select the region
     /// again, then an `UPLOAD` per block answering with `served`.
     fn dfu_readback_steps(served: &[u8]) -> Vec<Step> {
-        let mut steps = vec![crate::testing::dfu_set_interface(DFU_IFACE, 0)];
+        let mut steps = vec![
+            crate::testing::dfu_set_interface(DFU_IFACE, 0),
+            crate::testing::dfu_ok(DFU_IFACE, dfu::State::DfuIdle),
+        ];
         for (index, block) in served.chunks(DFU_XFER as usize).enumerate() {
             steps.push(crate::testing::dfu_in(
                 dfu::upload(DFU_IFACE, index as u16, DFU_XFER),
