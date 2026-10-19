@@ -732,6 +732,7 @@ mod tests {
             mode: Mode::Fastboot,
             bus_id: "003".to_string(),
             device_address: 21,
+            port_chain: Vec::new(),
         }
     }
 

@@ -715,6 +715,7 @@ mod tests {
             mode: crate::discovery::Mode::Maskrom,
             bus_id: "no-such-bus".to_string(),
             device_address: 0,
+            port_chain: Vec::new(),
         };
 
         let opened = pollster::block_on(UsbTransport::open(&ghost));
@@ -744,6 +745,7 @@ mod tests {
             mode: Mode::Loader,
             bus_id: "no-such-bus".to_string(),
             device_address: 0,
+            port_chain: Vec::new(),
         };
         let opened = pollster::block_on(UsbTransport::open_android(&board));
         assert!(matches!(opened, Err(Error::InvalidRequest(_))));

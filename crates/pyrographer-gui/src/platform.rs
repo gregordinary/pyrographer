@@ -379,6 +379,8 @@ mod native {
     use super::{BoxedReadAt, BoxedReader, BoxedWriter, Handle, PickedBlob, PortHandle};
     use crate::state::{Clock, Reopen};
     use pyrographer_core::agent::{DfuAgent, FlashAgent, RockusbAgent};
+    use pyrographer_core::bootstrap::ingenic::CarriedIdentity;
+    use pyrographer_core::codec::ingenic_boot::BootRomIdentity;
     use pyrographer_core::codec::rkboot::{self, LoaderImage};
     use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
     use pyrographer_core::image::{SyncReader, SyncWriter};
@@ -416,6 +418,18 @@ mod native {
     /// reports a generic serial or none at all.
     pub fn same_board(one: &Handle, other: &Handle) -> bool {
         one.bus_id == other.bus_id && one.device_address == other.device_address
+    }
+
+    /// Bind what an Ingenic boot ROM said about the chip to the port its board is
+    /// on, so the DFU gadget that comes up there can be handed it. `None` where the
+    /// native USB stack reports no port chain.
+    pub fn carry(board: &Handle, identity: BootRomIdentity) -> Option<CarriedIdentity> {
+        CarriedIdentity::bind(board, identity)
+    }
+
+    /// Whether `board` is the DFU gadget a carried identity is bound for.
+    pub fn carried_fits(carried: &CarriedIdentity, board: &Handle) -> bool {
+        carried.fits(board)
     }
 
     /// Open a device for the flash path, by the vendor whose backend it speaks.
@@ -833,8 +847,8 @@ pub mod blocks {
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_image, ask_for_loader,
-    ask_for_sink, clock, handle_of, list, open, open_android, open_bootrom, open_maskrom,
-    open_serial_at, port_name, reopen_serial, same_board, serial_ports,
+    ask_for_sink, carried_fits, carry, clock, handle_of, list, open, open_android, open_bootrom,
+    open_maskrom, open_serial_at, port_name, reopen_serial, same_board, serial_ports,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -846,6 +860,8 @@ mod web {
     use super::{BoxedReadAt, BoxedReader, BoxedWriter, Handle, PickedBlob, PortHandle};
     use js_sys::Uint8Array;
     use pyrographer_core::agent::{DfuAgent, FlashAgent, RockusbAgent};
+    use pyrographer_core::bootstrap::ingenic::CarriedIdentity;
+    use pyrographer_core::codec::ingenic_boot::BootRomIdentity;
     use pyrographer_core::codec::rkboot::{self, LoaderImage};
     use pyrographer_core::discovery::{
         self, DeviceInfo, Mode, USB_INTERFACE_FILTERS, USB_VENDOR_IDS, Vendor,
@@ -1151,6 +1167,21 @@ mod web {
         js_sys::Object::is(one.as_ref(), other.as_ref())
     }
 
+    /// Bind what an Ingenic boot ROM said about the chip to its board's port.
+    ///
+    /// A browser names no port, and hands the DFU gadget back as a device object
+    /// with nothing to tie it to the boot ROM before it. Nothing is carried, and a
+    /// write to the gadget is refused at the gate.
+    pub fn carry(_board: &Handle, _identity: BootRomIdentity) -> Option<CarriedIdentity> {
+        None
+    }
+
+    /// Whether `board` is the DFU gadget a carried identity is bound for. In a tab
+    /// nothing is carried, so nothing fits.
+    pub fn carried_fits(_carried: &CarriedIdentity, _board: &Handle) -> bool {
+        false
+    }
+
     /// Whether two picks are the same serial port.
     ///
     /// **The web recovery gate depends on this comparison**, and it is
@@ -1424,9 +1455,9 @@ mod web {
 #[cfg(target_arch = "wasm32")]
 pub use web::{
     PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_board, ask_for_image,
-    ask_for_loader, ask_for_port, ask_for_sink, clock, handle_of, list_permitted, open,
-    open_android, open_bootrom, open_maskrom, open_serial_at, port_name, reopen_serial, same_board,
-    same_port,
+    ask_for_loader, ask_for_port, ask_for_sink, carried_fits, carry, clock, handle_of,
+    list_permitted, open, open_android, open_bootrom, open_maskrom, open_serial_at, port_name,
+    reopen_serial, same_board, same_port,
 };
 
 #[cfg(test)]

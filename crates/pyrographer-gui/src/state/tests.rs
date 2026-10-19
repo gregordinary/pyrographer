@@ -42,6 +42,7 @@ fn a_device(bus: &str, address: u8) -> DeviceInfo {
         mode: Mode::Loader,
         bus_id: bus.to_string(),
         device_address: address,
+        port_chain: Vec::new(),
     }
 }
 
@@ -1500,7 +1501,7 @@ fn no_job_starts_while_a_bootstrap_holds_the_flow() {
 #[test]
 fn an_ingenic_bootstrap_identifies_uploads_and_forgets_the_board() {
     use pyrographer_core::bootstrap::ingenic::{IngenicLoader, Stage};
-    use pyrographer_core::codec::ingenic_boot::{self, Setup};
+    use pyrographer_core::codec::ingenic_boot;
 
     const MAGIC: [u8; 8] = *b"T31\0\0\0\0\0";
 
@@ -1523,39 +1524,14 @@ fn an_ingenic_bootstrap_identifies_uploads_and_forgets_the_board() {
         stage2: Some(stage2.clone()),
     };
 
-    // The conversation a faithful bootstrap makes: identify, then each stage's
-    // address, length, bulk payload, and jump -- the exact bytes the scripted
-    // transport asserts as core's own driver test does.
-    let control = |setup: Setup| Step::ExpectControlOut {
-        request_type: setup.request_type,
-        request: setup.request,
-        value: setup.value,
-        index: setup.index,
-        data: Vec::new(),
+    // The conversation a faithful bootstrap makes, with a boot ROM that answers
+    // every read: core's own script, so the two cannot drift apart.
+    let identity = pyrographer_core::codec::ingenic_boot::BootRomIdentity {
+        cpu: ingenic_boot::CpuInfo::parse(&MAGIC).unwrap(),
+        soc_id: Some(0x0003_1000),
+        efuse: Some(vec![0; ingenic_boot::EFUSE_WINDOW_LEN]),
     };
-    let identify = {
-        let setup = ingenic_boot::get_cpu_info();
-        Step::ExpectControlIn {
-            request_type: setup.request_type,
-            request: setup.request,
-            value: setup.value,
-            index: setup.index,
-            length: setup.length,
-            reply: MAGIC.to_vec(),
-        }
-    };
-    let mut steps = vec![identify];
-    for (stage, start) in [
-        (&stage1, ingenic_boot::program_start1 as fn(u32) -> Setup),
-        (&stage2, ingenic_boot::program_start2 as fn(u32) -> Setup),
-    ] {
-        steps.push(control(ingenic_boot::set_data_address(stage.load_address)));
-        steps.push(control(ingenic_boot::set_data_length(
-            stage.data.len() as u32
-        )));
-        steps.push(Step::ExpectWrite(stage.data.clone()));
-        steps.push(control(start(stage.entry_address)));
-    }
+    let steps = pyrographer_core::testing::ingenic_bootstrap_steps(&loader, &identity);
 
     // A boot-ROM board, selected as the target but never opened as an agent.
     let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
@@ -1583,7 +1559,7 @@ fn an_ingenic_bootstrap_identifies_uploads_and_forgets_the_board() {
 
     pollster::block_on(work.run());
     assert!(
-        session.harvest_ingenic_bootstrap(),
+        session.harvest_ingenic_bootstrap(0.0),
         "the upload ended, so it was harvested"
     );
 
@@ -1592,10 +1568,131 @@ fn an_ingenic_bootstrap_identifies_uploads_and_forgets_the_board() {
         session.target.device.is_none(),
         "the boot-ROM board is forgotten -- it re-enumerates as a DFU gadget"
     );
-    let Some(Ok(Report::IngenicBootstrapped(cpu))) = &session.last else {
-        panic!("expected a bootstrapped report carrying the magic");
+    let Some(Ok(Report::IngenicBootstrapped(reported))) = &session.last else {
+        panic!("expected a bootstrapped report carrying the identity");
     };
-    assert_eq!(cpu.magic, MAGIC, "the SoC magic rode out on the report");
+    assert_eq!(
+        reported.cpu.magic, MAGIC,
+        "the SoC magic rode out on the report"
+    );
+    assert_eq!(reported, &identity, "and the rest of the identity with it");
+}
+
+/// What a bootstrap's boot ROM said goes to the DFU gadget that comes up on the
+/// same port, and to nothing else. It lasts until that gadget leaves the bus.
+#[test]
+fn a_bootstrap_carries_its_identity_to_the_gadget_on_its_port() {
+    use pyrographer_core::agent::DfuAgent;
+    use pyrographer_core::bootstrap::ingenic::{IngenicLoader, Stage};
+    use pyrographer_core::codec::ingenic_boot::{self, BootRomIdentity, CpuInfo};
+
+    let loader = IngenicLoader {
+        stage1: Stage {
+            name: "spl".to_string(),
+            data: vec![0x11u8; 64],
+            load_address: 0x8000_1000,
+            entry_address: 0x8000_1000,
+            settle_ms: 0,
+        },
+        stage2: None,
+    };
+    let identity = BootRomIdentity {
+        cpu: CpuInfo::parse(b"T31V\0\0\0\0").unwrap(),
+        soc_id: Some(0x0003_1000),
+        efuse: Some(vec![0; ingenic_boot::EFUSE_WINDOW_LEN]),
+    };
+
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let mut bootrom = a_device("003", 12);
+    bootrom.vendor = Vendor::Ingenic;
+    bootrom.vendor_id = 0xa108;
+    bootrom.product_id = 0xc309;
+    bootrom.mode = Mode::BootRom;
+    bootrom.port_chain = vec![1, 4];
+    session.devices_seen(vec![bootrom.clone()], 0.0);
+
+    let work = session
+        .start_ingenic_bootstrap(
+            ScriptedTransport::new(pyrographer_core::testing::ingenic_bootstrap_steps(
+                &loader, &identity,
+            )),
+            loader,
+            Some(bootrom.clone()),
+            0.0,
+            no_wake(),
+        )
+        .expect("a bootstrap can start");
+    pollster::block_on(work.run());
+    assert!(session.harvest_ingenic_bootstrap(10.0));
+    assert!(
+        session.carried.is_some(),
+        "the identity is bound to the port"
+    );
+
+    // The gadget comes up on the same port, at a new address.
+    let mut gadget = a_device("003", 13);
+    gadget.vendor = Vendor::Ingenic;
+    gadget.vendor_id = 0xa108;
+    gadget.product_id = 0x4d44;
+    gadget.mode = Mode::Dfu;
+    gadget.port_chain = vec![1, 4];
+    session.devices_seen(vec![gadget.clone()], 15.0);
+
+    let dfu = || {
+        FlashAgent::Dfu(DfuAgent::new(
+            ScriptedTransport::new(vec![]),
+            0,
+            pyrographer_core::testing::dfu_capable(64),
+            Vec::new(),
+        ))
+    };
+    let mut agent = dfu();
+    session.carry_into(&mut agent, Some(&gadget));
+    let reply = pollster::block_on(agent.chip_version()).expect("no device read");
+    assert_eq!(
+        reply,
+        identity.gate_bytes(),
+        "the gadget carries what the ROM said"
+    );
+
+    // A gadget on another port gets nothing.
+    let mut elsewhere = gadget.clone();
+    elsewhere.port_chain = vec![2];
+    let mut other = dfu();
+    session.carry_into(&mut other, Some(&elsewhere));
+    assert!(pollster::block_on(other.chip_version()).unwrap().is_empty());
+
+    // Once the gadget has left the bus, the identity is gone with it.
+    session.devices_seen(Vec::new(), 20.0);
+    assert!(
+        session.carried.is_none(),
+        "the gadget left, and took the identity"
+    );
+}
+
+/// A carried identity whose gadget never appears is dropped once it has had its
+/// chance.
+#[test]
+fn a_carried_identity_with_no_gadget_is_dropped_in_time() {
+    use pyrographer_core::bootstrap::ingenic::CarriedIdentity;
+    use pyrographer_core::codec::ingenic_boot::{BootRomIdentity, CpuInfo};
+
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let mut bootrom = a_device("003", 12);
+    bootrom.vendor = Vendor::Ingenic;
+    bootrom.mode = Mode::BootRom;
+    bootrom.port_chain = vec![1, 4];
+    let identity = BootRomIdentity::from_cpu(CpuInfo::parse(b"T31V\0\0\0\0").unwrap());
+    session.carried = Some(crate::state::Carried {
+        identity: CarriedIdentity::bind(&bootrom, identity).unwrap(),
+        since: 0.0,
+        seen: false,
+    });
+
+    session.devices_seen(Vec::new(), 30.0);
+    assert!(session.carried.is_some(), "still waiting for the gadget");
+    session.devices_seen(Vec::new(), crate::state::CARRY_WAIT_SECONDS + 1.0);
+    assert!(session.carried.is_none(), "it never came");
 }
 
 /// A loader with nothing to upload, for the second-start refusal in
@@ -2864,6 +2961,7 @@ fn a_phone(address: u8) -> DeviceInfo {
         mode: Mode::Fastboot,
         bus_id: "003".to_string(),
         device_address: address,
+        port_chain: Vec::new(),
     }
 }
 

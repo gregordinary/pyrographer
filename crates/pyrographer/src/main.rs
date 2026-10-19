@@ -15,10 +15,11 @@ use std::time::Instant;
 
 use pyrographer_core::agent::{DfuAgent, FlashAgent, RockusbAgent};
 use pyrographer_core::block::{self, BlockDevice};
-use pyrographer_core::bootstrap::ingenic::{IngenicLoader, Stage};
+use pyrographer_core::bootstrap::ingenic::{self, CarriedIdentity, IngenicLoader, Stage};
 use pyrographer_core::bootstrap::mediatek;
 use pyrographer_core::bootstrap::starfive::{self, UartBootRequest};
 use pyrographer_core::codec::console as console_codec;
+use pyrographer_core::codec::ingenic_boot::BootRomIdentity;
 use pyrographer_core::codec::rkboot;
 use pyrographer_core::codec::rkfw;
 use pyrographer_core::codec::rockusb::{ResetMode, StorageMedium};
@@ -63,7 +64,8 @@ COMMANDS:
     usbboot --stage1 <file>       Bootstrap an Ingenic XBurst boot-ROM board to
                                   DFU mode (see USBBOOT OPTIONS)
     info                          Report the flash geometry of the connected device
-    chipver                       Ask the loader which SoC it is running on
+    chipver                       Ask the loader which SoC it is running on, or
+                                  an Ingenic boot ROM which chip it is
     capability                    Ask the loader what it says it can do
     storage                       Ask which storage medium the loader is addressing
     partitions                    Print the device's partition table
@@ -498,18 +500,30 @@ SIDELOAD OPTIONS (an Android recovery, at Apply update, Apply from ADB):
     it. A sideload is not read back. Recovery's own checks are what stand
     behind it.
 
-USBBOOT OPTIONS (Ingenic XBurst boot ROM -> DFU):
+USBBOOT OPTIONS (Ingenic XBurst boot ROM -> DFU; flash takes them too):
     --stage1 <file>               The DRAM-init stage (the SPL), uploaded first
-    --stage1-addr <hex>           Where stage1 loads and runs, e.g. 0x80000000
+    --stage1-addr <hex>           Where stage1 loads, e.g. 0x80001000
+    --stage1-entry <hex>          Where stage1 starts. By default, 0x800 past
+                                  where it loads for a stage1 that starts with a
+                                  flash boot header, and where it loads otherwise
     --stage2 <file>               The DFU-capable U-Boot, uploaded after stage1
-    --stage2-addr <hex>           Where stage2 loads and runs
+    --stage2-addr <hex>           Where stage2 loads and runs, e.g. 0x80100000
     --dram-settle-ms <n>          Wait after stage1 for DRAM to come up
                                   (default 2000)
 
-    Supply both stages and both addresses for your board. usbboot has no
-    default addresses. On success
-    the board re-enumerates as a DFU device (a108:4d44). Run `list` to find it.
-    The whole upload sequence is unverified against hardware.
+    Supply both stages and both load addresses for your board. usbboot has no
+    default addresses. The boot ROM is asked which chip it is before anything
+    is uploaded, and the answer is printed. On success the board re-enumerates
+    as a DFU device, and usbboot watches the board's USB port for it.
+
+    flash takes the same options for a board in its Ingenic boot ROM. It
+    bootstraps the board, then writes through the DFU gadget that comes up on
+    the same port, and the write gate compares what the boot ROM said about the
+    chip. A dry run bootstraps too, and writes nothing to flash.
+
+    The boot ROM runs a stage1 once per power-up. Power the board off and on
+    again before another try. The whole sequence is unverified against
+    hardware.
 
 console, uboot and uartboot take no --device. Name the serial port with --port,
 as for recover. uboot completes the RAM-boot that db or uartboot starts. db loads
@@ -518,7 +532,8 @@ board then answers on its serial port rather than on the bus.
 
 Every device-bound command except db, usbboot and fastboot needs a device in
 loader mode. db needs one in maskrom, and usbboot one in an Ingenic boot ROM. Each
-of the two brings a board to a usable mode. fastboot needs an Android device in
+of the two brings a board to a usable mode. chipver also asks an Ingenic boot ROM,
+and flash given --stage1 bootstraps one first. fastboot needs an Android device in
 fastboot.
 
 clone needs both boards named, even when only two are connected. That choice
@@ -908,10 +923,22 @@ fn render_partitions(table: &PartitionTable, sector_size: u32) -> String {
 /// hex.
 fn cmd_chipver(mut args: pico_args::Arguments) -> Run {
     let device = choose_target(device_option(&mut args)?.as_ref())?;
-    device.usb("chipver")?;
+    let board = device.usb("chipver")?;
     no_more(args)?;
 
     print!("{}", device.describe());
+
+    // An Ingenic board's chip is asked of its boot ROM, before any bootstrap. The
+    // DFU gadget a bootstrap brings up can be asked nothing about it.
+    if board.vendor == discovery::Vendor::Ingenic && board.mode == Mode::BootRom {
+        let identity = pollster::block_on(async {
+            let mut transport = UsbTransport::open(board).await?;
+            verbs::ingenic_identify(&mut transport).await
+        })?;
+        print!("{}", render_identity(&identity));
+        println!("The boot ROM took no upload, and still takes a bootstrap.");
+        return Ok(());
+    }
 
     let version = pollster::block_on(async {
         let mut agent = device.open().await?;
@@ -1219,6 +1246,9 @@ struct FlashArgs {
     /// Parsed up front, so a name with no pinned reply fails before a device
     /// is opened.
     soc: Option<Soc>,
+    /// The stages to bootstrap an Ingenic boot-ROM board with before the write,
+    /// where `--stage1` was given.
+    bootstrap: Option<UsbBootArgs>,
 }
 
 /// Read `flash`'s target, its file, and its flags.
@@ -1235,6 +1265,11 @@ fn parse_flash(args: &mut pico_args::Arguments) -> std::result::Result<FlashArgs
     let dry_run = args.contains("--dry-run");
     let device = device_option(args)?;
     let soc = soc_option(args)?;
+    let bootstrap = match args.opt_value_from_str::<_, String>("--stage1") {
+        Ok(Some(stage1)) => Some(usbboot_rest(stage1, args)?),
+        Ok(None) => None,
+        Err(e) => return Err(CliError::Usage(format!("--stage1 names a file: {e}"))),
+    };
 
     let target = match partition_option(args)? {
         Some(name) => Target::Partition(name),
@@ -1255,6 +1290,7 @@ fn parse_flash(args: &mut pico_args::Arguments) -> std::result::Result<FlashArgs
         yes,
         dry_run,
         soc,
+        bootstrap,
     })
 }
 
@@ -1301,6 +1337,7 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
         yes,
         dry_run,
         soc,
+        bootstrap,
     } = parse_flash(&mut args)?;
     no_more(args)?;
 
@@ -1317,11 +1354,35 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
 
     let device = choose_target(selector.as_ref())?;
     device.reject_soc(soc)?;
+
+    // A board in its Ingenic boot ROM has no flash to write. Given the stages, it
+    // is bootstrapped here, and the write goes to the DFU gadget that comes up on
+    // its port, carrying what the boot ROM said about the chip to the gate. A dry
+    // run bootstraps too, which puts a loader in the board's RAM and writes
+    // nothing to its flash.
+    let (device, identity) = match (device, bootstrap) {
+        (Chosen::Usb(board), Some(stages)) => {
+            let (gadget, identity) = bootstrap_for_write(&board, stages)?;
+            (gadget, Some(identity))
+        }
+        (Chosen::Block(disk), Some(_)) => {
+            return Err(CliError::Usage(format!(
+                "--stage1 bootstraps an Ingenic board in its boot ROM before the write, and `{}` \
+                 is a block device",
+                disk.node
+            )));
+        }
+        (device, None) => (device, None),
+    };
+
     let mut render = ProgressRenderer::new("Writing", "Wrote");
     let cancel = Cancel::new();
 
     pollster::block_on(async {
         let mut agent = device.open().await?;
+        if let (Some(identity), FlashAgent::Dfu(dfu)) = (identity, &mut agent) {
+            dfu.carry_identity(identity);
+        }
 
         // The plan first, always. It asks the device and sends nothing that
         // changes it, so this much happens whether or not anybody says yes.
@@ -3359,9 +3420,6 @@ fn cmd_db(mut args: pico_args::Arguments) -> Run {
 /// It is core's own [`pyrographer_core::bootstrap::ingenic::DEFAULT_SETTLE_MS`],
 /// so the CLI and the GUI start from one number rather than two that can drift
 /// apart. `--dram-settle-ms` overrides it.
-///
-/// thingino-dfu's T31 profile waits 2000 ms for the memory controller to come up
-/// before stage2 is loaded into DRAM. **\[COMMUNITY\]**
 const DEFAULT_SETTLE_MS: u32 = pyrographer_core::bootstrap::ingenic::DEFAULT_SETTLE_MS;
 
 /// What `usbboot` reads off the command line: the two stages, and where each loads.
@@ -3369,8 +3427,11 @@ const DEFAULT_SETTLE_MS: u32 = pyrographer_core::bootstrap::ingenic::DEFAULT_SET
 struct UsbBootArgs {
     /// The DRAM-init SPL, uploaded first and run from SRAM.
     stage1: String,
-    /// Where stage1 loads and runs.
+    /// Where stage1 loads.
     stage1_addr: u32,
+    /// Where stage1 starts, where the person named it. Otherwise it is worked out
+    /// from the file: past its boot header if it has one, and where it loads if not.
+    stage1_entry: Option<u32>,
     /// The DFU U-Boot, uploaded after stage1 and run from DRAM.
     stage2: Option<String>,
     /// Where stage2 loads and runs. When `stage2` is given, this is required.
@@ -3390,18 +3451,31 @@ fn parse_u32_hex(s: &str) -> std::result::Result<u32, String> {
 
 /// Read `usbboot`'s stages and addresses.
 ///
-/// stage1 is always required, because there is no bootstrap without DRAM init. A
-/// stage2 and its address go together. A U-Boot with nowhere to load, or a load
-/// address with no U-Boot, is refused as a command line with no meaning.
+/// stage1 is always required, because there is no bootstrap without DRAM init.
 fn parse_usbboot(args: &mut pico_args::Arguments) -> std::result::Result<UsbBootArgs, CliError> {
     let stage1: String = args.value_from_str("--stage1").map_err(|e| {
         CliError::Usage(format!(
             "usbboot needs --stage1 <file>, the DRAM-init SPL: {e}"
         ))
     })?;
+    usbboot_rest(stage1, args)
+}
+
+/// Read the stages and addresses that follow `--stage1`, for `usbboot` and for a
+/// `flash` that bootstraps its board first.
+///
+/// A stage2 and its address go together. A U-Boot with nowhere to load, or a load
+/// address with no U-Boot, is refused as a command line with no meaning.
+fn usbboot_rest(
+    stage1: String,
+    args: &mut pico_args::Arguments,
+) -> std::result::Result<UsbBootArgs, CliError> {
     let stage1_addr: u32 = args
         .value_from_fn("--stage1-addr", parse_u32_hex)
-        .map_err(|e| CliError::Usage(format!("usbboot needs --stage1-addr <hex>: {e}")))?;
+        .map_err(|e| CliError::Usage(format!("--stage1 needs --stage1-addr <hex>: {e}")))?;
+    let stage1_entry: Option<u32> = args
+        .opt_value_from_fn("--stage1-entry", parse_u32_hex)
+        .map_err(|e| CliError::Usage(format!("--stage1-entry takes a hex address: {e}")))?;
     let stage2: Option<String> = args
         .opt_value_from_str("--stage2")
         .map_err(|e| CliError::Usage(format!("--stage2 names a file: {e}")))?;
@@ -3423,6 +3497,7 @@ fn parse_usbboot(args: &mut pico_args::Arguments) -> std::result::Result<UsbBoot
         _ => Ok(UsbBootArgs {
             stage1,
             stage1_addr,
+            stage1_entry,
             stage2,
             stage2_addr,
             settle_ms,
@@ -3430,30 +3505,21 @@ fn parse_usbboot(args: &mut pico_args::Arguments) -> std::result::Result<UsbBoot
     }
 }
 
-/// Bootstrap an Ingenic XBurst boot-ROM board to DFU mode.
+/// Read the stage files and lay out the loader.
 ///
-/// It is the Ingenic counterpart of [`cmd_db`]. It uploads a two-stage loader
-/// over the `VR_*` protocol, where `db` uploads a Rockchip loader over the
-/// download-boot. The stages are read before a device is opened, so an
-/// unreadable file costs no device an open. There is no container to parse, so
-/// whatever the file holds is what the boot ROM gets. Unlike `db`, the boot ROM
-/// speaks over a bulk pair as well as endpoint 0, so the device is opened with
-/// the ordinary [`UsbTransport::open`].
-///
-/// On success, the board reports its SoC magic. It is the one point in the flow
-/// where the identity is readable. The CLI prints it for the person. Running this
-/// against a real board is also how the `soc` entry the write gate needs is
-/// pinned.
-fn cmd_usbboot(mut args: pico_args::Arguments) -> Run {
-    let selector = device_option(&mut args)?;
+/// The files are read before a device is opened, so an unreadable file costs no
+/// device an open. There is no container to parse, so whatever a file holds is
+/// what the boot ROM gets. stage1 starts where `--stage1-entry` says, and
+/// otherwise where [`ingenic::stage1_entry`] works out from the file.
+fn read_ingenic_loader(args: UsbBootArgs) -> Result<IngenicLoader> {
     let UsbBootArgs {
         stage1,
         stage1_addr,
+        stage1_entry,
         stage2,
         stage2_addr,
         settle_ms,
-    } = parse_usbboot(&mut args)?;
-    no_more(args)?;
+    } = args;
 
     let stage1_data =
         std::fs::read(&stage1).map_err(|e| Error::Io(format!("cannot read {stage1}: {e}")))?;
@@ -3471,62 +3537,226 @@ fn cmd_usbboot(mut args: pico_args::Arguments) -> Run {
         }
         _ => None,
     };
+    let entry_address =
+        stage1_entry.unwrap_or_else(|| ingenic::stage1_entry(&stage1_data, stage1_addr));
 
-    let loader = IngenicLoader {
+    Ok(IngenicLoader {
         stage1: Stage {
             name: stage1,
             data: stage1_data,
             load_address: stage1_addr,
-            entry_address: stage1_addr,
+            entry_address,
             settle_ms,
         },
         stage2,
-    };
+    })
+}
 
-    // `usbboot` uploads a loader over the Ingenic boot ROM's protocol, so it names a board or
-    // nothing. Shadowed rather than renamed: everything below wants the board.
-    let device = choose_target(selector.as_ref())?;
-    let device = device.usb("usbboot")?;
-    if device.vendor != discovery::Vendor::Ingenic {
+/// Bootstrap an Ingenic boot-ROM board, printing where each stage goes and what
+/// the boot ROM said about the chip.
+fn run_ingenic_bootstrap(board: &DeviceInfo, loader: &IngenicLoader) -> Result<BootRomIdentity> {
+    if board.vendor != discovery::Vendor::Ingenic {
         return Err(Error::NotImplemented(
-            "usbboot bootstraps an Ingenic XBurst board, and this device is not one",
-        )
-        .into());
+            "an Ingenic bootstrap is for an Ingenic XBurst board, and this device is not one",
+        ));
     }
-    if device.mode != Mode::BootRom {
+    if board.mode != Mode::BootRom {
         return Err(Error::WrongMode {
-            found: device.mode.name(),
+            found: board.mode.name(),
             needed: "boot ROM",
-        }
-        .into());
+        });
+    }
+
+    println!(
+        "stage1       {} loads at {:#010x} and starts at {:#010x}",
+        loader.stage1.name, loader.stage1.load_address, loader.stage1.entry_address
+    );
+    if let Some(stage2) = &loader.stage2 {
+        println!(
+            "stage2       {} loads and starts at {:#010x}",
+            stage2.name, stage2.load_address
+        );
     }
 
     let mut render = ProgressRenderer::new("Uploading", "Uploaded");
     let cancel = Cancel::new();
-
-    let cpu = pollster::block_on(async {
-        let mut transport = UsbTransport::open(device).await?;
+    let identity = pollster::block_on(async {
+        let mut transport = UsbTransport::open(board).await?;
         verbs::ingenic_download_boot(
             &mut transport,
-            &loader,
+            loader,
             &mut |event| render.render(event),
             &cancel,
         )
         .await
     })?;
+    print!("{}", render_identity(&identity));
+    Ok(identity)
+}
 
-    // The magic is the thing worth printing: it is the SoC's own account of itself,
-    // and running this on real hardware is how that account is first read -- the
-    // value a `soc` entry is later pinned from.
-    println!(
-        "Bootstrapped. The board reported CPU info {} (\"{}\").\n\
-         The board then re-enumerates as a DFU device ({:04x}:{:04x}). Run `list` to find it.",
-        hex(&cpu.magic),
-        cpu.text(),
-        discovery::INGENIC_VID,
-        discovery::INGENIC_DFU_PID
+/// What an Ingenic boot ROM said about the chip, for a person: the raw bytes, and
+/// the community's reading of them.
+///
+/// The decoded names are labels. The gate compares the raw bytes, and a `soc`
+/// entry is pinned from the `gate bytes` line.
+fn render_identity(identity: &BootRomIdentity) -> String {
+    let mut out = format!(
+        "CPU info     {} (\"{}\")\n",
+        hex(&identity.cpu.magic),
+        identity.cpu.text()
     );
+    match identity.soc_id {
+        Some(id) => {
+            let family = identity
+                .family_name()
+                .map(|name| format!(", {name}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "SoC ID       {id:08x} (family {:04x}{family})\n",
+                identity.family().unwrap_or_default()
+            ));
+        }
+        None => out.push_str("SoC ID       not read: the boot ROM did not answer\n"),
+    }
+    if identity.efuse.is_some() {
+        let grade = identity
+            .grade()
+            .unwrap_or("not one the community tables name");
+        out.push_str(&format!(
+            "grade        {grade} (eFuse words {:08x} {:08x})\n",
+            identity.subtype1().unwrap_or_default(),
+            identity.subtype2().unwrap_or_default()
+        ));
+        match identity.secure_boot() {
+            Some(secure) if secure.usb_boot_disabled() => {
+                out.push_str("secure boot  on, with USB boot turned off\n");
+            }
+            Some(secure) if secure.enabled() => {
+                out.push_str("secure boot  on: the boot ROM runs only signed stages\n");
+            }
+            Some(_) => out.push_str("secure boot  off\n"),
+            None => {}
+        }
+    } else if identity.soc_id.is_some() {
+        out.push_str("eFuses       not read: the boot ROM did not answer\n");
+    }
+    out.push_str(&format!("gate bytes   {}\n", hex(&identity.gate_bytes())));
+    out
+}
+
+/// Wait for the DFU gadget a bootstrap brings up, on the port the boot ROM was on.
+///
+/// The gadget is a new device, at a new address. The port is what ties it to the
+/// board that was bootstrapped. U-Boot probes its storage before it starts the
+/// gadget, and thingino-dfu reports eight to ten seconds before it answers
+/// **\[COMMUNITY\]**, so the window is thirty. A miss is returned as `None`, for
+/// the caller to report.
+fn await_dfu_gadget(carried: &CarriedIdentity) -> Option<DeviceInfo> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(devices) = verbs::list()
+            && let Some(found) = devices.into_iter().find(|d| carried.fits(d))
+        {
+            return Some(found);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    None
+}
+
+/// How long to leave a DFU gadget after it appears, before the first request.
+///
+/// thingino-dfu's web flasher found that a download started the moment the gadget
+/// appeared raced U-Boot's DFU coming fully up, and left the loader's block counter
+/// out of step. It waits a second and a half. **\[COMMUNITY\]**
+const GADGET_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Bootstrap an Ingenic XBurst boot-ROM board to DFU mode.
+///
+/// It is the Ingenic counterpart of [`cmd_db`]. It uploads a two-stage loader
+/// over the `VR_*` protocol, where `db` uploads a Rockchip loader over the
+/// download-boot. Unlike `db`, the boot ROM speaks over a bulk pair as well as
+/// endpoint 0, so the device is opened with the ordinary [`UsbTransport::open`].
+///
+/// The board reports what its boot ROM says about the chip before anything is
+/// uploaded, and the CLI prints it. Then it watches for the DFU gadget on the same
+/// port, because only the gadget appearing proves the bootstrap worked.
+fn cmd_usbboot(mut args: pico_args::Arguments) -> Run {
+    let selector = device_option(&mut args)?;
+    let stages = parse_usbboot(&mut args)?;
+    no_more(args)?;
+
+    let loader = read_ingenic_loader(stages)?;
+
+    // `usbboot` uploads a loader over the Ingenic boot ROM's protocol, so it names a board or
+    // nothing. Shadowed rather than renamed: everything below wants the board.
+    let device = choose_target(selector.as_ref())?;
+    let device = device.usb("usbboot")?;
+    let identity = run_ingenic_bootstrap(device, &loader)?;
+
+    let Some(carried) = CarriedIdentity::bind(device, identity) else {
+        println!(
+            "Bootstrapped. This platform reports no USB port chain, so the DFU gadget cannot be \
+             told apart from another board's. Run `list` to find it ({:04x}:{:04x}).",
+            discovery::INGENIC_VID,
+            discovery::INGENIC_DFU_PID
+        );
+        return Ok(());
+    };
+    match await_dfu_gadget(&carried) {
+        Some(gadget) => println!(
+            "Bootstrapped. The DFU gadget came up on {} at bus {} address {}.",
+            carried.port(),
+            gadget.bus_id,
+            gadget.device_address
+        ),
+        None => println!(
+            "The upload finished, and no DFU gadget came up on {} within 30 seconds. Run \
+             `list` to see what the board did. A board that needs another try needs a power \
+             cycle first, because its boot ROM runs a stage1 once per power-up.",
+            carried.port()
+        ),
+    }
     Ok(())
+}
+
+/// Bootstrap an Ingenic boot-ROM board for a write, and return the DFU gadget it
+/// brings up with the identity its boot ROM gave.
+///
+/// A DFU gadget can be asked nothing about the chip, so the identity the write gate
+/// compares has to come from the boot ROM, before the bootstrap. Doing both in one
+/// command is what carries it: the identity goes to the gadget that comes up on the
+/// same port, within the window, and to nothing else.
+fn bootstrap_for_write(
+    board: &DeviceInfo,
+    stages: UsbBootArgs,
+) -> std::result::Result<(Chosen, BootRomIdentity), CliError> {
+    let loader = read_ingenic_loader(stages)?;
+    let identity = run_ingenic_bootstrap(board, &loader)?;
+    let carried = CarriedIdentity::bind(board, identity.clone()).ok_or_else(|| {
+        CliError::Usage(
+            "this platform reports no USB port chain, so the DFU gadget the bootstrap brings up \
+             cannot be told apart from another board's, and the identity its boot ROM gave cannot \
+             be carried to the write"
+                .to_string(),
+        )
+    })?;
+    let gadget = await_dfu_gadget(&carried).ok_or_else(|| {
+        CliError::Usage(format!(
+            "no DFU gadget came up on {} within 30 seconds of the bootstrap, so nothing was \
+             written. Power the board off and on again before trying again, because its boot ROM \
+             runs a stage1 once per power-up",
+            carried.port()
+        ))
+    })?;
+    std::thread::sleep(GADGET_SETTLE);
+    println!(
+        "The DFU gadget came up on {} at bus {} address {}.",
+        carried.port(),
+        gadget.bus_id,
+        gadget.device_address
+    );
+    Ok((Chosen::Usb(gadget), identity))
 }
 
 /// What `recover` reads off the command line.
@@ -5497,11 +5727,57 @@ mod tests {
             UsbBootArgs {
                 stage1: "spl.bin".to_string(),
                 stage1_addr: 0x8000_0000,
+                stage1_entry: None,
                 stage2: Some("uboot.bin".to_string()),
                 stage2_addr: Some(0x8010_0000),
                 settle_ms: DEFAULT_SETTLE_MS,
             }
         );
+    }
+
+    /// `--stage1-entry` names where stage1 starts, apart from where it loads.
+    #[test]
+    fn usbboot_takes_a_stage1_entry_apart_from_its_load_address() {
+        let args = parse_usbboot(&mut arguments(&[
+            "--stage1",
+            "spl.bin",
+            "--stage1-addr",
+            "0x80001000",
+            "--stage1-entry",
+            "0x80001800",
+        ]))
+        .expect("a stage1 with its entry");
+        assert_eq!(args.stage1_addr, 0x8000_1000);
+        assert_eq!(args.stage1_entry, Some(0x8000_1800));
+    }
+
+    /// With no `--stage1-entry`, a stage1 with a flash boot header starts past it,
+    /// and any other stage1 starts where it loads.
+    #[test]
+    fn a_stage1_starts_past_its_boot_header_unless_told_otherwise() {
+        let dir = std::env::temp_dir().join(format!("pyrographer-usbboot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let headed = dir.join("headed.bin");
+        let mut bytes = vec![0u8; 0x1000];
+        bytes[..9].copy_from_slice(&pyrographer_core::codec::ingenic_boot::BOOT_HEADER_SIGNATURE);
+        std::fs::write(&headed, &bytes).unwrap();
+        let bare = dir.join("bare.bin");
+        std::fs::write(&bare, vec![0x11u8; 0x1000]).unwrap();
+
+        let loader = |path: &std::path::Path| {
+            read_ingenic_loader(UsbBootArgs {
+                stage1: path.display().to_string(),
+                stage1_addr: 0x8000_1000,
+                stage1_entry: None,
+                stage2: None,
+                stage2_addr: None,
+                settle_ms: 0,
+            })
+            .expect("the file reads")
+        };
+        assert_eq!(loader(&headed).stage1.entry_address, 0x8000_1800);
+        assert_eq!(loader(&bare).stage1.entry_address, 0x8000_1000);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A stage1-only bootstrap is valid. It initializes DRAM and stops, and takes
@@ -5619,8 +5895,35 @@ mod tests {
                 yes: false,
                 dry_run: false,
                 soc: None,
+                bootstrap: None,
             }
         );
+    }
+
+    /// `--stage1` and the addresses after it name a bootstrap to run before the
+    /// write, read as `usbboot` reads them.
+    #[test]
+    fn flash_reads_a_bootstrap_to_run_first() {
+        let args = parse_flash(&mut arguments(&[
+            "--stage1",
+            "spl.bin",
+            "--stage1-addr",
+            "0x80001000",
+            "--stage2",
+            "u-boot.bin",
+            "--stage2-addr",
+            "0x80100000",
+            "--partition",
+            "flash",
+            "image.bin",
+        ]))
+        .expect("a flash that bootstraps first");
+        let stages = args.bootstrap.expect("the stages");
+        assert_eq!(stages.stage1, "spl.bin");
+        assert_eq!(stages.stage1_addr, 0x8000_1000);
+        assert_eq!(stages.stage2.as_deref(), Some("u-boot.bin"));
+        assert_eq!(args.target, Target::Partition("flash".to_string()));
+        assert_eq!(args.path, "image.bin");
     }
 
     /// `--soc` arms the wrong-loader gate. A name nobody has pinned is refused at
@@ -6168,6 +6471,7 @@ mod tests {
             mode: Mode::Loader,
             bus_id: "003".to_string(),
             device_address: 12,
+            port_chain: Vec::new(),
         }
     }
 

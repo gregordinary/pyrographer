@@ -29,7 +29,7 @@ use pyrographer_core::bootstrap::ingenic::IngenicLoader;
 use pyrographer_core::bootstrap::{mediatek, starfive};
 use pyrographer_core::codec::console as console_codec;
 use pyrographer_core::codec::gpt;
-use pyrographer_core::codec::ingenic_boot::CpuInfo;
+use pyrographer_core::codec::ingenic_boot::BootRomIdentity;
 use pyrographer_core::codec::mtk_brom::Identity;
 use pyrographer_core::codec::rkboot::LoaderImage;
 use pyrographer_core::codec::rockusb::{Capability, ResetMode, StorageMedium};
@@ -395,11 +395,11 @@ pub enum Report {
     /// An Ingenic boot-ROM board was bootstrapped to DFU.
     ///
     /// The two-stage loader was uploaded, and the board is expected to re-enumerate
-    /// as a DFU gadget. The variant carries the SoC's own [`CpuInfo`] magic, so the
-    /// report can show it raw for a person to read and record. This is the one
-    /// point in the flow where the identity is readable. A `soc` gate entry is
-    /// pinned from this value.
-    IngenicBootstrapped(CpuInfo),
+    /// as a DFU gadget. The variant carries what the boot ROM said about the chip,
+    /// so the report can show it raw for a person to read and record. This is the
+    /// one point in the flow where the identity is readable. A `soc` gate entry is
+    /// pinned from its gate bytes.
+    IngenicBootstrapped(BootRomIdentity),
     /// A console session ended: what a watch saw, what a command printed, or the
     /// gadget that was started.
     ///
@@ -420,8 +420,8 @@ pub enum Report {
     /// stopped at its prompt. Nothing was written.
     ///
     /// The variant carries what the BootROM said the chip is, so the report can show
-    /// it for a person to read and record, as [`IngenicBootstrapped`] shows a CPU's
-    /// magic.
+    /// it for a person to read and record, as [`IngenicBootstrapped`] shows an
+    /// Ingenic boot ROM's.
     ///
     /// [`IngenicBootstrapped`]: Report::IngenicBootstrapped
     MediatekBooted {
@@ -519,7 +519,8 @@ pub enum Ended<T: Transport> {
 /// Stopping a job, written once for every kind of job.
 ///
 /// Four kinds of job carry different things back, so four slots hold a job. Three
-/// carry an agent, a [`CpuInfo`] and a transcript, and the fourth carries nothing.
+/// carry an agent, a [`BootRomIdentity`] and a transcript, and the fourth carries
+/// nothing.
 /// None of them collapses into the others. What they share is the flag.
 /// [`Cancel`] is a shared bool that core checks at every window, block and read
 /// boundary. Stopping is therefore one field and two methods, written here once
@@ -1132,8 +1133,8 @@ fn no_source() -> Error {
 ///
 /// It is generic over `P`, the value a successful upload yields. `P` is `()` for a
 /// Rockchip maskrom bootstrap, which re-enumerates and has nothing to report. It
-/// is [`CpuInfo`] for an Ingenic bootstrap, which reads the SoC's magic during the
-/// upload and hands it back to be shown and later pinned. The default keeps the
+/// is [`BootRomIdentity`] for an Ingenic bootstrap, which reads the boot ROM's
+/// identity before the upload and hands it back to be shown, carried and pinned. The default keeps the
 /// common Rockchip case spelled [`BootstrapPublished`] with no parameter.
 struct BootstrapPublished<P = ()> {
     /// The most recent progress event.
@@ -1143,7 +1144,7 @@ struct BootstrapPublished<P = ()> {
 }
 
 // Not `#[derive(Default)]`: that would demand `P: Default`, and an Ingenic
-// bootstrap's `P` is `CpuInfo`, which has no meaningful empty value. A published
+// bootstrap's `P` is `BootRomIdentity`, which has no meaningful empty value. A published
 // slot starts empty regardless of what a success will eventually carry.
 impl<P> Default for BootstrapPublished<P> {
     fn default() -> Self {
@@ -1159,7 +1160,7 @@ impl<P> Default for BootstrapPublished<P> {
 /// Unlike [`Job`], it is not generic over a transport. It holds nothing to hand
 /// back, because the board it uploaded to re-enumerates as a different device. It
 /// is generic over the success value `P`: `()` for the Rockchip maskrom flow, and
-/// [`CpuInfo`] for the Ingenic one. That value is the one thing the two bootstraps
+/// [`BootRomIdentity`] for the Ingenic one. That value is the one thing the two bootstraps
 /// differ by once running. The progress, the rate and the cancellation are
 /// identical.
 pub struct BootstrapJob<P = ()> {
@@ -1312,13 +1313,13 @@ impl<T: Transport> BootstrapWork<T> {
 ///
 /// The Ingenic counterpart of [`BootstrapWork`]. It holds a bare transport and a
 /// two-stage [`IngenicLoader`] rather than an RKBOOT container. On success it
-/// publishes the [`CpuInfo`] the boot ROM reported instead of a bare `()`. The app
+/// publishes the [`BootRomIdentity`] the boot ROM reported instead of a bare `()`. The app
 /// spawns it, and a test drives it inline against a scripted transport, as with
 /// [`Work`] and for the same reason.
 pub struct IngenicBootstrapWork<T: Transport> {
     transport: T,
     loader: IngenicLoader,
-    shared: Shared<BootstrapPublished<CpuInfo>>,
+    shared: Shared<BootstrapPublished<BootRomIdentity>>,
     cancel: Cancel,
     wake: Wake,
 }
@@ -1332,7 +1333,7 @@ impl<T: Transport> IngenicBootstrapWork<T> {
         board: Option<Handle>,
         started_at: f64,
         wake: Wake,
-    ) -> (Self, BootstrapJob<CpuInfo>) {
+    ) -> (Self, BootstrapJob<BootRomIdentity>) {
         let shared = share(BootstrapPublished::default());
         let cancel = Cancel::new();
 
@@ -1340,7 +1341,7 @@ impl<T: Transport> IngenicBootstrapWork<T> {
             started_at,
             board,
             // Ingenic stages are bare blobs with no container around them, so
-            // there is no claim to make visible: the SoC magic comes back from
+            // there is no claim to make visible: the identity comes back from
             // the ROM at the end of the run instead, which is the report's.
             chip: None,
             cancel: cancel.clone(),
@@ -1358,13 +1359,13 @@ impl<T: Transport> IngenicBootstrapWork<T> {
         (work, job)
     }
 
-    /// Run the upload and publish what it did, including the SoC magic on success.
+    /// Run the upload and publish what it did, including the identity on success.
     ///
     /// The transport is dropped when this returns, because the board it spoke to
     /// is gone. On success the `VR_PROGRAM_START2` jump removed the boot-ROM
-    /// device, and a DFU gadget re-enumerated in its place. The [`CpuInfo`] the
-    /// upload returns is carried on the published ending, so it survives the
-    /// transport's drop.
+    /// device, and a DFU gadget re-enumerated in its place. The
+    /// [`BootRomIdentity`] the upload returns is carried on the published ending,
+    /// so it survives the transport's drop.
     pub async fn run(self) {
         let IngenicBootstrapWork {
             mut transport,
@@ -1380,7 +1381,7 @@ impl<T: Transport> IngenicBootstrapWork<T> {
         let guard = EndOnDrop::new(
             shared.clone(),
             wake,
-            Box::new(|published: &mut BootstrapPublished<CpuInfo>| {
+            Box::new(|published: &mut BootstrapPublished<BootRomIdentity>| {
                 published.ended = Some(Err(Error::Internal(
                     "the bootstrap thread stopped before it finished. Rescan the device list to see the board"
                         .to_string(),

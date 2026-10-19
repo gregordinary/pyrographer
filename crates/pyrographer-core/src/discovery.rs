@@ -257,6 +257,14 @@ pub struct DeviceInfo {
     /// **Zero in a browser**, for the same reason [`bus_id`](Self::bus_id) is
     /// empty.
     pub device_address: u8,
+    /// The chain of hub ports the device hangs from, from the root hub down:
+    /// `[1, 4]` is port 4 of a hub on root port 1.
+    ///
+    /// It names the physical socket, and survives the device re-enumerating at a
+    /// new address. A bootstrap uses it to find the board it started on the far
+    /// side of a re-enumeration. **Empty in a browser**, and on a platform whose
+    /// USB stack reports no port chain.
+    pub port_chain: Vec<u8>,
     /// The device object the browser handed over. **Web only.**
     ///
     /// Natively, a board is a place: [`bus_id`](Self::bus_id) and
@@ -365,9 +373,27 @@ pub fn list() -> Result<Vec<DeviceInfo>> {
                 mode,
                 bus_id: dev.bus_id().to_string(),
                 device_address: dev.device_address(),
+                port_chain: port_chain(&dev),
             })
         })
         .collect())
+}
+
+/// The chain of hub ports a device hangs from, where the native USB stack reports
+/// one.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn port_chain(device: &nusb::DeviceInfo) -> Vec<u8> {
+    device.port_chain().to_vec()
+}
+
+/// The chain of hub ports a device hangs from, where the native USB stack reports
+/// none: empty.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+))]
+fn port_chain(_device: &nusb::DeviceInfo) -> Vec<u8> {
+    Vec::new()
 }
 
 /// Classify a Rockchip device from its descriptors.
@@ -544,6 +570,7 @@ pub fn describe_webusb(device: &web_sys::UsbDevice) -> Result<DeviceInfo> {
         mode,
         bus_id: String::new(),
         device_address: 0,
+        port_chain: Vec::new(),
         device: device.clone(),
     })
 }

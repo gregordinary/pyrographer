@@ -469,20 +469,24 @@ pub enum RecoveryFileKind {
 /// It is cross-platform, as [`RecoverForm`] is. The web build draws the same
 /// working form, and only the board's open differs between the builds.
 ///
-/// The addresses start at the family-wide thingino defaults
-/// ([`ingenic::SPL_LOAD_ADDRESS`] and [`ingenic::UBOOT_LOAD_ADDRESS`]) rather than
-/// empty. thingino-dfu's `ddr_config_database` gives every XBurst SoC the same
-/// `spl_addr` and `uboot_addr`. A default is therefore a fact about the family,
-/// not a guess about the part.
+/// The addresses start at the family-wide defaults
+/// ([`ingenic::STAGE1_LOAD_ADDRESS`] and [`ingenic::UBOOT_LOAD_ADDRESS`]) rather
+/// than empty. thingino-dfu's DFU bootstrap loads every XBurst part's stages at the
+/// same two addresses. A default is therefore a fact about the family, not a guess
+/// about the part.
+///
+/// Where stage1 starts is worked out from the file by [`ingenic::stage1_entry`]:
+/// past its boot header if it has one, and where it loads if not. The form shows
+/// the answer under the stage1 row.
 ///
 /// The addresses stay editable, and are **\[COMMUNITY\]**. A build that links its
 /// stages elsewhere overrides them. Nothing a write trusts depends on them: the
-/// wrong-loader gate is pinned from the `VR_GET_CPU_INFO` magic, not from a load
+/// wrong-loader gate compares what the boot ROM said about the chip, not a load
 /// address.
 pub struct IngenicForm {
     /// The DRAM-init SPL (stage1), run from SRAM. Required.
     pub stage1: Option<PickedBlob>,
-    /// Where stage1 loads and runs, as typed. Parsed as hex on submit.
+    /// Where stage1 loads, as typed. Parsed as hex on submit.
     pub stage1_addr: String,
     /// The DFU-capable U-Boot (stage2), run from DRAM. Optional. A stage1-only
     /// bootstrap initializes DRAM and stops. It is useful only for probing,
@@ -503,7 +507,7 @@ impl Default for IngenicForm {
     fn default() -> Self {
         Self {
             stage1: None,
-            stage1_addr: format!("0x{:08x}", ingenic::SPL_LOAD_ADDRESS),
+            stage1_addr: format!("0x{:08x}", ingenic::STAGE1_LOAD_ADDRESS),
             stage2: None,
             stage2_addr: format!("0x{:08x}", ingenic::UBOOT_LOAD_ADDRESS),
             settle_ms: ingenic::DEFAULT_SETTLE_MS.to_string(),
@@ -1077,7 +1081,7 @@ impl App {
 
         self.session.harvest();
         self.session.harvest_bootstrap();
-        self.session.harvest_ingenic_bootstrap();
+        self.session.harvest_ingenic_bootstrap(now);
         self.session.harvest_android();
         self.session.harvest_recovery();
         self.session.harvest_console();
@@ -1103,10 +1107,16 @@ impl App {
             }
 
             match opened {
-                Ok(agent) => match which {
-                    Which::Target => self.session.target.opened(agent),
-                    Which::Source => self.session.source.opened(agent),
-                },
+                Ok(mut agent) => {
+                    // The DFU gadget a bootstrap brought up gets what its boot ROM
+                    // said about the chip, so the write gate can compare it.
+                    let handle = self.board(which).handle.clone();
+                    self.session.carry_into(&mut agent, handle.as_ref());
+                    match which {
+                        Which::Target => self.session.target.opened(agent),
+                        Which::Source => self.session.source.opened(agent),
+                    }
+                }
                 Err(error) => self.failed(error),
             }
         }
@@ -2975,7 +2985,7 @@ impl App {
                 name: stage1.name.clone(),
                 data: stage1.bytes.clone(),
                 load_address: stage1_addr,
-                entry_address: stage1_addr,
+                entry_address: ingenic::stage1_entry(&stage1.bytes, stage1_addr),
                 settle_ms,
             },
             stage2,
@@ -3023,7 +3033,7 @@ impl App {
 /// Parse a `0x`-prefixed (or bare) 32-bit hex load address, the way the CLI's
 /// `usbboot` does. The error reads as the end of a sentence, which the caller
 /// begins by naming the stage.
-fn parse_load_address(s: &str) -> std::result::Result<u32, String> {
+pub(crate) fn parse_load_address(s: &str) -> std::result::Result<u32, String> {
     if s.is_empty() {
         return Err("is required: a hex address like 0x80000000".to_string());
     }

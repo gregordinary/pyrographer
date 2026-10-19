@@ -84,11 +84,12 @@ mainline U-Boot in QEMU.
 
 ## Ingenic XBurst
 
-The Ingenic backend targets the XBurst2 camera SoCs: the T31, T40 and T41. The Wyze Cam v3,
-for example, is built on a T31.
+The Ingenic backend targets the camera SoCs: the XBurst1 T31, and the XBurst2 T40 and T41. The
+Wyze Cam v3, for example, is built on a T31.
 
-`usbboot` is `[UNVERIFIED]`, and so are `dump`, `verify` and `partitions` on a DFU device.
-Writing is built, and refused until an Ingenic SoC is pinned against real hardware.
+`usbboot` and `chipver` on a boot ROM are `[UNVERIFIED]`, and so are `dump`, `verify` and
+`partitions` on a DFU device. Writing is built, and refused until an Ingenic SoC is pinned against
+real hardware.
 
 ## StarFive JH7110
 

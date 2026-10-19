@@ -37,9 +37,10 @@ use pyrographer_core::Error;
 use pyrographer_core::adb::{self, ConfirmedSideload, SideloadPlan};
 use pyrographer_core::agent::{Caps, FlashAgent, FlashInfo};
 use pyrographer_core::block::BlockDevice;
+use pyrographer_core::bootstrap::ingenic::CarriedIdentity;
 use pyrographer_core::bootstrap::ingenic::IngenicLoader;
 use pyrographer_core::bootstrap::{mediatek, starfive};
-use pyrographer_core::codec::ingenic_boot::CpuInfo;
+use pyrographer_core::codec::ingenic_boot::BootRomIdentity;
 use pyrographer_core::codec::rkboot::LoaderImage;
 use pyrographer_core::discovery::DeviceInfo;
 use pyrographer_core::fastboot::{self, ConfirmedFlash, ConfirmedUnlock, FlashPlan, UnlockPlan};
@@ -890,6 +891,24 @@ impl Disks {
     }
 }
 
+/// How long a carried identity waits for its DFU gadget to appear, in seconds.
+///
+/// U-Boot probes its storage before it starts the gadget, and thingino-dfu reports
+/// eight to ten seconds **\[COMMUNITY\]**. A gadget that has not appeared in a
+/// minute is not coming, and the identity is dropped.
+pub const CARRY_WAIT_SECONDS: f64 = 60.0;
+
+/// An identity a bootstrap carried, waiting for the DFU gadget it is for.
+#[derive(Debug, Clone)]
+pub struct Carried {
+    /// The identity, bound to its board's port.
+    pub identity: CarriedIdentity,
+    /// When the bootstrap that read it ended, on the frame clock.
+    pub since: f64,
+    /// Whether the gadget has been seen on the bus.
+    pub seen: bool,
+}
+
 /// Everything one window knows.
 pub struct Session<T: Transport> {
     /// The devices last seen on the bus, natively. A browser cannot scan a bus,
@@ -912,11 +931,19 @@ pub struct Session<T: Transport> {
     /// end of the upload.
     pub bootstrap: Option<BootstrapJob>,
     /// An Ingenic boot-ROM bootstrap in flight, if there is one. It is separate
-    /// from [`bootstrap`](Self::bootstrap) because its success carries the SoC's
-    /// [`CpuInfo`] magic, not a bare `()`. The bootstrap reads the SoC's identity
-    /// from the boot ROM during the upload. A person records that value, and a
-    /// `soc` gate entry is pinned from it.
-    pub ingenic_bootstrap: Option<BootstrapJob<CpuInfo>>,
+    /// from [`bootstrap`](Self::bootstrap) because its success carries what the
+    /// boot ROM said about the chip, not a bare `()`. A person records that value,
+    /// and a `soc` gate entry is pinned from it.
+    pub ingenic_bootstrap: Option<BootstrapJob<BootRomIdentity>>,
+    /// What the last Ingenic bootstrap's boot ROM said about the chip, bound to the
+    /// port its board was on, until the DFU gadget there has come and gone.
+    ///
+    /// A DFU gadget can be asked nothing about the chip, so the write gate compares
+    /// this instead. It goes only to the gadget on the same port
+    /// ([`carry_into`](Self::carry_into)). It is dropped when that gadget leaves the
+    /// bus, when another bootstrap starts, and when no gadget appears within
+    /// [`CARRY_WAIT_SECONDS`].
+    pub carried: Option<Carried>,
     /// An Android action in flight, if there is one. It is separate from
     /// [`job`](Self::job) because an Android device has no [`FlashAgent`] to lend
     /// or hand back: the action opens the device, runs, and drops it.
@@ -959,6 +986,7 @@ impl<T: Transport> Session<T> {
             job: None,
             bootstrap: None,
             ingenic_bootstrap: None,
+            carried: None,
             android: None,
             android_pending: None,
             pending: None,
@@ -975,7 +1003,7 @@ impl<T: Transport> Session<T> {
     /// Whether anything at all is running, across every flow.
     ///
     /// Six slots hold a job, because the kinds of job carry different things back.
-    /// They carry an agent, a `CpuInfo`, a transcript, a device's report, or
+    /// They carry an agent, a boot ROM's identity, a transcript, a device's report, or
     /// nothing. None of them collapses into the others. The window needs an
     /// answer none of them gives alone. It asks whether a job is in flight whose
     /// progress and cancellation a person must be able to see. That holds whichever
@@ -1013,6 +1041,22 @@ impl<T: Transport> Session<T> {
         self.devices = devices;
         self.scanned_at = now;
         self.scanned = true;
+
+        // A carried identity lasts as long as the gadget it was carried for: until
+        // that gadget has appeared and then left, or until it has had its chance to
+        // appear and has not. A board swapped onto the same port afterward inherits
+        // nothing.
+        if let Some(carried) = self.carried.as_mut() {
+            let present = self
+                .devices
+                .iter()
+                .any(|seen| platform::carried_fits(&carried.identity, &platform::handle_of(seen)));
+            if present {
+                carried.seen = true;
+            } else if carried.seen || now - carried.since >= CARRY_WAIT_SECONDS {
+                self.carried = None;
+            }
+        }
 
         for board in [&mut self.target, &mut self.source] {
             // Keyed on the handle, not on what the row says. A handle is what
@@ -1605,6 +1649,7 @@ impl<T: Transport> Session<T> {
         }
         let (work, job) = IngenicBootstrapWork::new(transport, loader, board, now, wake);
         self.ingenic_bootstrap = Some(job);
+        self.carried = None;
         Some(work)
     }
 
@@ -1822,13 +1867,16 @@ impl<T: Transport> Session<T> {
     /// re-enumerates in its place as a different device. The old selection then
     /// names a board that has left the bus.
     ///
-    /// It differs in what it keeps. The outcome carries the [`CpuInfo`] the boot
-    /// ROM reported, and that magic goes into the report unchanged. A `soc` gate
-    /// entry is pinned from that value, so reading it from a real board is what
-    /// the run is for. The GUI flow driving this end to end is **\[UNVERIFIED\]**.
+    /// It differs in what it keeps. The outcome carries the [`BootRomIdentity`] the
+    /// boot ROM reported, and it goes into the report unchanged. A `soc` gate entry
+    /// is pinned from its gate bytes, so reading it from a real board is what the
+    /// run is for. The identity is also bound to the board's port as
+    /// [`carried`](Self::carried), for the DFU gadget that comes up there. `now` is
+    /// the frame clock, which starts the wait for that gadget. The GUI flow driving
+    /// this end to end is **\[UNVERIFIED\]**.
     /// The verbs it calls are pinned against a scripted transport, but no Ingenic
     /// board has run the button.
-    pub fn harvest_ingenic_bootstrap(&mut self) -> bool {
+    pub fn harvest_ingenic_bootstrap(&mut self, now: f64) -> bool {
         let Some(job) = &self.ingenic_bootstrap else {
             return false;
         };
@@ -1843,8 +1891,33 @@ impl<T: Transport> Session<T> {
         // only if the slot still holds it. See `forget_bootstrapped_board`.
         self.forget_bootstrapped_board(uploaded_to.as_ref());
 
+        // What the boot ROM said is bound to the port its board was on, for the
+        // gadget that comes up there.
+        if let (Ok(identity), Some(board)) = (&outcome, uploaded_to.as_ref()) {
+            self.carried = platform::carry(board, identity.clone()).map(|identity| Carried {
+                identity,
+                since: now,
+                seen: false,
+            });
+        }
+
         self.last = Some(outcome.map(Report::IngenicBootstrapped));
         true
+    }
+
+    /// Hand a freshly opened agent the identity a bootstrap carried, where it is the
+    /// DFU gadget on the port that bootstrap's board was on.
+    ///
+    /// Any other agent, and any other board, is left as it is. The carried identity
+    /// stays until the gadget leaves the bus, so the same gadget closed and opened
+    /// again gets it again.
+    pub fn carry_into(&self, agent: &mut FlashAgent<T>, board: Option<&Handle>) {
+        if let (Some(carried), Some(board), FlashAgent::Dfu(dfu)) =
+            (self.carried.as_ref(), board, agent)
+            && platform::carried_fits(&carried.identity, board)
+        {
+            dfu.carry_identity(carried.identity.identity().clone());
+        }
     }
 
     /// Take back a finished StarFive job, if it has finished.

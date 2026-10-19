@@ -77,7 +77,7 @@ use crate::codec::contents::{self, Contents, Format};
 use crate::codec::crc::crc32;
 use crate::codec::gpt;
 use crate::codec::idb::{self, IdbImage};
-use crate::codec::ingenic_boot::CpuInfo;
+use crate::codec::ingenic_boot::BootRomIdentity;
 use crate::codec::rkboot::LoaderImage;
 use crate::codec::rkfw;
 use crate::codec::rkparam;
@@ -271,8 +271,10 @@ fn container_claim_refusal(soc: Option<Soc>, chip: Option<[u8; 4]>) -> Option<Er
 /// [`bootstrap::ingenic`] describes. It reports through `progress`, and stops once
 /// `cancel` is set.
 ///
-/// It returns the SoC's identifying magic, read at the one point in the flow where
-/// it is readable. The caller records it, and can later pin a `soc` entry from it.
+/// It returns the board's identity, read at the one point in the flow where it is
+/// readable. The caller binds it to the board's port with a
+/// [`CarriedIdentity`](bootstrap::ingenic::CarriedIdentity). The DFU gadget that
+/// comes up there is handed it, and the write gate compares it.
 ///
 /// On success, the board re-enumerates as a DFU gadget, a *different* USB device.
 /// The caller finds it again with a fresh discovery, as after a Rockchip loader
@@ -283,8 +285,19 @@ pub async fn ingenic_download_boot<T: Transport>(
     loader: &IngenicLoader,
     progress: ProgressSink<'_>,
     cancel: &Cancel,
-) -> Result<CpuInfo> {
+) -> Result<BootRomIdentity> {
     bootstrap::ingenic::download_boot(transport, loader, progress, cancel).await
+}
+
+/// Ask an Ingenic boot ROM who it is, and upload nothing.
+///
+/// It is the Ingenic counterpart of [`chip_version`]: the magic, the SoC ID
+/// register and the eFuse window, read from a board in its boot ROM. The board can
+/// still take a bootstrap afterward. Running it on a board whose part is known is
+/// how a `soc` entry is pinned. [`bootstrap::ingenic::identify`] describes the
+/// reads.
+pub async fn ingenic_identify<T: Transport>(transport: &mut T) -> Result<BootRomIdentity> {
+    bootstrap::ingenic::identify(transport).await
 }
 
 /// Read `sectors` sectors from `lba` and stream them to `out`.
@@ -1226,15 +1239,17 @@ pub fn write_refusal<T: Transport>(agent: &FlashAgent<T>, soc: Option<Soc>) -> O
                 None => Some(
                     "DFU write: every write requires a loader match, and the match requires a \
                      named SoC. No Ingenic SoC is pinned against hardware yet, so no SoC name can \
-                     arm the gate. Pinning one requires reading a bootstrapped board's identity \
-                     on the bench. Reading with dump, verify, and partitions works in the meantime"
+                     arm the gate. Pinning one requires reading a board's identity from its boot \
+                     ROM on the bench, with chipver. Reading with dump, verify, and partitions \
+                     works in the meantime"
                         .to_string(),
                 ),
                 // A named SoC is a pinned one by construction, and no Ingenic part
                 // is. So this is a Rockchip name aimed at a DFU board, and the gate
-                // settles it against the device's own answer rather than here: a
-                // DFU board answers the chip-version query with no bytes, which
-                // matches no pinned reply.
+                // settles it against the device's own answer rather than here. A
+                // DFU board answers the chip-version query with the identity its
+                // boot ROM gave before the bootstrap, where a front-end carried it,
+                // and with no bytes otherwise. Neither matches a Rockchip reply.
                 Some(_) => None,
             },
         },

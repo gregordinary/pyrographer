@@ -3984,10 +3984,26 @@ fn ingenic_bootstrap_form(app: &mut App, ui: &mut egui::Ui) {
             )
         })
         .explain(
-            "Where the SPL loads and runs. The default, 0x80001800, is thingino-dfu's \
-             family-wide spl_addr, which every XBurst SoC shares. Change it if your build links \
-             the SPL elsewhere.",
+            "Where the SPL loads. The default, 0x80001000, is where thingino-dfu loads every \
+             XBurst part's SPL. Change it if your build links the SPL elsewhere.",
         );
+    // Where stage1 starts, worked out from the file the way the bootstrap will. A
+    // stage1 built to boot from flash starts with a 2 KiB header, and started at
+    // its first byte the board runs the header as code.
+    if let Some(stage1) = &app.ingenic.stage1
+        && let Ok(load) = crate::app::parse_load_address(app.ingenic.stage1_addr.trim())
+    {
+        let entry = pyrographer_core::bootstrap::ingenic::stage1_entry(&stage1.bytes, load);
+        column.under(ui, |ui| {
+            if entry == load {
+                ui.weak(format!("Starts at 0x{entry:08x}, where it loads."));
+            } else {
+                ui.weak(format!(
+                    "Starts at 0x{entry:08x}, past the flash boot header it begins with."
+                ));
+            }
+        });
+    }
 
     ingenic_stage_row(
         app,
@@ -4007,9 +4023,9 @@ fn ingenic_bootstrap_form(app: &mut App, ui: &mut egui::Ui) {
             )
         })
         .explain(
-            "Where U-Boot loads and runs in DRAM. The default, 0x80100000, is thingino-dfu's \
-             family-wide uboot_addr (DRAM base + 1 MiB). Change it if your build links U-Boot \
-             elsewhere.",
+            "Where U-Boot loads and runs in DRAM. The default, 0x80100000, is where \
+             thingino-dfu loads U-Boot on every XBurst part (DRAM base + 1 MiB). Change it if \
+             your build links U-Boot elsewhere.",
         );
 
     column
@@ -4022,7 +4038,8 @@ fn ingenic_bootstrap_form(app: &mut App, ui: &mut egui::Ui) {
         })
         .explain(
             "How long to wait after stage1 for the memory controller to bring up DRAM, before \
-             stage2 is loaded into it, in milliseconds. The community value is around 2000 ms.",
+             stage2 is loaded into it, in milliseconds. thingino-dfu waits 1000 ms, and the \
+             default waits twice that.",
         );
 
     let has_stage1 = app.ingenic.stage1.is_some();
@@ -4089,7 +4106,7 @@ fn ingenic_stage_row(
 /// upload that ends in a re-enumeration as a DFU gadget.
 fn ingenic_bootstrap_panel(
     app: &App,
-    job: &crate::state::BootstrapJob<pyrographer_core::codec::ingenic_boot::CpuInfo>,
+    job: &crate::state::BootstrapJob<pyrographer_core::codec::ingenic_boot::BootRomIdentity>,
     ui: &mut egui::Ui,
 ) {
     progress_panel(
@@ -5712,21 +5729,39 @@ fn success(report: &Report, ui: &mut egui::Ui) {
                  list. The mass-storage gadget brings its flash up under Disks.",
             );
         }
-        Report::IngenicBootstrapped(cpu) => {
+        Report::IngenicBootstrapped(identity) => {
             ui.strong("Bootstrapped to DFU.");
-            // The SoC magic, shown raw. This is the bench artifact: it is the one
-            // point in the flow the identity is readable, and pinning it into the
-            // `soc` module is what later lets a write stop refusing -- so it is
-            // printed, not interpreted, the way `chipver` is.
+            // What the boot ROM said, shown raw. This is the bench artifact: it is
+            // the one point in the flow the identity is readable, and pinning its
+            // gate bytes into the `soc` module is what later lets a write stop
+            // refusing -- so the bytes come first, and the community's reading of
+            // them is a label beside them.
             ui.horizontal(|ui| {
                 ui.label("The boot ROM reported CPU info");
-                ui.monospace(hex(&cpu.magic));
-                ui.monospace(format!("\"{}\"", cpu.text()));
+                ui.monospace(hex(&identity.cpu.magic));
+                ui.monospace(format!("\"{}\"", identity.cpu.text()));
+            });
+            match (identity.family_name(), identity.grade()) {
+                (_, Some(grade)) => {
+                    ui.label(format!("It reads as a {grade} in the community's tables."));
+                }
+                (Some(family), None) => {
+                    ui.label(format!("It reads as a {family} in the community's tables."));
+                }
+                (None, None) if identity.soc_id.is_none() => {
+                    ui.label("The boot ROM did not answer the read of its SoC ID register.");
+                }
+                (None, None) => {}
+            }
+            ui.horizontal(|ui| {
+                ui.label("Gate bytes");
+                ui.monospace(hex(&identity.gate_bytes()));
             });
             ui.weak(
                 "Record those bytes. A write to this board is refused until they are pinned \
-                 into the SoC gate. The board re-enumerates as a DFU gadget. When it reappears \
-                 in the device list, select it.",
+                 into the SoC gate. The board re-enumerates as a DFU gadget on the same port. \
+                 When it reappears in the device list, select it, and a write to it is compared \
+                 against what the boot ROM said.",
             );
             // **A tab is not handed the board back.** A browser grants USB
             // permission per device, and the DFU gadget is a different device --
@@ -7789,7 +7824,8 @@ mod tests {
         let cpu = pyrographer_core::codec::ingenic_boot::CpuInfo {
             magic: *b"T31\0\0\0\0\0",
         };
-        let words = drawn_report(&Report::IngenicBootstrapped(cpu));
+        let identity = pyrographer_core::codec::ingenic_boot::BootRomIdentity::from_cpu(cpu);
+        let words = drawn_report(&Report::IngenicBootstrapped(identity));
 
         assert!(
             words.contains("54 33 31"),
@@ -7951,6 +7987,7 @@ mod tests {
             mode: Mode::Loader,
             bus_id: "003".to_string(),
             device_address: address,
+            port_chain: Vec::new(),
         }
     }
 
@@ -10833,6 +10870,7 @@ mod tests {
             mode: Mode::Fastboot,
             bus_id: "003".to_string(),
             device_address: 14,
+            port_chain: Vec::new(),
         };
         fastboot.session.devices_seen(vec![phone.clone()], 0.0);
         fastboot.session.select_target(phone.clone(), phone);
@@ -10849,6 +10887,7 @@ mod tests {
             mode: Mode::Adb,
             bus_id: "003".to_string(),
             device_address: 15,
+            port_chain: Vec::new(),
         };
         sideload.session.devices_seen(vec![recovery.clone()], 0.0);
         sideload.session.select_target(recovery.clone(), recovery);
@@ -11650,6 +11689,7 @@ mod tests {
             mode: Mode::Fastboot,
             bus_id: "003".to_string(),
             device_address: 21,
+            port_chain: Vec::new(),
         };
         app.session.devices_seen(vec![phone.clone()], 0.0);
         app.session.select_target(phone.clone(), phone);
@@ -11727,6 +11767,7 @@ mod tests {
             mode: Mode::Fastboot,
             bus_id: "003".to_string(),
             device_address: 21,
+            port_chain: Vec::new(),
         };
         app.session.devices_seen(vec![phone.clone()], 0.0);
         app.session.select_target(phone.clone(), phone.clone());
@@ -11782,6 +11823,7 @@ mod tests {
             mode: Mode::Adb,
             bus_id: "003".to_string(),
             device_address: 22,
+            port_chain: Vec::new(),
         };
         app.session.devices_seen(vec![phone.clone()], 0.0);
         app.session.select_target(phone.clone(), phone.clone());
@@ -11847,6 +11889,7 @@ mod tests {
             mode: Mode::Fastboot,
             bus_id: "003".to_string(),
             device_address: 24,
+            port_chain: Vec::new(),
         };
         app.session.devices_seen(vec![phone.clone()], 0.0);
         app.session.select_target(phone.clone(), phone.clone());

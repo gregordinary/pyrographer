@@ -9,6 +9,7 @@ use crate::block::BlockAgent;
 use crate::codec::bot::{self, CswStatus, Direction};
 use crate::codec::dfu::{self, Functional, GetStatus, State};
 use crate::codec::dfu_alt::{self, AltSetting};
+use crate::codec::ingenic_boot::BootRomIdentity;
 use crate::codec::rockusb::{self, Opcode, ResetMode};
 use crate::transport::{Control, Transport};
 use crate::{Error, Result};
@@ -906,6 +907,13 @@ impl<T: Transport> RockusbAgent<T> {
 /// An Ingenic DFU loader adds two alt-settings that are commands rather than
 /// regions, `erase` and `reboot` ([`AltSetting::is_command`]). The agent reads and
 /// writes neither, and the partition table lists neither.
+///
+/// # The board's identity
+///
+/// A DFU gadget can be asked nothing about the chip. The boot ROM was asked before
+/// the bootstrap, and a front-end that ran the bootstrap hands that answer to the
+/// agent with [`carry_identity`](Self::carry_identity). The wrong-loader gate then
+/// compares it, as it compares a Rockchip loader's chip-version reply.
 pub struct DfuAgent<T: Transport> {
     transport: T,
     /// The DFU interface number, carried in `wIndex` on every request.
@@ -940,6 +948,9 @@ pub struct DfuAgent<T: Transport> {
     /// device synchronized. A transport failure leaves it set, and the agent
     /// finished. See the type docs.
     desynchronized: bool,
+    /// What the board's boot ROM said about the chip before the bootstrap, where a
+    /// front-end carried it here. `None` otherwise.
+    identity: Option<BootRomIdentity>,
 }
 
 /// Where a DFU sequential read has reached.
@@ -1012,7 +1023,24 @@ impl<T: Transport> DfuAgent<T> {
             read_cursor: None,
             write_cursor: None,
             desynchronized: false,
+            identity: None,
         }
+    }
+
+    /// Hand the agent what the board's boot ROM said about the chip before the
+    /// bootstrap.
+    ///
+    /// A front-end calls this only for the gadget the bootstrap it ran brought up,
+    /// on the port the boot ROM was on
+    /// ([`CarriedIdentity`](crate::bootstrap::ingenic::CarriedIdentity)). The
+    /// wrong-loader gate compares it from then on.
+    pub fn carry_identity(&mut self, identity: BootRomIdentity) {
+        self.identity = Some(identity);
+    }
+
+    /// The identity carried to this agent, if any.
+    pub fn identity(&self) -> Option<&BootRomIdentity> {
+        self.identity.as_ref()
     }
 
     /// The device's DFU functional descriptor: its transfer size and capability bits.
@@ -1827,20 +1855,27 @@ impl<T: Transport> FlashAgent<T> {
     /// reply, and the armed gate checks the same raw reply. An RK3576's reply is
     /// pinned in [`soc`](crate::soc).
     ///
-    /// A DFU board and a block device have no loader to ask, and return no bytes.
+    /// A DFU board answers with the gate bytes of what its boot ROM said before the
+    /// bootstrap, where a front-end carried that to it
+    /// ([`DfuAgent::carry_identity`]). Otherwise it answers no bytes. A block device
+    /// has no loader to ask, and returns no bytes.
     pub async fn chip_version(&mut self) -> Result<Vec<u8>> {
         match self {
             FlashAgent::Rockusb(agent) => agent.chip_version().await,
-            // A DFU board has no chip-version query: DFU has no such command, and
-            // the SoC identity was read once during bootstrap (VR_GET_CPU_INFO) on
-            // a device that has since re-enumerated. So it answers with **no
-            // bytes**, which is honest -- there is nothing to ask -- and keeps the
-            // write path uniform: a plan is built and rendered like any other, and
-            // an empty reply matches no pinned SoC, so the wrong-loader gate refuses
-            // it exactly as it refuses a stranger. DFU writes stay refused at the
-            // gate (no Ingenic SoC is pinned), and this is never the thing that
-            // refuses them.
-            FlashAgent::Dfu(_) => Ok(Vec::new()),
+            // A DFU board has no chip-version query: DFU has no such command. The
+            // boot ROM was asked before the bootstrap, on a device that has since
+            // re-enumerated, and the front-end that ran the bootstrap carried that
+            // answer here. Its gate bytes stand where a loader's reply would.
+            //
+            // Without one it answers **no bytes**, which is honest -- there is
+            // nothing to ask -- and keeps the write path uniform: a plan is built
+            // and rendered like any other, and an empty reply matches no pinned
+            // SoC, so the wrong-loader gate refuses it exactly as it refuses a
+            // stranger.
+            FlashAgent::Dfu(agent) => Ok(agent
+                .identity()
+                .map(BootRomIdentity::gate_bytes)
+                .unwrap_or_default()),
             // There is no loader. A block device is not a board running a
             // program that might be for the wrong SoC -- it is storage the host
             // is already addressing, and the question the wrong-loader gate asks
@@ -3937,5 +3972,23 @@ mod tests {
             let write = pollster::block_on(agent.write(lba, &buf)).expect_err("a command");
             assert!(matches!(write, Error::InvalidRequest(_)), "{write:?}");
         }
+    }
+
+    /// The identity the boot ROM gave before the bootstrap stands where a loader's
+    /// chip-version reply would, once a front-end carries it to the agent.
+    #[test]
+    fn a_carried_identity_stands_where_a_loaders_reply_would() {
+        let identity = crate::codec::ingenic_boot::BootRomIdentity {
+            cpu: crate::codec::ingenic_boot::CpuInfo::parse(b"T31V\0\0\0\0").unwrap(),
+            soc_id: Some(0x0003_1000),
+            efuse: Some(vec![0; crate::codec::ingenic_boot::EFUSE_WINDOW_LEN]),
+        };
+        let mut agent = dfu_flash_agent(vec![alt(0, "flash", None)], vec![]);
+        let FlashAgent::Dfu(dfu) = &mut agent else {
+            unreachable!("built a DFU agent")
+        };
+        dfu.carry_identity(identity.clone());
+        let reply = pollster::block_on(agent.chip_version()).expect("no device read");
+        assert_eq!(reply, identity.gate_bytes());
     }
 }

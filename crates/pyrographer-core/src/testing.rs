@@ -1,4 +1,4 @@
-//! Scripting a Rockchip or Ingenic DFU device, for the tests in this crate's
+//! Scripting a Rockchip device or an Ingenic board, for the tests in this crate's
 //! modules and for the crates that depend on this one.
 //!
 //! [`ScriptedTransport`](crate::transport::testing::ScriptedTransport) asserts the
@@ -22,10 +22,12 @@
 //! it. They write every offset as a number of their own, not the codecs' constants.
 //! A codec that read a field from the wrong place therefore fails against them.
 
+use crate::bootstrap::ingenic::IngenicLoader;
 use crate::codec::bot::{self, Direction};
 use crate::codec::contents::PROBE_LEN;
 use crate::codec::crc::crc32_rockchip;
 use crate::codec::dfu::{self, Functional};
+use crate::codec::ingenic_boot::{self, BootRomIdentity};
 use crate::codec::rc4::{MASKROM_RC4_KEY, rc4};
 use crate::codec::rockusb::{self, Opcode};
 use crate::codec::sha256::sha256;
@@ -121,6 +123,75 @@ pub fn dfu_set_interface(interface: u16, alt: u16) -> Step {
         index: interface,
         data: Vec::new(),
     }
+}
+
+/// The conversation a faithful Ingenic bootstrap of `loader` makes with a boot ROM
+/// that answers as `identity` says.
+///
+/// The boot ROM answers `VR_GET_CPU_INFO` with the identity's magic. Where the
+/// identity holds a SoC ID and an eFuse window, it answers both memory reads with
+/// them. Where it holds no SoC ID, the first memory read times out and no second is
+/// asked. Then each stage goes out padded to whole 32-byte lines, stage1 starts,
+/// and stage2 is preceded by the cache flush. The exact bytes are the ones core's
+/// own driver test pins.
+pub fn ingenic_bootstrap_steps(loader: &IngenicLoader, identity: &BootRomIdentity) -> Vec<Step> {
+    let control = |setup: ingenic_boot::Setup| Step::ExpectControlOut {
+        request_type: setup.request_type,
+        request: setup.request,
+        value: setup.value,
+        index: setup.index,
+        data: Vec::new(),
+    };
+    let info = ingenic_boot::get_cpu_info();
+    let mut steps = vec![Step::ExpectControlIn {
+        request_type: info.request_type,
+        request: info.request,
+        value: info.value,
+        index: info.index,
+        length: info.length,
+        reply: identity.cpu.magic.to_vec(),
+    }];
+    steps.push(control(ingenic_boot::set_data_address(
+        ingenic_boot::SOC_ID_ADDRESS,
+    )));
+    steps.push(control(ingenic_boot::set_data_length(4)));
+    match identity.soc_id {
+        Some(id) => {
+            steps.push(Step::Reply(id.to_le_bytes().to_vec()));
+            steps.push(control(ingenic_boot::set_data_address(
+                ingenic_boot::EFUSE_WINDOW_ADDRESS,
+            )));
+            steps.push(control(ingenic_boot::set_data_length(
+                ingenic_boot::EFUSE_WINDOW_LEN as u32,
+            )));
+            steps.push(match &identity.efuse {
+                Some(window) => Step::Reply(window.clone()),
+                None => Step::Timeout,
+            });
+        }
+        None => steps.push(Step::Timeout),
+    }
+
+    let stages = std::iter::once((&loader.stage1, false))
+        .chain(loader.stage2.as_ref().map(|stage| (stage, true)));
+    for (stage, into_uboot) in stages {
+        let mut payload = stage.data.clone();
+        payload.resize(ingenic_boot::padded_len(stage.data.len()), 0);
+        steps.push(control(ingenic_boot::set_data_address(stage.load_address)));
+        steps.push(control(ingenic_boot::set_data_length(payload.len() as u32)));
+        steps.extend(
+            payload
+                .chunks(crate::bootstrap::ingenic::BULK_CHUNK)
+                .map(|chunk| Step::ExpectWrite(chunk.to_vec())),
+        );
+        if into_uboot {
+            steps.push(control(ingenic_boot::flush_caches()));
+            steps.push(control(ingenic_boot::program_start2(stage.entry_address)));
+        } else {
+            steps.push(control(ingenic_boot::program_start1(stage.entry_address)));
+        }
+    }
+    steps
 }
 
 /// A DFU functional descriptor for a scripted device, with the capability bits

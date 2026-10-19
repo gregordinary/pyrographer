@@ -183,15 +183,21 @@ upload is the only thing a boot ROM can do. It is the window's counterpart of th
 | Field | What it holds |
 |---|---|
 | Stage 1 | The DRAM-init SPL, which is required |
-| Stage 1 address | Where the SPL loads and runs |
+| Stage 1 address | Where the SPL loads. The window shows where it starts under the field. |
 | Stage 2 | The DFU-capable U-Boot. Without it, the board only initializes DRAM and does not re-enumerate. |
 | Stage 2 address | Where U-Boot loads and runs in DRAM |
-| DRAM settle | The wait in milliseconds after stage 1 for DRAM to come up. The community value is around 2000 ms. |
+| DRAM settle | The wait in milliseconds after stage 1 for DRAM to come up. The default is 2000 ms, and thingino's own tool waits 1000 ms. |
 
-The load addresses default to thingino-dfu's family-wide values, `0x80001800` for the SPL and
-`0x80100000` for U-Boot. If your build links its stages elsewhere, change them. *Bootstrap...*
-runs the upload as a job. On success, the board re-enumerates as a DFU device, and its flash is
-reachable as named alt-settings.
+The load addresses default to thingino-dfu's family-wide values, `0x80001000` for the SPL and
+`0x80100000` for U-Boot. If your build links its stages elsewhere, change them. A stage 1 built to
+boot from flash starts with a 2 KiB boot header, and starts after it. *Bootstrap...* runs the
+upload as a job. On success, the board re-enumerates as a DFU device, and its flash is reachable
+as named alt-settings.
+
+The report shows what the boot ROM said about the chip before the upload. The window holds that
+answer for the DFU device that comes up on the same USB port. A write to that device compares it
+at the wrong-loader gate. The window drops the answer when that device leaves the bus, when
+another bootstrap starts, or when no DFU device appears within a minute.
 
 This flow is `[UNVERIFIED]` against hardware.
 
@@ -718,7 +724,9 @@ pick the port again, as you do for a write.
 
 The Ingenic bootstrap runs in the web flasher too, with one extra step. After the bootstrap, choose
 the board again in the browser's chooser, as you did for the boot ROM. A browser grants permission
-per device, and the DFU gadget your board comes back as is a different device. Ingenic puts the mode
-in the product ID, so the gadget enumerates at `4d44`, apart from the boot ROM's own product ID. The
-permission you granted the boot ROM does not carry over, so the DFU device does not appear in the
-list until you choose it.
+per device. The DFU gadget your board comes back as is a different device, with its own product
+ID. The permission you granted the boot ROM does not carry over, so the DFU device does not appear
+in the list until you choose it.
+
+A browser names no USB port, so the tab cannot tie the DFU device to the boot ROM's answer. A
+write to it is refused at the gate.

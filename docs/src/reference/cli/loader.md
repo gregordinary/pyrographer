@@ -20,7 +20,10 @@ Flash size:   58.24 GiB (122142720 sectors of 512 bytes)
 
 ## Reading the chip version
 
-`chipver` asks the running loader which SoC it is on, and prints the reply as received:
+`chipver` asks the running loader which SoC it is on, and prints the reply as received. On a
+board in its Ingenic boot ROM, `chipver` asks the boot ROM instead, as
+[Asking an Ingenic boot ROM which chip it is](bootstrapping.md#asking-an-ingenic-boot-rom-which-chip-it-is)
+describes.
 
 ```sh
 pyrographer chipver
