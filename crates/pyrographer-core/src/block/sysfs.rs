@@ -198,6 +198,46 @@ pub trait Topology {
     /// Whether this device exists at all, so a walk over a stale name stops
     /// rather than inventing a disk.
     fn exists(&self, name: &str) -> bool;
+
+    /// The card an eMMC hardware partition belongs to, named by the card's user
+    /// area: `mmcblk0` for `mmcblk0boot0`.
+    ///
+    /// The default reads the kernel's own name, as [`emmc_hardware_parent`] does.
+    /// The kernel names these devices one way on every machine, so there is nothing
+    /// for an implementation to look up.
+    fn hardware_parent(&self, name: &str) -> Option<String> {
+        emmc_hardware_parent(name).map(|(card, _)| card)
+    }
+}
+
+/// The card an eMMC hardware partition belongs to, and which area of it the
+/// device is. `None` for every other device.
+///
+/// An eMMC has more than the user area that a partition table divides. Its two
+/// boot partitions, its general-purpose partitions and its replay-protected block
+/// are separate areas of the same card. Linux gives each one a disk of its own:
+/// `mmcblk0boot0`, `mmcblk0boot1`, `mmcblk0gp1` and `mmcblk0rpmb` beside
+/// `mmcblk0`. **\[DOC\]** Linux's `mmc-dev-parts` documentation.
+///
+/// None of them is a partition of `mmcblk0` in the kernel's sense, and none has a
+/// `slaves/` directory. Only the name ties them to the card. The answer is the
+/// user area's name, `mmcblk0`, and the area's own name.
+pub fn emmc_hardware_parent(name: &str) -> Option<(String, &str)> {
+    let rest = name.strip_prefix("mmcblk")?;
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let (number, area) = rest.split_at(digits);
+    let numbered = |prefix: &str| {
+        area.strip_prefix(prefix)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if area == "rpmb" || numbered("boot") || numbered("gp") {
+        Some((format!("mmcblk{number}"), area))
+    } else {
+        None
+    }
 }
 
 /// What a walk down a device stack reached.
@@ -269,6 +309,18 @@ pub fn physical_disks_under<T: Topology + ?Sized>(tree: &T, device: &str) -> Rea
             return;
         }
 
+        // An eMMC hardware partition is an area of the card its user area names,
+        // and the walk goes on from there. To the block layer `mmcblk0boot0` is a
+        // disk of its own. Ending the walk at it would leave the boot partition of
+        // this machine's own eMMC writable while the user area beside it is
+        // refused, and that boot partition holds the bootloader the machine starts
+        // from. A card that does not exist leaves the walk unresolved, as any stale
+        // name does.
+        if let Some(card) = tree.hardware_parent(name) {
+            walk(tree, &card, out, seen);
+            return;
+        }
+
         // A partition resolves to the disk that carries it -- and if it cannot,
         // that is recorded rather than papered over. Reporting the partition as
         // a disk of its own would leave the real disk unrefused.
@@ -308,7 +360,9 @@ fn push_unique(list: &mut Vec<String>, name: &str) {
 ///
 /// It also catches devices outside the root's own stack that share its hardware.
 /// A swap volume on another partition of the system disk is one, and an EFI system
-/// partition is another. A raw write to any of them lands on a disk the machine needs.
+/// partition is another. The boot partitions of a system eMMC are a third, and the
+/// walk reaches them through [`Topology::hardware_parent`]. A raw write to any of
+/// them lands on a disk the machine needs.
 ///
 /// **An incomplete walk answers `true`.** A topology that could not be established
 /// is one in which nothing can be shown to be safe. The rule's only failure mode is
@@ -581,6 +635,104 @@ mod tests {
                 "{layer} rests on the system disk and must be refused"
             );
         }
+    }
+
+    /// A board booted from its eMMC: `/` on the second partition of `mmcblk0`, and
+    /// the card's boot partitions beside it, with an SD card at `mmcblk1`.
+    fn emmc_booted() -> Described {
+        Described {
+            slaves: BTreeMap::new(),
+            partitions: [
+                ("mmcblk0p2".to_string(), "mmcblk0".to_string()),
+                ("mmcblk1p1".to_string(), "mmcblk1".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            present: [
+                "mmcblk0",
+                "mmcblk0p2",
+                "mmcblk0boot0",
+                "mmcblk0boot1",
+                "mmcblk0rpmb",
+                "mmcblk1",
+                "mmcblk1p1",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        }
+    }
+
+    /// The kernel's names for an eMMC's hardware partitions resolve to the card,
+    /// and every other name is left alone. `mmcblk0p1` is a partition of the user
+    /// area, which the partition rule handles. `mmcblk0boot` with no number is no
+    /// device the kernel makes.
+    #[test]
+    fn an_emmc_hardware_partition_is_named_for_its_card() {
+        assert_eq!(
+            emmc_hardware_parent("mmcblk0boot0"),
+            Some(("mmcblk0".to_string(), "boot0"))
+        );
+        assert_eq!(
+            emmc_hardware_parent("mmcblk12boot1"),
+            Some(("mmcblk12".to_string(), "boot1"))
+        );
+        assert_eq!(
+            emmc_hardware_parent("mmcblk0gp3"),
+            Some(("mmcblk0".to_string(), "gp3"))
+        );
+        assert_eq!(
+            emmc_hardware_parent("mmcblk2rpmb"),
+            Some(("mmcblk2".to_string(), "rpmb"))
+        );
+        for other in [
+            "mmcblk0",
+            "mmcblk0p1",
+            "mmcblk0boot",
+            "mmcblkboot0",
+            "mmcblk0gp",
+            "sda",
+            "nvme0n1",
+        ] {
+            assert_eq!(emmc_hardware_parent(other), None, "{other}");
+        }
+    }
+
+    /// The boot partitions of the eMMC a machine runs from are refused with it.
+    /// They are separate disks to the block layer, and the first holds the
+    /// bootloader the machine starts from. The SD card beside it is not refused.
+    #[test]
+    fn the_boot_partitions_of_a_system_emmc_are_refused_with_it() {
+        let tree = emmc_booted();
+        let system = vec!["mmcblk0".to_string()];
+        for area in ["mmcblk0boot0", "mmcblk0boot1", "mmcblk0rpmb"] {
+            assert_eq!(
+                physical_disks_under(&tree, area).disks,
+                vec!["mmcblk0".to_string()],
+                "{area}"
+            );
+            assert!(
+                rests_on_any(&tree, area, &system),
+                "{area} is on the system eMMC and must be refused"
+            );
+        }
+        assert!(!rests_on_any(&tree, "mmcblk1", &system));
+        assert!(!rests_on_any(&tree, "mmcblk1p1", &system));
+    }
+
+    /// A hardware partition whose card is not there leaves the walk unresolved,
+    /// which refuses it. It is never reported as a disk of its own.
+    #[test]
+    fn a_hardware_partition_with_no_card_is_unresolved() {
+        let tree = Described {
+            slaves: BTreeMap::new(),
+            partitions: BTreeMap::new(),
+            present: vec!["mmcblk3boot0".to_string()],
+        };
+        let reached = physical_disks_under(&tree, "mmcblk3boot0");
+        assert!(reached.disks.is_empty(), "{:?}", reached.disks);
+        assert_eq!(reached.unresolved, vec!["mmcblk3".to_string()]);
+        assert!(rests_on_any(&tree, "mmcblk3boot0", &[]));
     }
 
     /// A device on unrelated hardware is not refused. A rule that refused it would

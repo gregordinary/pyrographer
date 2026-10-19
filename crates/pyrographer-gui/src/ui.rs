@@ -1672,6 +1672,12 @@ fn disk_label_note(disk: &BlockDevice, ui: &mut egui::Ui) {
     } else if let Some(model) = &disk.model {
         ui.weak(model);
     }
+    if let Some((card, area)) = disk.emmc_area() {
+        ui.weak(format!("{area} of {card}")).explain(
+            "An area of an eMMC, which the kernel lists as a disk of its own beside the card's \
+             user area.",
+        );
+    }
     if disk.read_only {
         ui.weak("read-only");
     }
@@ -1844,6 +1850,9 @@ fn disk_label(disk: &BlockDevice, ui: &mut egui::Ui) {
     ui.label(disk.bus.name());
     if let Some(model) = &disk.model {
         ui.weak(model);
+    }
+    if let Some((card, area)) = disk.emmc_area() {
+        ui.weak(format!("{area} of {card}"));
     }
     if disk.carries_running_system {
         ui.colored_label(ui.visuals().error_fg_color, "running system");

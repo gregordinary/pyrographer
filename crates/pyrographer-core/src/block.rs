@@ -93,6 +93,16 @@ impl BlockDevice {
     pub fn is_mounted(&self) -> bool {
         !self.mounts.is_empty()
     }
+
+    /// The eMMC this device is a hardware partition of, and which area it is:
+    /// `("mmcblk0", "boot0")` for `mmcblk0boot0`. `None` for every other device.
+    ///
+    /// A listing names the card beside the area, because `mmcblk0boot0` and
+    /// `mmcblk0` are the same chip. A person choosing between them is choosing
+    /// between areas of it. [`sysfs::emmc_hardware_parent`] reads the kernel's name.
+    pub fn emmc_area(&self) -> Option<(String, &str)> {
+        sysfs::emmc_hardware_parent(&self.name)
+    }
 }
 
 /// What a caller intends to do with a block device, decided at the open.
@@ -375,6 +385,19 @@ pub fn write_refusal(device: &BlockDevice) -> Option<String> {
         ));
     }
     if device.read_only {
+        // An eMMC boot partition is read-only because the kernel keeps it so
+        // (`force_ro`), not because the medium is. Lifting that protection is an
+        // override, and pyrographer has none to offer.
+        if let Some((card, area)) = device.emmc_area()
+            && area.starts_with("boot")
+        {
+            return Some(format!(
+                "`{}` is the {area} partition of the eMMC `{card}`, and the kernel keeps eMMC \
+                 boot partitions read-only (`force_ro`). pyrographer does not lift that \
+                 protection",
+                device.name
+            ));
+        }
         return Some(format!(
             "`{}` is marked read-only by the kernel, so it cannot be written",
             device.name
@@ -1072,6 +1095,25 @@ mod tests {
         let mut device = a_device();
         device.read_only = true;
         assert!(write_refusal(&device).is_some());
+    }
+
+    /// An eMMC boot partition is read-only because the kernel keeps it so, and the
+    /// refusal says that, rather than calling the medium read-only. It names the
+    /// card the partition belongs to.
+    #[test]
+    fn an_emmc_boot_partition_is_refused_in_the_words_of_its_protection() {
+        let mut device = a_device();
+        device.name = "mmcblk1boot0".to_string();
+        device.node = "/dev/mmcblk1boot0".to_string();
+        device.read_only = true;
+        assert_eq!(device.emmc_area(), Some(("mmcblk1".to_string(), "boot0")));
+        let why = write_refusal(&device).expect("it refuses");
+        assert!(
+            why.contains("boot0 partition of the eMMC `mmcblk1`"),
+            "{why}"
+        );
+        assert!(why.contains("force_ro"), "{why}");
+        assert!(why.contains("does not lift"), "{why}");
     }
 
     /// A mount is reported, not refused here. The kernel settles it at the open

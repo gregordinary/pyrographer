@@ -4848,14 +4848,21 @@ fn block_lines(devices: &[BlockDevice]) -> String {
                 None if device.is_mounted() => "  [mounted]",
                 None => "",
             };
+            // An eMMC's boot and replay-protected areas are disks of their own to
+            // the kernel, and the same chip as the user area beside them.
+            let area = device
+                .emmc_area()
+                .map(|(card, area)| format!("  [{area} of {card}]"))
+                .unwrap_or_default();
             // Trimmed, because the bus column is padded for the note that
             // follows it and a device with no note would otherwise carry the
             // padding to the end of the line.
             format!(
-                "  {:<14} {:>10}  {:<8}{}",
+                "  {:<14} {:>10}  {:<8}{}{}",
                 device.node,
                 human_bytes(device.bytes),
                 device.bus.name(),
+                area,
                 refusal
             )
             .trim_end()
@@ -6111,6 +6118,19 @@ mod tests {
             second.contains("[refused: running system]"),
             "the one that would destroy the machine: {second}"
         );
+    }
+
+    /// An eMMC boot partition is named as the area of the card it is, beside why
+    /// it takes no write.
+    #[test]
+    fn the_block_listing_names_an_emmc_area_by_its_card() {
+        let mut boot = a_card();
+        boot.name = "mmcblk0boot0".to_string();
+        boot.node = "/dev/mmcblk0boot0".to_string();
+        boot.read_only = true;
+        let line = block_lines(&[boot]);
+        assert!(line.contains("[boot0 of mmcblk0]"), "{line}");
+        assert!(line.contains("[read-only: no write]"), "{line}");
     }
 
     /// The board `a_device` returns, as the thing a verb acts on.

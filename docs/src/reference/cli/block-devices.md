@@ -93,6 +93,12 @@ Removable media is not part of the running system. The exclusive open refuses a 
 `/media/you/BOOT`, and names a remedy. The running-system refusal has neither a remedy nor an
 override.
 
+An eMMC's boot partitions are refused with it. Linux lists an eMMC's boot partitions and its
+replay-protected block as disks of their own, such as `mmcblk0boot0` beside `mmcblk0`. On a
+machine that runs from that eMMC, the first boot partition holds the bootloader the machine
+starts from. `list --blocks` names each one by its card, as `[boot0 of mmcblk0]`. The kernel keeps
+eMMC boot partitions read-only, and pyrographer does not lift that protection.
+
 ## Write-protected cards
 
 pyrographer opens a card with its lock switch on for reading. The read verbs work on it, and a
