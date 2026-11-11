@@ -1273,7 +1273,6 @@ mod tests {
         FlashInfo {
             size_bytes: 122_142_720 * 512,
             sector_size: 512,
-            medium: None,
             chip_id: None,
         }
     }

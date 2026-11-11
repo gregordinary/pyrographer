@@ -109,6 +109,7 @@ This will overwrite 168.00 MiB of flash on 2207:350b.
   byte range   0 through 176160767
   touches                       311296 of its 59965440 sectors
   flash        28.91 GiB (60620800 sectors of 512 bytes)
+  medium       eMMC, the medium the loader is addressing
   loader says  38 38 35 33 ff ff ff ff ff ff ff ff ff ff ff ff  "8853............"
   named SoC    rk3588: the loader's answer matches
 
@@ -117,9 +118,10 @@ Nothing here can be undone.
 Dry run: nothing was written.
 ```
 
-Check two lines. The `named SoC` line says the loader's answer matches the SoC you named. The
+Check three lines. The `named SoC` line says the loader's answer matches the SoC you named. The
 `touches` line names what the write lands in. Here it is the one partition the eMMC held before,
-which had no name.
+which had no name. The `medium` line is the loader's answer to which storage medium the sectors
+are on, the eMMC on this board.
 
 ## Writing the image
 

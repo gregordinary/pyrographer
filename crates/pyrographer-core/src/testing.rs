@@ -539,8 +539,47 @@ pub fn scripted_chip_version_of(tag: u32, reply: &[u8]) -> Vec<Step> {
     ]
 }
 
-/// Everything a write plan asks a device: the geometry, the loader naming its SoC,
-/// and the partition table.
+/// The storage-medium question every plan asks after the chip version, answered
+/// as the NanoPi R6S's usbplug answered it: `02 00 00 00`, eMMC.
+pub fn scripted_storage_medium(tag: u32) -> Vec<Step> {
+    scripted_storage_medium_of(tag, &[0x02, 0, 0, 0])
+}
+
+/// The same question, answered with `reply`.
+pub fn scripted_storage_medium_of(tag: u32, reply: &[u8]) -> Vec<Step> {
+    vec![
+        cbw(
+            tag,
+            rockusb::STORAGE_MEDIA_LEN as u32,
+            Direction::In,
+            Opcode::GetStorageMedia,
+            0,
+            0,
+        ),
+        Step::Reply(reply.to_vec()),
+        csw_passed(tag),
+    ]
+}
+
+/// The same question, refused by the loader with a failed status. The agent stays
+/// in step, and the plan goes ahead without the answer.
+pub fn scripted_storage_medium_refused(tag: u32) -> Vec<Step> {
+    vec![
+        cbw(
+            tag,
+            rockusb::STORAGE_MEDIA_LEN as u32,
+            Direction::In,
+            Opcode::GetStorageMedia,
+            0,
+            0,
+        ),
+        Step::Reply(vec![0; rockusb::STORAGE_MEDIA_LEN]),
+        csw_failed(tag),
+    ]
+}
+
+/// Everything a write plan asks a device: the geometry, the loader naming its SoC
+/// and its storage medium, and the partition table.
 ///
 /// Every one of them is a read, because the dry run sends nothing that changes the
 /// device. If a plan issued a write, the scripted transport would catch it.
@@ -550,7 +589,8 @@ pub fn scripted_chip_version_of(tag: u32, reply: &[u8]) -> Vec<Step> {
 pub fn scripted_plan(tag: u32) -> Vec<Step> {
     let mut steps = scripted_info(tag); // tag, tag + 1
     steps.extend(scripted_chip_version(tag + 2)); // tag + 2
-    steps.extend(scripted_no_table(tag + 3)); // tag + 3 .. tag + 12
+    steps.extend(scripted_storage_medium(tag + 3)); // tag + 3
+    steps.extend(scripted_no_table(tag + 4)); // tag + 4 .. tag + 13
     steps
 }
 
@@ -560,7 +600,8 @@ pub fn scripted_plan(tag: u32) -> Vec<Step> {
 pub fn scripted_plan_with_gpt(tag: u32, entries: &[Vec<u8>]) -> Vec<Step> {
     let mut steps = scripted_info(tag);
     steps.extend(scripted_chip_version(tag + 2));
-    steps.extend(scripted_gpt(tag + 3, entries));
+    steps.extend(scripted_storage_medium(tag + 3));
+    steps.extend(scripted_gpt(tag + 4, entries));
     steps
 }
 

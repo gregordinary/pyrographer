@@ -175,8 +175,9 @@ pub async fn capability<T: Transport>(
 ///
 /// Every LBA a verb takes is an offset into one medium. On a board with more than
 /// one medium populated, the same sector number names more than one place. This is
-/// the device's own answer to which one, so a dump can name the medium it read. A
-/// backend that addresses no single medium answers `None`.
+/// the device's own answer to which one. Every write plan asks it, as
+/// [`MediumAnswer`] describes, and `pyrographer storage` asks it alone. A backend
+/// that addresses no single medium answers `None`.
 pub async fn storage_medium<T: Transport>(
     agent: &mut FlashAgent<T>,
 ) -> Result<Option<rockusb::StorageMedium>> {
@@ -673,6 +674,8 @@ pub struct WritePlan {
     pub sectors: u64,
     /// The geometry of the flash that contains the range, as the device reports it.
     pub flash: FlashInfo,
+    /// Which medium the range is on, in the loader's words. See [`MediumAnswer`].
+    pub medium: MediumAnswer,
     /// The running loader's raw answer to which SoC it is on.
     ///
     /// The loader that answers this is the loader that would do the writing. This is
@@ -755,6 +758,56 @@ impl Unpartitioned {
     }
 }
 
+/// Which storage medium the loader said it is addressing, as a plan carries it.
+///
+/// rockusb addresses one medium at a time, and every sector number in a plan is a
+/// sector of that medium. On a board with an eMMC and a SPI NOR both populated, the
+/// loader chooses which, and the same command writes either one. The plan carries
+/// the loader's own answer, so the person confirming a write reads which medium it
+/// lands on.
+///
+/// Every plan asks once, right after the loader names its SoC. A loader that
+/// refuses the question is still in step with the device, and the plan says it
+/// was not told. It can refuse with a failed status, or by stalling the reply and
+/// then failing the command. A question that loses the exchange fails the plan,
+/// before anything is written, and the error names the question. The
+/// RK3588 usbplug answers `02 00 00 00`, eMMC, verified on hardware. Whether the
+/// RK3576 SPL loader answers is not yet measured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediumAnswer {
+    /// Nothing was asked, because the backend has no medium to be pointed away
+    /// from. A DFU board's regions are named by its own U-Boot, and a block
+    /// device is the medium.
+    NotAsked,
+    /// The loader answered.
+    Answered(rockusb::StorageMedium),
+    /// The loader refused the question, with the reason. The agent is still in
+    /// step with the device.
+    NotAnswered(String),
+}
+
+impl MediumAnswer {
+    /// The answer as a plan's row says it, or `None` where nothing was asked.
+    ///
+    /// For example, `eMMC, the medium the loader is addressing`.
+    pub fn describe(&self) -> Option<String> {
+        match self {
+            MediumAnswer::NotAsked => None,
+            MediumAnswer::Answered(rockusb::StorageMedium::Unknown(index)) => Some(format!(
+                "medium {index}, which the loader is addressing and pyrographer has no name for"
+            )),
+            MediumAnswer::Answered(medium) => Some(format!(
+                "{}, the medium the loader is addressing",
+                medium.name()
+            )),
+            MediumAnswer::NotAnswered(why) => Some(format!(
+                "not reported. The loader refused the question ({why}), so the sectors are on \
+                 whichever medium it chose"
+            )),
+        }
+    }
+}
+
 impl WritePlan {
     /// Confirm this plan.
     ///
@@ -826,7 +879,7 @@ pub async fn plan_write<T: Transport>(
     }
     let read_back = agent.read_back();
     let ceiling = agent.address_ceiling();
-    let (flash, chip_version, table) = survey(agent).await?;
+    let (flash, chip_version, medium, table) = survey(agent).await?;
     let mut planned = plan(
         lba,
         image_bytes,
@@ -837,6 +890,7 @@ pub async fn plan_write<T: Transport>(
         read_back,
         ceiling,
     )?;
+    planned.medium = medium;
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
     planned.unpartitioned = read_unpartitioned(agent, &planned, &table, ceiling).await?;
     Ok(planned)
@@ -859,7 +913,7 @@ pub async fn plan_write_partition<T: Transport>(
 ) -> Result<WritePlan> {
     let read_back = agent.read_back();
     let ceiling = agent.address_ceiling();
-    let (flash, chip_version, table) = survey(agent).await?;
+    let (flash, chip_version, medium, table) = survey(agent).await?;
 
     let partition = table.require()?.find(name)?;
     partition.must_hold(image_bytes, flash.sector_size)?;
@@ -875,6 +929,7 @@ pub async fn plan_write_partition<T: Transport>(
         read_back,
         ceiling,
     )?;
+    planned.medium = medium;
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
     // A partition's first sector lies inside it, so this reads nothing. It is asked
     // all the same, so both ways of aiming a write build the same plan.
@@ -884,8 +939,9 @@ pub async fn plan_write_partition<T: Transport>(
 
 /// Ask the device everything a plan is made of, once.
 ///
-/// It asks for the geometry, the loader's own answer to what it is running on, and
-/// the partition table. All three are read commands, so this function is on the
+/// It asks for the geometry, the loader's own answers to what it is running on and
+/// which medium it is addressing, and the partition table. All of them are read
+/// commands, so this function is on the
 /// dry run's path and changes nothing. A plan built without asking the device
 /// would be a guess, and the write path admits no guesses.
 ///
@@ -894,11 +950,14 @@ pub async fn plan_write_partition<T: Transport>(
 /// a partition name, therefore share one geometry check. What the partitions in the
 /// range hold depends on the range, so [`read_holdings`] asks it once the plan has
 /// one.
-async fn survey<T: Transport>(agent: &mut FlashAgent<T>) -> Result<(FlashInfo, Vec<u8>, Table)> {
+async fn survey<T: Transport>(
+    agent: &mut FlashAgent<T>,
+) -> Result<(FlashInfo, Vec<u8>, MediumAnswer, Table)> {
     let flash = agent.info().await?;
     let chip_version = agent.chip_version().await?;
+    let medium = ask_medium(agent).await?;
     let table = read_table(agent, &flash).await?;
-    Ok((flash, chip_version, table))
+    Ok((flash, chip_version, medium, table))
 }
 
 /// Work out what a write would do, from what the device said.
@@ -1008,6 +1067,9 @@ fn plan(
         soc,
         touches,
         read_back,
+        // Asked in the survey, and set by the caller. A firmware run is sized by
+        // this function too, and its plan carries the medium once, not per run.
+        medium: MediumAnswer::NotAsked,
         // Read by the caller once the plan has a range, as the holdings are.
         unpartitioned: None,
     })
@@ -2013,6 +2075,13 @@ pub struct ClonePlan {
     ///
     /// No command a clone sends to the source changes it.
     pub source: FlashInfo,
+    /// Which medium is read, in the source loader's words.
+    ///
+    /// A clone copies whichever medium the source's loader is addressing. A SPI NOR
+    /// copied onto an eMMC is a clone that ran without an error. The plan says which
+    /// medium each end is on, so a person sees it before the clone runs. The
+    /// destination's is [`WritePlan::medium`].
+    pub source_medium: MediumAnswer,
     /// The write the destination would take: where the bytes land, how many
     /// there are, and which loader is answering for them.
     pub destination: WritePlan,
@@ -2084,10 +2153,12 @@ pub async fn plan_clone<S: Transport, D: Transport>(
     }
 
     let source = src.info().await?;
+    let source_medium = ask_medium(src).await?;
     let destination = plan_write(dst, 0, source.size_bytes, soc).await?;
 
     Ok(ClonePlan {
         source,
+        source_medium,
         destination,
     })
 }
@@ -2191,6 +2262,7 @@ pub async fn plan_repair_table<T: Transport>(
     let read_back = agent.read_back();
     let flash = agent.info().await?;
     let chip_version = agent.chip_version().await?;
+    let medium = ask_medium(agent).await?;
 
     let mut source =
         match partition::read_gpt_repair_source(agent, &flash).await? {
@@ -2267,6 +2339,7 @@ pub async fn plan_repair_table<T: Transport>(
         },
         partitions: source.partitions,
         flash,
+        medium,
         chip_version,
         soc,
         read_back,
@@ -2307,6 +2380,9 @@ pub struct SegmentedPlan {
     /// The geometry of the flash that contains the segments, as the device reports
     /// it.
     pub flash: FlashInfo,
+    /// Which medium the segments are on, in the loader's words. See
+    /// [`MediumAnswer`].
+    pub medium: MediumAnswer,
     /// The loader's raw answer to which SoC it is on.
     ///
     /// It is the evidence the wrong-loader gate compares, exactly as
@@ -2445,6 +2521,7 @@ pub async fn plan_repair_param<T: Transport>(
     let read_back = agent.read_back();
     let flash = agent.info().await?;
     let chip_version = agent.chip_version().await?;
+    let medium = ask_medium(agent).await?;
 
     let source = match partition::read_param_repair_source(agent, &flash).await? {
         ParamRepair::Repairable(source) => source,
@@ -2503,6 +2580,7 @@ pub async fn plan_repair_param<T: Transport>(
         },
         partitions: source.partitions,
         flash,
+        medium,
         chip_version,
         soc,
         read_back,
@@ -2624,6 +2702,7 @@ pub async fn plan_author_param<T: Transport>(
     let read_back = agent.read_back();
     let flash = agent.info().await?;
     let chip_version = agent.chip_version().await?;
+    let addressed = ask_medium(agent).await?;
     let flash_sectors = flash.size_bytes / u64::from(flash.sector_size);
 
     let (base_lba, copy_lbas) = medium.base_and_copies(flash_sectors);
@@ -2713,6 +2792,7 @@ pub async fn plan_author_param<T: Transport>(
         action: TableAction::Author,
         partitions,
         flash,
+        medium: addressed,
         chip_version,
         soc,
         read_back,
@@ -2841,6 +2921,7 @@ pub async fn plan_author_gpt<T: Transport>(
     let read_back = agent.read_back();
     let flash = agent.info().await?;
     let chip_version = agent.chip_version().await?;
+    let medium = ask_medium(agent).await?;
     let sector_size = flash.sector_size as usize;
     let flash_sectors = flash.size_bytes / u64::from(flash.sector_size);
 
@@ -2893,6 +2974,7 @@ pub async fn plan_author_gpt<T: Transport>(
         action: TableAction::Author,
         partitions,
         flash,
+        medium,
         chip_version,
         soc,
         read_back,
@@ -3130,6 +3212,8 @@ pub struct FirmwarePlan {
     pub capability: LoaderCapability,
     /// The geometry of the flash, as the device reports it.
     pub flash: FlashInfo,
+    /// Which medium the runs are on, in the loader's words. See [`MediumAnswer`].
+    pub medium: MediumAnswer,
     /// The loader's raw answer to which SoC it is on. The wrong-loader gate
     /// compares it, as it compares [`WritePlan::chip_version`].
     pub chip_version: Vec<u8>,
@@ -3273,6 +3357,7 @@ pub async fn plan_firmware<T: Transport>(
     let ceiling = agent.address_ceiling();
     let flash = agent.info().await?;
     let chip_version = agent.chip_version().await?;
+    let medium = ask_medium(agent).await?;
     let capability = ask_capability(agent).await?;
     let flash_sectors = flash.size_bytes / u64::from(flash.sector_size);
 
@@ -3345,6 +3430,7 @@ pub async fn plan_firmware<T: Transport>(
         loader_chip: package.loader.chip,
         capability,
         flash,
+        medium,
         chip_version,
         soc,
         read_back,
@@ -3370,7 +3456,7 @@ pub async fn plan_write_id_block<T: Transport>(
     let id_block = idb::build(loader)?;
     let read_back = agent.read_back();
     let ceiling = agent.address_ceiling();
-    let (flash, chip_version, table) = survey(agent).await?;
+    let (flash, chip_version, medium, table) = survey(agent).await?;
     let capability = ask_capability(agent).await?;
 
     let partitions = match &table {
@@ -3389,6 +3475,7 @@ pub async fn plan_write_id_block<T: Transport>(
         loader_chip: loader.chip,
         capability,
         flash,
+        medium,
         chip_version,
         soc,
         read_back,
@@ -3547,6 +3634,28 @@ fn firmware_needs_512_byte_sectors<T: Transport>(agent: &FlashAgent<T>) -> Resul
     Ok(())
 }
 
+/// Ask which storage medium the loader is addressing, keeping a refusal as an answer.
+///
+/// A loader that refuses the question with a failed status is still in step with
+/// the device, and its refusal is the answer [`MediumAnswer::NotAnswered`] carries.
+/// A backend with no medium to be pointed at is [`MediumAnswer::NotAsked`]. A
+/// question that leaves the agent out of step fails the plan, before anything is
+/// written, and the error names the question. `pyrographer storage` asks it alone.
+async fn ask_medium<T: Transport>(agent: &mut FlashAgent<T>) -> Result<MediumAnswer> {
+    match agent.storage_medium().await {
+        Ok(Some(medium)) => Ok(MediumAnswer::Answered(medium)),
+        Ok(None) => Ok(MediumAnswer::NotAsked),
+        Err(error) if !agent.is_desynchronized() => {
+            Ok(MediumAnswer::NotAnswered(error.to_string()))
+        }
+        Err(error) => Err(Error::Protocol(format!(
+            "the loader lost the exchange when asked which storage medium it is addressing \
+             ({error}). No plan is made without that question. Reopen the board, and run \
+             `storage` against it to ask the question alone"
+        ))),
+    }
+}
+
 /// Ask the running loader what it can do, keeping a failed query as an answer.
 ///
 /// A loader that fails the query and stays in step with the device is an answer:
@@ -3674,7 +3783,7 @@ mod tests {
         CHIP_VERSION, FLASH_SECTORS, a_boards_partitions, gpt_entry, param_block, partition_head,
         scripted_chip_version, scripted_chip_version_of, scripted_gpt, scripted_holdings,
         scripted_info, scripted_info_of, scripted_no_table, scripted_plan, scripted_plan_with_gpt,
-        scripted_read, scripted_transfer, scripted_write, sector,
+        scripted_read, scripted_storage_medium, scripted_transfer, scripted_write, sector,
     };
     use crate::transport::testing::{ScriptedTransport, Step};
 
@@ -3682,7 +3791,7 @@ mod tests {
     /// of each partition its range lands in, at those partitions' first sectors.
     fn scripted_plan_reading(heads: &[(u64, Vec<u8>)]) -> Vec<Step> {
         let mut steps = scripted_plan_with_gpt(1, &a_boards_partitions());
-        let mut tag = 6; // after the geometry, the loader and the two table reads
+        let mut tag = 7; // after the geometry, the loader's two answers and the two table reads
         for (lba, head) in heads {
             let (reads, next) = scripted_holdings(tag, *lba, head);
             steps.extend(reads);
@@ -4407,7 +4516,8 @@ mod tests {
         let stranger = [0x38, 0x38, 0x35, 0x33];
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version_of(3, &stranger));
-        steps.extend(scripted_no_table(4));
+        steps.extend(scripted_storage_medium(4)); // the medium
+        steps.extend(scripted_no_table(5));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -4456,9 +4566,9 @@ mod tests {
         // re-asks the loader (command 14) before writing, so the write is command
         // 15 and its read-back 16.
         let mut steps = scripted_plan(1);
-        steps.extend(scripted_chip_version(14));
-        steps.extend(scripted_write(15, 0, image.clone()));
-        steps.extend(scripted_read(16, 0, image.clone()));
+        steps.extend(scripted_chip_version(15));
+        steps.extend(scripted_write(16, 0, image.clone()));
+        steps.extend(scripted_read(17, 0, image.clone()));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -4856,9 +4966,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: FLASH_SECTORS * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             chip_version: CHIP_VERSION.to_vec(),
             soc: None,
             read_back: ReadBack::PerWindow,
@@ -4936,9 +5046,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: FLASH_SECTORS * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             chip_version: CHIP_VERSION.to_vec(),
             soc: None,
             touches: Touches::NoTable,
@@ -5319,11 +5429,157 @@ mod tests {
     /// A clone with the source and destination swapped destroys the board that was
     /// meant to be copied. The source is read, and the destination is planned
     /// exactly as any other write is.
+    /// A plan carries the loader's answer to which medium it is addressing, asked
+    /// after the loader names its SoC. The script answers as the R6S's usbplug did.
+    #[test]
+    fn a_plan_carries_the_medium_the_loader_is_addressing() {
+        let mut agent =
+            FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(scripted_plan(1))));
+        let plan = pollster::block_on(plan_write(&mut agent, 0, 1024, None)).expect("a plan");
+        assert_eq!(
+            plan.medium,
+            MediumAnswer::Answered(rockusb::StorageMedium::Emmc)
+        );
+        assert_eq!(
+            plan.medium.describe().as_deref(),
+            Some("eMMC, the medium the loader is addressing")
+        );
+    }
+
+    /// A loader that refuses the question with a failed status is still in step,
+    /// and the plan goes ahead and says it was not told.
+    #[test]
+    fn a_loader_that_refuses_the_medium_question_still_gets_a_plan() {
+        let mut steps = scripted_info(1);
+        steps.extend(scripted_chip_version(3));
+        steps.extend(crate::testing::scripted_storage_medium_refused(4));
+        steps.extend(scripted_no_table(5));
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+
+        let plan = pollster::block_on(plan_write(&mut agent, 0, 1024, None)).expect("a plan");
+        assert!(
+            matches!(plan.medium, MediumAnswer::NotAnswered(_)),
+            "{:?}",
+            plan.medium
+        );
+        let said = plan.medium.describe().expect("a refusal is said");
+        assert!(said.starts_with("not reported."), "{said}");
+        assert!(!agent.is_desynchronized());
+    }
+
+    /// The other way a loader refuses: it stalls the reply, then fails the command.
+    /// That is a refusal too, so the plan still comes.
+    #[test]
+    fn a_loader_that_stalls_the_medium_question_still_gets_a_plan() {
+        let mut steps = scripted_info(1);
+        steps.extend(scripted_chip_version(3));
+        steps.push(crate::testing::cbw(
+            4,
+            rockusb::STORAGE_MEDIA_LEN as u32,
+            crate::codec::bot::Direction::In,
+            rockusb::Opcode::GetStorageMedia,
+            0,
+            0,
+        ));
+        steps.push(Step::StallBulkIn);
+        steps.push(crate::testing::csw_failed(4));
+        steps.extend(scripted_no_table(5));
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+
+        let plan = pollster::block_on(plan_write(&mut agent, 0, 1024, None)).expect("a plan");
+        assert!(matches!(plan.medium, MediumAnswer::NotAnswered(_)));
+    }
+
+    /// A question that loses the exchange fails the plan, before anything is
+    /// written, and the error names the question so a person can ask it alone.
+    #[test]
+    fn a_lost_medium_question_fails_the_plan_and_names_the_question() {
+        let mut steps = scripted_info(1);
+        steps.extend(scripted_chip_version(3));
+        steps.push(crate::testing::cbw(
+            4,
+            rockusb::STORAGE_MEDIA_LEN as u32,
+            crate::codec::bot::Direction::In,
+            rockusb::Opcode::GetStorageMedia,
+            0,
+            0,
+        ));
+        steps.push(Step::Timeout);
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+
+        let error = pollster::block_on(plan_write(&mut agent, 0, 1024, None))
+            .expect_err("no plan without the question");
+        let said = error.to_string();
+        assert!(said.contains("which storage medium"), "{said}");
+        assert!(said.contains("`storage`"), "{said}");
+    }
+
+    /// A clone says which medium each end is on. A SPI NOR copied onto an eMMC
+    /// runs without an error, so the plan is where a person sees it.
+    #[test]
+    fn a_clone_plan_says_which_medium_each_end_is_on() {
+        let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
+            [
+                scripted_info_of(1, 8),
+                // Bit 4: SPI NOR.
+                crate::testing::scripted_storage_medium_of(3, &[0x10, 0, 0, 0]),
+            ]
+            .concat(),
+        )));
+        let mut dst =
+            FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(scripted_plan(1))));
+
+        let plan = pollster::block_on(plan_clone(&mut src, &mut dst, None)).expect("a plan");
+        assert_eq!(
+            plan.source_medium,
+            MediumAnswer::Answered(rockusb::StorageMedium::SpiNor)
+        );
+        assert_eq!(
+            plan.destination.medium,
+            MediumAnswer::Answered(rockusb::StorageMedium::Emmc)
+        );
+    }
+
+    /// The four answers, in the words a plan's row says them.
+    #[test]
+    fn a_medium_answer_says_itself_in_a_plans_words() {
+        assert_eq!(MediumAnswer::NotAsked.describe(), None);
+        assert_eq!(
+            MediumAnswer::Answered(rockusb::StorageMedium::SpiNor)
+                .describe()
+                .as_deref(),
+            Some("SPI NOR, the medium the loader is addressing")
+        );
+        assert_eq!(
+            MediumAnswer::Answered(rockusb::StorageMedium::Unknown(13))
+                .describe()
+                .as_deref(),
+            Some("medium 13, which the loader is addressing and pyrographer has no name for")
+        );
+        let refused = MediumAnswer::NotAnswered("the command failed".to_string())
+            .describe()
+            .expect("said");
+        assert!(refused.contains("(the command failed)"), "{refused}");
+        assert!(refused.contains("whichever medium it chose"), "{refused}");
+    }
+
+    /// A block device is the medium, so nothing is asked and the plan has no row
+    /// for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_plan_on_a_block_device_asks_no_medium() {
+        let (path, mut agent) = a_block_agent("plan-medium", 64);
+        let plan = pollster::block_on(plan_write(&mut agent, 0, 1024, None)).expect("a plan");
+        assert_eq!(plan.medium, MediumAnswer::NotAsked);
+        drop(agent);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn a_clone_plan_reports_the_source_it_reads_and_the_write_it_would_make() {
         // A small source: eight sectors, which is 4 KiB.
         let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            scripted_info_of(1, 8),
+            [scripted_info_of(1, 8), scripted_storage_medium(3)].concat(),
         )));
         let mut dst =
             FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(scripted_plan(1))));
@@ -5358,7 +5614,11 @@ mod tests {
     #[test]
     fn a_clone_into_a_part_too_small_to_hold_the_source_is_refused() {
         let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            scripted_info_of(1, FLASH_SECTORS as u32 + 1),
+            [
+                scripted_info_of(1, FLASH_SECTORS as u32 + 1),
+                scripted_storage_medium(3),
+            ]
+            .concat(),
         )));
         let mut dst =
             FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(scripted_plan(1))));
@@ -5566,7 +5826,7 @@ mod tests {
     #[test]
     fn a_clone_that_named_no_soc_refuses_having_touched_neither_board() {
         let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            scripted_info_of(1, 8),
+            [scripted_info_of(1, 8), scripted_storage_medium(3)].concat(),
         )));
         let mut dst =
             FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(scripted_plan(1))));
@@ -5638,7 +5898,7 @@ mod tests {
         let first = FLASH_SECTORS - 8;
         let entries = vec![gpt_entry(first, first + 1000, "tail")];
         let mut steps = scripted_plan_with_gpt(1, &entries);
-        steps.extend(scripted_holdings(6, first, &[0u8; 8 * 512]).0);
+        steps.extend(scripted_holdings(7, first, &[0u8; 8 * 512]).0);
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let plan =
@@ -5718,7 +5978,6 @@ mod tests {
         let flash = FlashInfo {
             size_bytes: FLASH_SECTORS * 512,
             sector_size: 512,
-            medium: None,
             chip_id: None,
         };
 
@@ -5750,7 +6009,6 @@ mod tests {
         let flash = FlashInfo {
             size_bytes: flash_sectors * 512,
             sector_size: 512,
-            medium: None,
             chip_id: None,
         };
         let lba = 6_000_000_000u64;
@@ -5800,7 +6058,6 @@ mod tests {
         let flash = FlashInfo {
             size_bytes: u64::MAX / 2,
             sector_size: 512,
-            medium: None,
             chip_id: None,
         };
 
@@ -5845,16 +6102,17 @@ mod tests {
     fn a_plan_on_a_device_whose_table_is_damaged_says_so_and_plans_the_write_anyway() {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
+        steps.extend(scripted_storage_medium(4)); // the medium
 
         // A GPT whose signature is intact and whose CRC is not: damage, and not
         // absence.
         let (mut header, _) = crate::testing::gpt_table(&[gpt_entry(16384, 24575, "uboot")]);
         header[0x28] ^= 0xff;
-        steps.extend(scripted_read(4, crate::codec::gpt::HEADER_LBA, header));
+        steps.extend(scripted_read(5, crate::codec::gpt::HEADER_LBA, header));
         // The damaged primary sends the read to the backup in the last sector,
         // which here is blank -- so the backup does not save it and the table
         // stays unreadable, which is what this test is about.
-        steps.extend(scripted_read(5, FLASH_SECTORS - 1, vec![0u8; 512]));
+        steps.extend(scripted_read(6, FLASH_SECTORS - 1, vec![0u8; 512]));
 
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
@@ -5991,7 +6249,11 @@ mod tests {
     #[test]
     fn a_clone_plan_says_it_would_destroy_every_partition_on_the_destination() {
         let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            scripted_info_of(1, FLASH_SECTORS as u32),
+            [
+                scripted_info_of(1, FLASH_SECTORS as u32),
+                scripted_storage_medium(3),
+            ]
+            .concat(),
         )));
         // The clone begins at sector 0, outside every partition, so the plan reads
         // the front of the disk last. It reads as zeros, which names nothing.
@@ -6100,15 +6362,16 @@ mod tests {
         // its probe of sector 0, and then the boot0 the write begins on.
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
-        steps.extend(scripted_read(4, gpt::HEADER_LBA, vec![0u8; 512]));
+        steps.extend(scripted_storage_medium(4)); // the medium
+        steps.extend(scripted_read(5, gpt::HEADER_LBA, vec![0u8; 512]));
         for (index, location) in rkparam::LOCATIONS.iter().enumerate() {
             let body = match location.lba {
                 0 => sector_zero.clone(),
                 _ => vec![0u8; 512],
             };
-            steps.extend(scripted_read(5 + index as u32, location.lba, body));
+            steps.extend(scripted_read(6 + index as u32, location.lba, body));
         }
-        steps.extend(scripted_holdings(14, 16, &boot0).0);
+        steps.extend(scripted_holdings(15, 16, &boot0).0);
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let plan =
@@ -6157,7 +6420,8 @@ mod tests {
     /// A board with a damaged primary and an intact backup, and the reads a repair
     /// plan makes to establish that.
     ///
-    /// The reads are the geometry, the loader, the damaged primary and the backup.
+    /// The reads are the geometry, the loader's two answers, the damaged primary and
+    /// the backup.
     /// Then come the sectors the rebuilt primary would overwrite, which hold no
     /// bootloader, and the disk's first two sectors, where a JH7110 eMMC keeps its
     /// boot ROM's fix-up. This board's carry none. It returns the steps and the
@@ -6175,18 +6439,19 @@ mod tests {
 
         let mut steps = scripted_info(1); // 1, 2
         steps.extend(scripted_chip_version(3)); // 3
-        steps.extend(scripted_read(4, crate::codec::gpt::HEADER_LBA, primary));
-        steps.extend(scripted_read(5, backup_lba, backup_header.clone()));
+        steps.extend(scripted_storage_medium(4)); // the medium
+        steps.extend(scripted_read(5, crate::codec::gpt::HEADER_LBA, primary));
+        steps.extend(scripted_read(6, backup_lba, backup_header.clone()));
         steps.extend(scripted_read(
-            6,
+            7,
             backup_array_lba,
             backup_array_sector.clone(),
         ));
         // The sectors from 1, where the rebuilt primary lands, read as far as a
-        // probe reaches for a bootloader before the repair is planned (7-11).
-        let (scan, next) = crate::testing::scripted_holdings(7, 1, &vec![0u8; contents::PROBE_LEN]);
+        // probe reaches for a bootloader before the repair is planned (8-12).
+        let (scan, next) = crate::testing::scripted_holdings(8, 1, &vec![0u8; contents::PROBE_LEN]);
         steps.extend(scan);
-        steps.extend(scripted_read(next, 0, vec![0u8; 1024])); // the disk's front (12)
+        steps.extend(scripted_read(next, 0, vec![0u8; 1024])); // the disk's front (13)
 
         (steps, backup_header, backup_array_sector, backup_lba)
     }
@@ -6239,7 +6504,7 @@ mod tests {
         let (mut steps, backup_header, backup_array, backup_lba) = scripted_repairable(&entries);
 
         // The very bytes the codec will rebuild, so the scripted write and its
-        // read-back assert them. The plan's tags run to 12; `repair_table` re-asks
+        // read-back assert them. The plan's tags run to 13; `repair_table` re-asks
         // the loader (13), then writes (14) and reads it back (15).
         let rebuilt = crate::codec::gpt::rebuild_primary_from_backup(
             &backup_header,
@@ -6250,9 +6515,9 @@ mod tests {
         .expect("a well-formed backup")
         .bytes;
 
-        steps.extend(scripted_chip_version(13));
-        steps.extend(scripted_write(14, 1, rebuilt.clone()));
-        steps.extend(scripted_read(15, 1, rebuilt.clone()));
+        steps.extend(scripted_chip_version(14));
+        steps.extend(scripted_write(15, 1, rebuilt.clone()));
+        steps.extend(scripted_read(16, 1, rebuilt.clone()));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -6288,10 +6553,11 @@ mod tests {
 
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
-        steps.extend(scripted_gpt(4, &entries)); // a healthy primary: header, then array
-        steps.extend(scripted_read(6, backup_lba, backup_header)); // and an agreeing backup
+        steps.extend(scripted_storage_medium(4)); // the medium
+        steps.extend(scripted_gpt(5, &entries)); // a healthy primary: header, then array
+        steps.extend(scripted_read(7, backup_lba, backup_header)); // and an agreeing backup
         steps.extend(scripted_read(
-            7,
+            8,
             backup_array_lba,
             crate::testing::sector(&backup_array),
         ));
@@ -6336,11 +6602,12 @@ mod tests {
         // (9) at the backup's own sector.
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
-        steps.extend(scripted_gpt(4, &entries));
-        steps.extend(scripted_read(6, backup_lba, vec![0u8; 512])); // backup absent
-        steps.extend(scripted_chip_version(7));
-        steps.extend(scripted_write(8, backup_array_lba, rebuilt.clone()));
-        steps.extend(scripted_read(9, backup_array_lba, rebuilt.clone()));
+        steps.extend(scripted_storage_medium(4)); // the medium
+        steps.extend(scripted_gpt(5, &entries));
+        steps.extend(scripted_read(7, backup_lba, vec![0u8; 512])); // backup absent
+        steps.extend(scripted_chip_version(8));
+        steps.extend(scripted_write(9, backup_array_lba, rebuilt.clone()));
+        steps.extend(scripted_read(10, backup_array_lba, rebuilt.clone()));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -6414,7 +6681,7 @@ mod tests {
         // The re-ask before the write answers as an RK3588, not the RK3576 the
         // plan named. It is command 13, and the write never reaches command 14.
         let rk3588 = [0x38, 0x38, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        steps.extend(scripted_chip_version_of(13, &rk3588));
+        steps.extend(scripted_chip_version_of(14, &rk3588));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -6490,11 +6757,12 @@ mod tests {
 
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
+        steps.extend(scripted_storage_medium(4)); // the medium
         // confirm -> write_table: reverify the loader, then write and read back the
         // one eMMC copy.
-        steps.extend(scripted_chip_version(4));
-        steps.extend(scripted_write(5, rkparam::EMMC_BASE_LBA, sector(&block)));
-        steps.extend(scripted_read(6, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_chip_version(5));
+        steps.extend(scripted_write(6, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_read(7, rkparam::EMMC_BASE_LBA, sector(&block)));
 
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -6539,8 +6807,9 @@ mod tests {
 
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
-        steps.extend(scripted_chip_version(4)); // reverify
-        let mut tag = 5;
+        steps.extend(scripted_storage_medium(4)); // the medium
+        steps.extend(scripted_chip_version(5)); // reverify
+        let mut tag = 6;
         for location in &rkparam::LOCATIONS[1..] {
             steps.extend(scripted_write(tag, location.lba, sector(&block)));
             steps.extend(scripted_read(tag + 1, location.lba, sector(&block)));
@@ -6592,9 +6861,10 @@ mod tests {
 
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
-        steps.extend(scripted_chip_version(4)); // reverify
-        steps.extend(scripted_write(5, rkparam::EMMC_BASE_LBA, sector(&block)));
-        steps.extend(scripted_read(6, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_storage_medium(4)); // the medium
+        steps.extend(scripted_chip_version(5)); // reverify
+        steps.extend(scripted_write(6, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_read(7, rkparam::EMMC_BASE_LBA, sector(&block)));
 
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -6647,15 +6917,16 @@ mod tests {
 
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
+        steps.extend(scripted_storage_medium(4)); // the medium
         // The scan: an intact copy at 0, a damaged one at 0x400.
         steps.extend(scripted_param_scan(
-            4,
+            5,
             &[(0x0000, good.clone()), (0x0400, damaged)],
         ));
         // confirm -> write_table: reverify, then rewrite 0x400 from the intact block.
-        steps.extend(scripted_chip_version(15));
-        steps.extend(scripted_write(16, 0x0400, good.clone()));
-        steps.extend(scripted_read(17, 0x0400, good.clone()));
+        steps.extend(scripted_chip_version(16));
+        steps.extend(scripted_write(17, 0x0400, good.clone()));
+        steps.extend(scripted_read(18, 0x0400, good.clone()));
 
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -6690,6 +6961,7 @@ mod tests {
 
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
+        steps.extend(scripted_storage_medium(4)); // the medium
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let plan = pollster::block_on(plan_author_param(
@@ -6784,9 +7056,10 @@ mod tests {
 
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
+        steps.extend(scripted_storage_medium(4)); // the medium
         // The sectors the primary covers, read for a bootloader before the table is
         // planned: blank, so nothing is there.
-        let (scan, tag) = crate::testing::scripted_holdings(4, 0, &vec![0u8; contents::PROBE_LEN]);
+        let (scan, tag) = crate::testing::scripted_holdings(5, 0, &vec![0u8; contents::PROBE_LEN]);
         steps.extend(scan);
         steps.extend(scripted_read(tag, 0, vec![0u8; 1024])); // the disk's front: no fix-up
         steps.extend(scripted_chip_version(tag + 1)); // reverify on the confirmed write
@@ -7323,12 +7596,12 @@ mod tests {
         let plan_with = |reply: [u8; 8], failed: bool| {
             // The plan's reads take tags 1 to 13, so the capability query is 14.
             let mut steps = scripted_plan(1);
-            steps.push(cbw(14, 8, Direction::In, Opcode::ReadCapability, 0, 0));
+            steps.push(cbw(15, 8, Direction::In, Opcode::ReadCapability, 0, 0));
             steps.push(Step::Reply(reply.to_vec()));
             steps.push(if failed {
-                csw_failed(14)
+                csw_failed(15)
             } else {
-                csw_passed(14)
+                csw_passed(15)
             });
             let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
             let plan = pollster::block_on(plan_write_id_block(&mut agent, &loader, Some(soc)))
@@ -7362,9 +7635,9 @@ mod tests {
             crate::codec::rkboot::parse(&crate::firmware::tests::a_loader()).expect("a container");
         loader.chip = Some(*b"8853");
         let mut steps = scripted_plan(1);
-        steps.push(cbw(14, 8, Direction::In, Opcode::ReadCapability, 0, 0));
+        steps.push(cbw(15, 8, Direction::In, Opcode::ReadCapability, 0, 0));
         steps.push(Step::Reply(vec![0, 0x01, 0, 0, 0, 0, 0, 0]));
-        steps.push(csw_passed(14));
+        steps.push(csw_passed(15));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
         let plan = pollster::block_on(plan_write_id_block(&mut agent, &loader, Some(soc)))
             .expect("a plan");

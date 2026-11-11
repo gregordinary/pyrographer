@@ -303,9 +303,10 @@ pub const CAPABILITY_LEN: usize = 8;
 /// backend implements. A loader that does not set [`read_lba`](Self::read_lba)
 /// does not serve the read path, whatever the backend implements.
 ///
-/// The flag names and bit positions come from the reference tools. No board has
-/// answered this command yet, so what a given loader sets is unpinned.
-/// **\[COMMUNITY\]**
+/// The flag names and bit positions come from the reference tools
+/// **\[COMMUNITY\]**. One loader has answered: the RK3588 usbplug on a NanoPi R6S
+/// sets `3f 07`. That is every named flag but `read_idb_config` and
+/// `read_secure_mode`, and two bits this table has no name for.
 ///
 /// Bits outside the named table are kept, and [`unnamed_bits`](Self::unnamed_bits)
 /// returns them. A flag this table does not name still reaches the caller.
@@ -422,7 +423,10 @@ pub const STORAGE_MEDIA_LEN: usize = 4;
 /// only together with the medium this reports.
 ///
 /// The indices are U-Boot's `BOOT_TYPE_*` bit positions, taken from the reference
-/// tools. **\[COMMUNITY\]**
+/// tools **\[COMMUNITY\]**. One loader has answered: the RK3588 usbplug on a NanoPi
+/// R6S, whose one medium is an eMMC, answers `02 00 00 00`, index 1. Every write
+/// plan asks the question, as
+/// [`MediumAnswer`](crate::verbs::MediumAnswer) describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageMedium {
     /// Raw NAND.

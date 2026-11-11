@@ -38,8 +38,8 @@ use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UsbTransport, Wiretap};
 use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, UBoot};
 use pyrographer_core::verbs::{
-    ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, ParamAuthorSource, ParamMedium,
-    SegmentedPlan, TableAction, Touches, Unpartitioned, WritePlan,
+    ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer, ParamAuthorSource,
+    ParamMedium, SegmentedPlan, TableAction, Touches, Unpartitioned, WritePlan,
 };
 use pyrographer_core::{Error, Result, verbs};
 
@@ -1573,6 +1573,7 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
          {}  \
          {:<12} {} ({} sectors of {sector_size} bytes)\n\
          {}\
+         {}\
          \n\
          {}\n\
          Nothing here can be undone.\n",
@@ -1585,6 +1586,7 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
         device.medium_word(),
         human_bytes(plan.flash.size_bytes),
         plan.flash.size_bytes / sector_size,
+        render_medium("medium", &plan.medium),
         device.render_gate(&plan.soc, &plan.chip_version),
         plan.read_back.describe(),
     )
@@ -1966,10 +1968,12 @@ fn render_clone_plan(source: &Chosen, destination: &Chosen, plan: &ClonePlan) ->
          \n  \
          source       {}\n               \
          --from {}\n               \
-         {} ({} sectors of {} bytes)\n  \
+         {} ({} sectors of {} bytes)\n\
+         {}  \
          destination  {}\n               \
          --to {}\n               \
-         {} ({} sectors of {sector_size} bytes)\n  \
+         {} ({} sectors of {sector_size} bytes)\n\
+         {}  \
          LBA range    {} through {last_lba} ({} sectors)\n\
          {}\
          {}\
@@ -1986,10 +1990,15 @@ fn render_clone_plan(source: &Chosen, destination: &Chosen, plan: &ClonePlan) ->
         human_bytes(plan.source.size_bytes),
         plan.source.size_bytes / u64::from(plan.source.sector_size),
         plan.source.sector_size,
+        // Which medium each end is on, in its own loader's words, under the
+        // geometry it qualifies. A SPI NOR copied onto an eMMC runs without an
+        // error, so this is where a person sees it.
+        render_medium("", &plan.source_medium),
         destination.coordinates(),
         destination.selector_form(),
         human_bytes(write.flash.size_bytes),
         write.flash.size_bytes / sector_size,
+        render_medium("", &write.medium),
         write.lba,
         write.sectors,
         // The destination's, because the destination is what gets overwritten --
@@ -2200,6 +2209,20 @@ fn render_column(label: &str, lines: &[String]) -> String {
         .collect()
 }
 
+/// Render the plan's line naming the medium the loader is addressing, under
+/// `label`, or nothing where nothing was asked.
+///
+/// rockusb addresses one medium at a time, and on a board with an eMMC and a SPI
+/// NOR the loader chooses which. Every sector number in the plan is on the medium
+/// this names. The sentence is core's, [`verbs::MediumAnswer::describe`], so the
+/// window says it in the same words.
+fn render_medium(label: &str, answer: &MediumAnswer) -> String {
+    answer
+        .describe()
+        .map(|said| render_column(label, &[said]))
+        .unwrap_or_default()
+}
+
 /// Render a list of partitions for a plan, as names and lengths.
 ///
 /// The list is capped the way [`render_touches`] caps the partitions a write
@@ -2279,6 +2302,7 @@ fn render_segmented_plan(device: &Chosen, plan: &SegmentedPlan) -> String {
          {}{}{keeps}  \
          {:<12} {} ({} sectors of {sector_size} bytes)\n\
          {}\
+         {}\
          \n\
          {footer_lead}{}\n\
          Nothing here can be undone.\n",
@@ -2288,6 +2312,7 @@ fn render_segmented_plan(device: &Chosen, plan: &SegmentedPlan) -> String {
         device.medium_word(),
         human_bytes(plan.flash.size_bytes),
         plan.flash.size_bytes / sector_size,
+        render_medium("medium", &plan.medium),
         device.render_gate(&plan.soc, &plan.chip_version),
         plan.read_back.describe(),
     )
@@ -3092,6 +3117,7 @@ fn render_firmware_plan(device: &Chosen, package: Option<&str>, plan: &FirmwareP
         human_bytes(plan.flash.size_bytes),
         plan.flash.size_bytes / sector_size
     );
+    out += &render_medium("medium", &plan.medium);
     out += &device.render_gate(&plan.soc, &plan.chip_version);
     out += &format!(
         "\n{table_note} {}\nNothing here can be undone.\n",
@@ -6098,9 +6124,9 @@ mod tests {
             source: FlashInfo {
                 size_bytes: 8 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            source_medium: MediumAnswer::Answered(StorageMedium::SpiNor),
             destination: WritePlan {
                 lba: 0,
                 image_bytes: 8 * 512,
@@ -6109,9 +6135,9 @@ mod tests {
                 flash: FlashInfo {
                     size_bytes: 122_142_720 * 512,
                     sector_size: 512,
-                    medium: None,
                     chip_id: None,
                 },
+                medium: MediumAnswer::Answered(StorageMedium::Emmc),
                 chip_version: vec![0x38, 0x38, 0x35, 0x33],
                 soc: None,
                 touches: Touches::Partitions(vec![Overlap {
@@ -6139,6 +6165,18 @@ mod tests {
         assert!(
             rendered.contains("destination  2207:350b on bus 003 address 14"),
             "and which is written: {rendered}"
+        );
+        // Each end's medium sits under its own geometry, in its own loader's words.
+        assert!(
+            rendered.contains(
+                "8 sectors of 512 bytes)\n               SPI NOR, the medium the loader is \
+                 addressing\n  destination"
+            ),
+            "the medium the source is read from: {rendered}"
+        );
+        assert!(
+            rendered.contains("eMMC, the medium the loader is addressing\n  LBA range"),
+            "and the medium the destination is written on: {rendered}"
         );
         assert!(
             rendered.contains("The source is only read"),
@@ -6366,9 +6404,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: 31_914_983_424,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             // What a block device answers: nothing, and no SoC was named.
             chip_version: Vec::new(),
             soc: None,
@@ -6408,9 +6446,9 @@ mod tests {
             source: FlashInfo {
                 size_bytes: 8 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            source_medium: MediumAnswer::NotAsked,
             destination: WritePlan {
                 lba: 0,
                 image_bytes: 8 * 512,
@@ -6419,9 +6457,9 @@ mod tests {
                 flash: FlashInfo {
                     size_bytes: 31_914_983_424,
                     sector_size: 512,
-                    medium: None,
                     chip_id: None,
                 },
+                medium: MediumAnswer::NotAsked,
                 chip_version: Vec::new(),
                 soc: None,
                 touches: Touches::NoTable,
@@ -6540,9 +6578,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             chip_version: vec![0x38, 0x38, 0x35, 0x33],
             soc: None,
             touches: Touches::Partitions(vec![Overlap {
@@ -6607,9 +6645,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             chip_version: Vec::new(),
             soc: None,
             touches: Touches::NoTable,
@@ -6634,6 +6672,38 @@ mod tests {
         );
     }
 
+    /// The plan names the medium the loader is addressing on a line of its own,
+    /// beside the geometry it qualifies, and says nothing where nothing was asked.
+    #[test]
+    fn the_plan_names_the_medium_the_loader_is_addressing() {
+        let mut plan = WritePlan {
+            lba: 0,
+            image_bytes: 1024,
+            padding_bytes: 0,
+            sectors: 2,
+            flash: FlashInfo {
+                size_bytes: 122_142_720 * 512,
+                sector_size: 512,
+                chip_id: None,
+            },
+            medium: MediumAnswer::Answered(StorageMedium::SpiNor),
+            chip_version: Vec::new(),
+            soc: None,
+            touches: Touches::NoTable,
+            read_back: ReadBack::PerWindow,
+            unpartitioned: None,
+        };
+        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
+        assert!(
+            rendered.contains("  medium       SPI NOR, the medium the loader is addressing\n"),
+            "{rendered}"
+        );
+
+        plan.medium = MediumAnswer::NotAsked;
+        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
+        assert!(!rendered.contains("  medium "), "{rendered}");
+    }
+
     /// An image that fills its last sector has no padding, and the plan says
     /// nothing about padding. A "padded with 0 B" would be noise on the screen
     /// where noise costs the most.
@@ -6647,9 +6717,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             chip_version: Vec::new(),
             soc: None,
             touches: Touches::NoTable,
@@ -6785,9 +6855,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             // The pinned RK3576 reply, so the gate's verdict reads as a match.
             chip_version: vec![0x36, 0x37, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             soc: Some(Soc::parse("rk3576").expect("pinned")),
@@ -7657,9 +7727,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             chip_version: vec![0x36, 0x37, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             soc: Some(Soc::parse("rk3576").expect("pinned")),
             read_back: ReadBack::PerWindow,

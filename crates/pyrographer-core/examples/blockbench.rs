@@ -489,8 +489,8 @@ fn section_read(
 
     let info = pollster::block_on(agent.info()).map_err(|e| format!("info: {e}"))?;
     println!(
-        "  info         {} bytes, {}-byte sectors, chip_id {:?}, medium {:?}",
-        info.size_bytes, info.sector_size, info.chip_id, info.medium
+        "  info         {} bytes, {}-byte sectors, chip_id {:?}",
+        info.size_bytes, info.sector_size, info.chip_id
     );
     bench.record(
         "the agent's geometry agrees with sysfs",

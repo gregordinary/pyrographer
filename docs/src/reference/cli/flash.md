@@ -82,6 +82,7 @@ This will overwrite 4.01 MiB of flash on 2207:350e.
                trust            14 of its 8192 sectors
                                 now holds data in no format pyrographer recognizes
   flash        58.24 GiB (122142720 sectors of 512 bytes)
+  medium       eMMC, the medium the loader is addressing
   loader says  36 37 35 33 00 00 00 00 00 00 00 00 00 00 00 00  "6753............"
   named SoC    rk3576: the loader's answer matches
 
@@ -91,6 +92,13 @@ Proceed? [y/N]
 ```
 
 pyrographer builds the plan by querying the device, through the same code path as the write.
+The `medium` line is the loader's own answer to which storage medium it is addressing. A loader
+addresses one medium at a time, and on a board with an eMMC and a SPI NOR both populated, the
+loader chooses which. Every sector in the plan is on the medium this line names.
+
+The RK3588 usbplug loader answers the question. Whether the RK3576 SPL loader answers is
+`[UNVERIFIED]`. A loader that refuses it gets the line `not reported`, and the plan goes ahead.
+
 `--dry-run` prints the plan and stops there, and `--yes` skips the question. If no terminal is
 attached and `--yes` is absent, `flash` refuses.
 

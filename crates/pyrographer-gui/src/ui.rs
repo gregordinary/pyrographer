@@ -28,8 +28,8 @@ use pyrographer_core::progress::Progress;
 use pyrographer_core::soc::Soc;
 use pyrographer_core::uboot::Gadget;
 use pyrographer_core::verbs::{
-    ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, ParamMedium, SegmentedPlan,
-    TableAction, Touches, Unpartitioned, WritePlan,
+    ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer, ParamMedium,
+    SegmentedPlan, TableAction, Touches, Unpartitioned, WritePlan,
 };
 
 use crate::app::{App, AuthorSourceKind, FirmwareFileKind, Tab, Which};
@@ -6140,6 +6140,7 @@ fn write_plan(app: &App, plan: &WritePlan, ui: &mut egui::Ui) {
             ui.label("flash");
             ui.monospace(geometry(&plan.flash));
             ui.end_row();
+            medium_row("medium", &plan.medium, ui);
 
             loader_row(app.session.target.device.as_ref(), plan, ui);
             ui.end_row();
@@ -6183,6 +6184,7 @@ fn clone_plan(app: &App, plan: &ClonePlan, ui: &mut egui::Ui) {
             ui.label("source flash");
             ui.monospace(geometry(&plan.source));
             ui.end_row();
+            medium_row("source medium", &plan.source_medium, ui);
 
             range_rows(write, ui);
             ui.end_row();
@@ -6194,6 +6196,7 @@ fn clone_plan(app: &App, plan: &ClonePlan, ui: &mut egui::Ui) {
             ui.label("destination flash");
             ui.monospace(geometry(&write.flash));
             ui.end_row();
+            medium_row("destination medium", &write.medium, ui);
 
             loader_row(app.session.target.device.as_ref(), write, ui);
             ui.end_row();
@@ -6274,6 +6277,7 @@ fn table_plan(app: &App, plan: &SegmentedPlan, ui: &mut egui::Ui) {
             ui.label("flash");
             ui.monospace(geometry(&plan.flash));
             ui.end_row();
+            medium_row("medium", &plan.medium, ui);
 
             gate_rows(
                 app.session.target.device.as_ref(),
@@ -6427,6 +6431,7 @@ fn firmware_plan(app: &App, plan: &FirmwarePlan, ui: &mut egui::Ui) {
             ui.label("flash");
             ui.monospace(geometry(&plan.flash));
             ui.end_row();
+            medium_row("medium", &plan.medium, ui);
 
             gate_rows(
                 app.session.target.device.as_ref(),
@@ -7395,23 +7400,42 @@ fn partitions(
     });
 }
 
-/// A flash's size, in the units a person reads, and the medium it is a size of.
+/// The loader's answer to which storage medium a plan's sectors are on, as a row,
+/// or nothing where nothing was asked.
 ///
-/// The medium is not decoration. Every LBA on the verb surface is an offset into
-/// one medium. On a board with more than one medium populated, the same sector
-/// number names more than one place. `verbs::info` reads the medium and the report
-/// carries it. Without it, the size and the sector count do not identify a place.
+/// rockusb addresses one medium at a time, and on a board with an eMMC and a SPI
+/// NOR the loader chooses which. A plan's sector numbers mean nothing without it.
+/// An answer the loader refused is drawn in the warning color. It refuses no
+/// write, and it leaves the person to decide.
+fn medium_row(label: &str, answer: &MediumAnswer, ui: &mut egui::Ui) {
+    let Some(said) = answer.describe() else {
+        return;
+    };
+    ui.label(label);
+    let explanation = "rockusb addresses one storage medium at a time. On a board with more \
+                       than one populated, the loader chooses which, and every sector in this \
+                       plan is on the one it chose.";
+    match answer {
+        MediumAnswer::NotAnswered(_) => ui
+            .colored_label(ui.visuals().warn_fg_color, said)
+            .explain(explanation),
+        _ => ui.label(said).explain(explanation),
+    };
+    ui.end_row();
+}
+
+/// A flash's size, in the units a person reads.
+///
+/// A size and a sector count identify a place only together with the medium they
+/// are on. A plan therefore draws the loader's own answer to which medium it is
+/// addressing on the row after this one, as [`medium_row`] describes.
 ///
 /// The sector size is guarded. `block::list` reads it from sysfs, where a zero is
 /// reachable, and a divide by zero on the frame thread crashes the window.
 fn geometry(flash: &FlashInfo) -> String {
     let sectors = flash.size_bytes / u64::from(flash.sector_size.max(1));
-    let medium = match flash.medium {
-        Some(medium) => format!(" on {}", medium.name()),
-        None => String::new(),
-    };
     format!(
-        "{} ({sectors} sectors of {} bytes){medium}",
+        "{} ({sectors} sectors of {} bytes)",
         human_bytes(flash.size_bytes),
         flash.sector_size
     )
@@ -7920,6 +7944,52 @@ mod tests {
         );
     }
 
+    /// The plan screen draws the loader's answer to which medium it is addressing
+    /// as a row of its own, in core's words, and draws no row where nothing was
+    /// asked. A clone draws one for each end.
+    #[test]
+    fn the_plan_screen_names_the_medium_the_loader_is_addressing() {
+        let app = an_app();
+        let mut plan = a_plan();
+        plan.medium =
+            MediumAnswer::Answered(pyrographer_core::codec::rockusb::StorageMedium::SpiNor);
+        let words = drawn(|ui| write_plan(&app, &plan, ui));
+        assert!(
+            words.contains("SPI NOR, the medium the loader is addressing"),
+            "{words}"
+        );
+
+        plan.medium = MediumAnswer::NotAnswered("the command failed".to_string());
+        let words = drawn(|ui| write_plan(&app, &plan, ui));
+        assert!(words.contains("not reported."), "{words}");
+
+        plan.medium = MediumAnswer::NotAsked;
+        let words = drawn(|ui| write_plan(&app, &plan, ui));
+        assert!(!words.contains("medium"), "{words}");
+
+        let mut destination = a_plan();
+        destination.medium =
+            MediumAnswer::Answered(pyrographer_core::codec::rockusb::StorageMedium::Emmc);
+        let clone = ClonePlan {
+            source: destination.flash.clone(),
+            source_medium: MediumAnswer::Answered(
+                pyrographer_core::codec::rockusb::StorageMedium::SpiNor,
+            ),
+            destination,
+        };
+        let words = drawn(|ui| clone_plan(&app, &clone, ui));
+        assert!(words.contains("source medium"), "{words}");
+        assert!(
+            words.contains("SPI NOR, the medium the loader is addressing"),
+            "{words}"
+        );
+        assert!(words.contains("destination medium"), "{words}");
+        assert!(
+            words.contains("eMMC, the medium the loader is addressing"),
+            "{words}"
+        );
+    }
+
     /// A write that begins outside every partition, on a bootloader the plan
     /// recognized, names it in core's sentence. With no partition after it, the
     /// plain "no partition" line is not drawn as well.
@@ -8130,9 +8200,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             chip_version: vec![0x38, 0x38, 0x35, 0x33],
             soc: None,
             touches: Touches::Partitions(vec![
@@ -8184,9 +8254,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             chip_version: vec![0x36, 0x37, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             soc: Some(Soc::parse("rk3576").expect("pinned")),
             read_back: ReadBack::PerWindow,
@@ -8410,9 +8480,9 @@ mod tests {
                 source: FlashInfo {
                     size_bytes: 122_142_720 * 512,
                     sector_size: 512,
-                    medium: None,
                     chip_id: None,
                 },
+                source_medium: MediumAnswer::NotAsked,
                 destination: a_plan(),
             }),
             confirmation: Confirmation::asked_of(ConfirmBy::Coordinate, &Chosen::Usb(a_device(14))),
@@ -9396,9 +9466,9 @@ mod tests {
             source: FlashInfo {
                 size_bytes: 122_142_720 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            source_medium: MediumAnswer::NotAsked,
             destination: a_plan(),
         };
         let words = drawn(|ui| clone_plan(&app, &clone, ui));
@@ -9580,9 +9650,9 @@ mod tests {
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             chip_version: vec![0x36, 0x37, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
             soc: Some(Soc::parse("rk3576").expect("pinned")),
             read_back: ReadBack::PerWindow,

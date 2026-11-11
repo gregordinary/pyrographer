@@ -336,6 +336,7 @@ The plan names:
 - The sector range and the byte range
 - The padding out to the last whole sector
 - The flash the range sits in
+- The storage medium the loader is addressing, in its own words, on a board in loader mode
 - The loader's raw answer, and the gate's verdict on it
 - When the write is read back and compared
 - The partitions the write lands in, how much of each, and what each holds now

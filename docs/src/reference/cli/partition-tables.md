@@ -144,6 +144,7 @@ from the backup GPT in the device's last sector.
                boot             229376 sectors
                rootfs           121872384 sectors
   flash        58.24 GiB (122142720 sectors of 512 bytes)
+  medium       eMMC, the medium the loader is addressing
   loader says  36 37 35 33 00 00 00 00 00 00 00 00 00 00 00 00  "6753............"
   named SoC    rk3576: the loader's answer matches
 

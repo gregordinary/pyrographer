@@ -23,11 +23,11 @@ use pyrographer_core::partition::TableFormat;
 use pyrographer_core::testing::{
     CHIP_VERSION, FLASH_SECTORS, a_boards_partitions, cbw, cbw_with_subcode, gpt_copy, gpt_table,
     partition_head, scripted_chip_version, scripted_gpt, scripted_holdings, scripted_info,
-    scripted_plan, scripted_plan_with_gpt, scripted_read, sector,
+    scripted_plan, scripted_plan_with_gpt, scripted_read, scripted_storage_medium, sector,
 };
 use pyrographer_core::transport::testing::{ScriptedSerial, ScriptedTransport, SerialStep, Step};
 use pyrographer_core::uboot::{Gadget, GadgetDevice, INTERRUPT};
-use pyrographer_core::verbs::{TableAction, Touches, WritePlan};
+use pyrographer_core::verbs::{MediumAnswer, TableAction, Touches, WritePlan};
 
 use super::*;
 use crate::platform::{BoxedReader, BoxedWriter, PickedBlob, PickedImage};
@@ -419,7 +419,7 @@ fn an_agent_that_falls_out_of_step_leaves_a_connection_that_has_to_be_reopened()
 fn planning_a_write_asks_the_board_and_leaves_a_plan_waiting_to_be_agreed_to() {
     // The survey, then the read of `uboot`'s start that says what it holds.
     let mut steps = scripted_plan_with_gpt(1, &a_boards_partitions());
-    steps.extend(scripted_holdings(6, 16384, &partition_head(b"ANDROID!")).0);
+    steps.extend(scripted_holdings(7, 16384, &partition_head(b"ANDROID!")).0);
     let mut session = a_session(steps);
 
     run(
@@ -566,10 +566,11 @@ fn scripted_repair(entries: &[Vec<u8>]) -> Vec<Step> {
 
     let mut steps = scripted_info(1); // geometry: tags 1, 2
     steps.extend(scripted_chip_version(3)); // the loader: tag 3
-    steps.extend(scripted_read(4, 1, primary)); // the damaged primary, at sector 1
-    steps.extend(scripted_read(5, backup_lba, backup_header)); // the backup header
-    steps.extend(scripted_read(6, backup_array_lba, sector(&backup_array))); // its array
-    let (scan, next) = scripted_holdings(7, 1, &partition_head(b"")); // from sector 1
+    steps.extend(scripted_storage_medium(4)); // the medium
+    steps.extend(scripted_read(5, 1, primary)); // the damaged primary, at sector 1
+    steps.extend(scripted_read(6, backup_lba, backup_header)); // the backup header
+    steps.extend(scripted_read(7, backup_array_lba, sector(&backup_array))); // its array
+    let (scan, next) = scripted_holdings(8, 1, &partition_head(b"")); // from sector 1
     steps.extend(scan);
     steps.extend(scripted_read(next, 0, vec![0u8; 1024])); // the disk's front
     steps
@@ -642,9 +643,10 @@ fn planning_a_repair_on_a_healthy_table_fails_rather_than_waiting() {
 
     let mut steps = scripted_info(1);
     steps.extend(scripted_chip_version(3));
-    steps.extend(scripted_gpt(4, &entries));
-    steps.extend(scripted_read(6, backup_lba, backup_header));
-    steps.extend(scripted_read(7, backup_array_lba, sector(&backup_array)));
+    steps.extend(scripted_storage_medium(4)); // the medium
+    steps.extend(scripted_gpt(5, &entries));
+    steps.extend(scripted_read(7, backup_lba, backup_header));
+    steps.extend(scripted_read(8, backup_array_lba, sector(&backup_array)));
     let mut session = a_session(steps);
     let soc = Soc::parse("rk3576").expect("pinned");
 
@@ -668,14 +670,16 @@ fn planning_a_repair_on_a_healthy_table_fails_rather_than_waiting() {
 #[test]
 fn authoring_a_gpt_parses_the_layout_and_leaves_a_plan_waiting() {
     // `execute` reads the geometry to parse the layout, then `plan_author_gpt` reads
-    // the geometry and the loader again: info is two commands, chip_version one. It
+    // the geometry and the loader's two answers: info is two commands, chip_version
+    // and the medium one each. It
     // reads the sectors its primary covers for a bootloader, and then the disk's
     // first two sectors for the JH7110 boot ROM's fix-up.
     let mut steps = scripted_info(1); // execute's info: tags 1, 2
     steps.extend(scripted_info(3)); // the verb's info: tags 3, 4
     steps.extend(scripted_chip_version(5)); // the loader: tag 5
+    steps.extend(scripted_storage_medium(6)); // the medium
     let (scan, tag) = pyrographer_core::testing::scripted_holdings(
-        6,
+        7,
         0,
         &vec![0u8; pyrographer_core::codec::contents::PROBE_LEN],
     );
@@ -738,9 +742,9 @@ fn a_plan_awaiting_a_coordinate(destination: &DeviceInfo) -> Pending {
             flash: FlashInfo {
                 size_bytes: FLASH_SECTORS * 512,
                 sector_size: 512,
-                medium: None,
                 chip_id: None,
             },
+            medium: MediumAnswer::NotAsked,
             chip_version: CHIP_VERSION.to_vec(),
             soc: None,
             touches: Touches::NoTable,
@@ -973,10 +977,10 @@ fn a_busy_board_cannot_be_re_pointed_and_its_agent_comes_home_to_it() {
 fn a_clone_plan_borrows_both_boards_and_hands_both_back() {
     // The target (destination) answers a full survey and the reads of each
     // partition's start, then the read of its front, where the clone begins
-    // outside every partition. The source answers one info read, which is all
-    // `plan_clone` asks of the board being copied.
+    // outside every partition. The source answers its geometry and its medium,
+    // which is all `plan_clone` asks of the board being copied.
     let mut steps = scripted_plan_with_gpt(1, &a_boards_partitions());
-    let mut tag = 6;
+    let mut tag = 7;
     for lba in [16384, 24576, 32768, 0] {
         let (reads, next) = scripted_holdings(tag, lba, &partition_head(b""));
         steps.extend(reads);
@@ -984,7 +988,9 @@ fn a_clone_plan_borrows_both_boards_and_hands_both_back() {
     }
     let mut session = a_session(steps);
     session.select_source(a_device("003", 14), a_device("003", 14));
-    session.source.opened(an_agent(scripted_info(1)));
+    session.source.opened(an_agent(
+        [scripted_info(1), scripted_storage_medium(3)].concat(),
+    ));
 
     let work = session
         .start(Task::PlanClone { soc: None }, 0.0, no_wake())
@@ -1182,7 +1188,6 @@ fn resetting_a_board_closes_it() {
     session.target.flash = Some(FlashInfo {
         size_bytes: 1024,
         sector_size: 512,
-        medium: None,
         chip_id: None,
     });
 
@@ -2768,7 +2773,8 @@ fn scripted_capability(tag: u32, reply: [u8; 8]) -> Vec<Step> {
 fn planning_a_firmware_package_leaves_one_plan_waiting() {
     let mut steps = scripted_info(1);
     steps.extend(scripted_chip_version(3));
-    steps.extend(scripted_capability(4, [0, 0x01, 0, 0, 0, 0, 0, 0]));
+    steps.extend(scripted_storage_medium(4)); // the medium
+    steps.extend(scripted_capability(5, [0, 0x01, 0, 0, 0, 0, 0, 0]));
     let mut session = a_session(steps);
     let package = pyrographer_core::testing::firmware_package_for_a_board();
     let soc = Soc::parse("rk3576").expect("pinned");
@@ -2806,7 +2812,8 @@ fn planning_a_firmware_package_leaves_one_plan_waiting() {
 fn a_firmware_plan_through_a_loader_without_new_idb_is_refused_on_its_screen() {
     let mut steps = scripted_info(1);
     steps.extend(scripted_chip_version(3));
-    steps.extend(scripted_capability(4, [0; 8]));
+    steps.extend(scripted_storage_medium(4)); // the medium
+    steps.extend(scripted_capability(5, [0; 8]));
     let mut session = a_session(steps);
     let package = pyrographer_core::testing::firmware_package_for_a_board();
 

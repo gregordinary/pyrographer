@@ -15,36 +15,6 @@ use crate::transport::{Control, Transport};
 use crate::{Error, Result};
 use std::time::Duration;
 
-/// The storage medium a backend is writing to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Medium {
-    /// Raw NOR flash.
-    Nor,
-    /// Raw NAND flash.
-    Nand,
-    /// An eMMC device.
-    Emmc,
-    /// An SD card.
-    Sd,
-}
-
-impl Medium {
-    /// The medium's display name.
-    ///
-    /// It is the counterpart of [`rockusb::StorageMedium::name`], for the medium a
-    /// backend reports with its geometry. Every LBA a verb takes is an offset into
-    /// one medium. A size or a sector count identifies a place only together with
-    /// the medium, so a front-end shows this name beside them.
-    pub fn name(self) -> &'static str {
-        match self {
-            Medium::Nor => "NOR flash",
-            Medium::Nand => "NAND flash",
-            Medium::Emmc => "eMMC",
-            Medium::Sd => "SD",
-        }
-    }
-}
-
 /// When a backend can prove that what it wrote is what the flash holds.
 ///
 /// Every write is read back, and the read-back cannot be turned off. When it runs
@@ -147,8 +117,6 @@ pub struct Caps {
     pub can_erase: bool,
     /// Whether the backend exposes a partition table.
     pub has_partitions: bool,
-    /// The storage medium, where known without an [`info`](FlashAgent::info) call.
-    pub medium: Option<Medium>,
     /// Whether the backend can verify a write by reading it back, and therefore
     /// whether the read-only `verify` verb can run.
     ///
@@ -187,8 +155,6 @@ pub struct FlashInfo {
     pub size_bytes: u64,
     /// Logical sector size in bytes: the unit the LBA verbs address in.
     pub sector_size: u32,
-    /// The storage medium, where the backend can tell.
-    pub medium: Option<Medium>,
     /// The flash chip's identifier, where the backend can read one.
     pub chip_id: Option<Vec<u8>>,
 }
@@ -720,7 +686,6 @@ impl<T: Transport> RockusbAgent<T> {
             // rockusb reports geometry, not what kind of part is behind it.
             // Nothing in the flash-info payload distinguishes an eMMC from raw
             // NAND with confidence, so the backend does not guess.
-            medium: None,
             chip_id: Some(chip_id),
         })
     }
@@ -1135,7 +1100,6 @@ impl<T: Transport> DfuAgent<T> {
         FlashInfo {
             size_bytes,
             sector_size: u32::from(self.functional.transfer_size),
-            medium: None,
             chip_id: None,
         }
     }
@@ -2189,7 +2153,6 @@ impl<T: Transport> FlashAgent<T> {
             FlashAgent::Rockusb(_) => Caps {
                 can_erase: false,
                 has_partitions: true,
-                medium: None,
                 // The loader reads, so it verifies -- and it reads the whole flash
                 // by LBA, so a raw-LBA dump and a clone span the device.
                 can_verify: true,
@@ -2204,7 +2167,6 @@ impl<T: Transport> FlashAgent<T> {
             FlashAgent::Dfu(_) => Caps {
                 can_erase: false,
                 has_partitions: true,
-                medium: None,
                 can_verify: true,
                 can_address_raw_lba: false,
             },
@@ -3738,7 +3700,6 @@ mod tests {
         let info = pollster::block_on(agent.info()).expect("info needs no device read");
         assert_eq!(info.sector_size, u32::from(DFU_XFER));
         assert_eq!(info.size_bytes, 300);
-        assert_eq!(info.medium, None);
     }
 
     /// The DFU capabilities, on which a front-end disables buttons:

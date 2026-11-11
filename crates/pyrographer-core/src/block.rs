@@ -240,7 +240,6 @@ impl BlockAgent {
         FlashInfo {
             size_bytes: self.device.bytes,
             sector_size: self.device.logical_block,
-            medium: None,
             // A block device has no flash chip to identify. What identifies one
             // here is its model string, which is not a chip id and is not
             // offered as one.
@@ -257,7 +256,6 @@ impl BlockAgent {
         Caps {
             can_erase: false,
             has_partitions: true,
-            medium: None,
             can_verify: true,
             can_address_raw_lba: true,
         }

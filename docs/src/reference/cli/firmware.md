@@ -100,6 +100,7 @@ RK3576 by rockchip, version 1.0.0.
   loader file  36 37 35 33 "6753" (rk3576)
   capability   NEW_IDB set: the loader writes an RKNS ID block
   flash        58.24 GiB (122142720 sectors of 512 bytes)
+  medium       eMMC, the medium the loader is addressing
   loader says  36 37 35 33 00 00 00 00 00 00 00 00 00 00 00 00  "6753............"
   named SoC    rk3576: the loader's answer matches
 
