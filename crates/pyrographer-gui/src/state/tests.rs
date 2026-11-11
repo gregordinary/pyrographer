@@ -3246,3 +3246,32 @@ fn a_flash_plan_is_a_gate_confirmed_by_the_phones_coordinate() {
     let (_, confirmed) = session.confirm_android().expect("the coordinate confirms");
     assert!(matches!(confirmed, AndroidConfirmed::Flash(_)));
 }
+
+/// After a maskrom upload, a tab asks the browser for its boards once a second
+/// for ten seconds, and not before the board has had a second to leave.
+#[test]
+fn a_loader_watch_asks_once_a_second_for_ten_seconds() {
+    let mut watch = LoaderWatch::start(5.0);
+    assert!(!watch.due(5.5), "the board is still on its way off the bus");
+    assert!(watch.due(6.0));
+    assert!(!watch.due(6.5), "once per interval");
+    assert!(watch.due(7.0));
+    assert_eq!(watch.next_at(), 8.0);
+    assert!(!watch.expired(14.9));
+    assert!(watch.expired(15.0));
+    assert!(
+        !watch.due(15.0),
+        "and not at all once it has run its course"
+    );
+}
+
+/// The watch ends early once a Rockchip loader is listed, and not for the
+/// maskrom board that was uploaded to.
+#[test]
+fn a_loader_watch_is_satisfied_by_a_listed_loader() {
+    let mut maskrom = a_device("", 0);
+    maskrom.mode = Mode::Maskrom;
+    assert!(!LoaderWatch::satisfied_by(std::slice::from_ref(&maskrom)));
+    assert!(!LoaderWatch::satisfied_by(&[]));
+    assert!(LoaderWatch::satisfied_by(&[maskrom, a_device("", 0)]));
+}

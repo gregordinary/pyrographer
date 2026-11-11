@@ -5719,9 +5719,20 @@ fn success(report: &Report, ui: &mut egui::Ui) {
             for note in chip_claim(chip.as_deref()) {
                 ui.weak(note);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             ui.weak(
                 "The board re-enumerates in loader mode. When it reappears in the device list, \
                  select it.",
+            );
+            // A tab cannot scan, so it asks the browser for its boards for ten
+            // seconds (`LoaderWatch`). Whether a loader appears that way rests on
+            // the browser keeping its permission, which is unverified, so the way
+            // that always works is said too.
+            #[cfg(target_arch = "wasm32")]
+            ui.weak(
+                "The board re-enumerates in loader mode. For ten seconds, this tab asks the \
+                 browser for the boards it may use. A loader this browser was allowed before \
+                 appears in the list. Otherwise, use Choose a board... and pick it there.",
             );
             // **Where the two halves meet.** When the loader that was uploaded is a
             // RAM-booted U-Boot rather than a bare rockusb responder, the board's

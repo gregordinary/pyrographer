@@ -721,6 +721,19 @@ a USB-serial adapter, whose vendor ID names FTDI or WCH and never the board. The
 port by the adapter's USB IDs, such as "USB-serial adapter 0403:6001". To confirm a recovery,
 pick the port again, as you do for a write.
 
+### Uploading a loader in the browser
+
+After *Upload loader...*, the maskrom device leaves the bus and the board comes back as a loader,
+a different device. For ten seconds, the tab asks the browser for the boards it may use, once a
+second, and stops when a loader is listed. A loader presents a serial string, and a browser keeps
+a lasting permission for a device that has one. A loader you allowed on this page before therefore
+appears in the list on its own `[UNVERIFIED]`. The first time, use *Choose a board...* and pick it
+there.
+
+Every board running a given loader presents the same serial string. One permission granted to a
+loader therefore covers that loader on every board. The list is not a way to confirm a write, so
+that breadth does not reach a write's gate.
+
 ### Ingenic bootstrap in the browser
 
 The Ingenic bootstrap runs in the web flasher too, with one extra step. After the bootstrap, choose

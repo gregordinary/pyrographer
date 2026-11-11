@@ -25,6 +25,8 @@ use pyrographer_core::{Error, Result};
 use crate::platform::{
     self, PickedBlob, PickedImage, PickedSink, SerialWire, Shared, Wake, Wire, share,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::state::LoaderWatch;
 use crate::state::{
     Aim, AndroidConfirmed, AndroidTask, Board, Chosen, ConfirmBy, Confirmed, LayoutSource, Session,
     Task, lock,
@@ -857,6 +859,11 @@ pub struct App {
     #[cfg(target_arch = "wasm32")]
     listing: Option<Slot<Result<Vec<pyrographer_core::discovery::DeviceInfo>>>>,
 
+    /// The re-asking that follows a maskrom upload, while it runs. Web only.
+    /// Natively the bus is polled anyway. See [`LoaderWatch`](crate::state::LoaderWatch).
+    #[cfg(target_arch = "wasm32")]
+    loader_watch: Option<LoaderWatch>,
+
     /// The range a dump will read, held while somebody chooses where to put it.
     ///
     /// It is captured at the button press, so what runs is what was on the screen
@@ -954,6 +961,8 @@ impl App {
             repick_missed: false,
             #[cfg(target_arch = "wasm32")]
             listing: None,
+            #[cfg(target_arch = "wasm32")]
+            loader_watch: None,
         };
 
         // The boards this origin was already granted, asked for once at startup.
@@ -1080,7 +1089,11 @@ impl App {
         }
 
         self.session.harvest();
-        self.session.harvest_bootstrap();
+        if self.session.harvest_bootstrap() {
+            self.bootstrap_harvested(now);
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.tick_loader_watch(now);
         self.session.harvest_ingenic_bootstrap(now);
         self.session.harvest_android();
         self.session.harvest_recovery();
@@ -1278,6 +1291,20 @@ impl App {
             Ok(None) => {}
             Err(error) => self.failed(error),
         }
+    }
+
+    /// A maskrom upload has just ended, and its board has left the bus.
+    ///
+    /// A tab starts asking the browser for its boards, as
+    /// [`LoaderWatch`](crate::state::LoaderWatch) describes. Natively `harvest_bootstrap` has already forced a rescan, and the
+    /// loader appears in it, so there is nothing to start.
+    fn bootstrap_harvested(&mut self, now: f64) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.loader_watch = Some(LoaderWatch::start(now));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = now;
     }
 
     /// If it is time and nothing is running, rescan the bus.
@@ -3226,9 +3253,38 @@ impl App {
         self.listing = None;
 
         match listed {
-            Ok(devices) => self.session.devices_seen(devices, now),
+            Ok(devices) => {
+                // A loader listed is what a watch after an upload waits for.
+                if LoaderWatch::satisfied_by(&devices) {
+                    self.loader_watch = None;
+                }
+                self.session.devices_seen(devices, now);
+            }
             Err(error) => self.failed(error),
         }
+    }
+
+    /// Ask the browser for its boards again if a watch after an upload is due, and
+    /// ask for the frame the next question needs.
+    ///
+    /// Nothing else draws a frame while the window sits still, so the watch asks
+    /// for its own. It ends when [`LoaderWatch::expired`] says so, or earlier, in
+    /// [`collect_listed`](Self::collect_listed), once a loader is listed.
+    fn tick_loader_watch(&mut self, now: f64) {
+        let Some(mut watch) = self.loader_watch else {
+            return;
+        };
+        if watch.expired(now) {
+            self.loader_watch = None;
+            return;
+        }
+        if !self.is_listing() && watch.due(now) {
+            self.relist();
+        }
+        self.loader_watch = Some(watch);
+        let wait = (watch.next_at() - now).max(0.05);
+        self.ctx
+            .request_repaint_after(std::time::Duration::from_secs_f64(wait));
     }
 
     /// Pick the destination again, to confirm a write.

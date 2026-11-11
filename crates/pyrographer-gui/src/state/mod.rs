@@ -62,6 +62,74 @@ use crate::platform::{self, Handle, PickedBlob, PickedImage, Wake};
 /// enough that the scan does not run constantly.
 const RESCAN_SECONDS: f64 = 1.0;
 
+/// A tab's bounded re-asking of the browser for its boards, after a maskrom
+/// upload.
+///
+/// Natively the bus is polled, and the board that re-enumerates in loader mode
+/// appears in the next scan. A tab cannot scan. It can ask the browser which boards
+/// this page may use, which needs no gesture, and a loader appears there only if
+/// the browser kept a permission for it. A loader presents a serial string, and a
+/// browser keeps the permission of a device with one **\[UNVERIFIED\]**. So after an
+/// upload the tab asks again once a second, for the ten seconds the CLI's watcher
+/// waits, and stops once a Rockchip loader is listed.
+///
+/// It holds no clock. The caller passes the frame time, as everything here does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoaderWatch {
+    until: f64,
+    next: f64,
+}
+
+impl LoaderWatch {
+    /// How long the tab keeps asking, in seconds: the window the CLI's watcher
+    /// waits after `db`.
+    pub const SECONDS: f64 = 10.0;
+
+    /// How often the tab asks, in seconds.
+    pub const EVERY: f64 = 1.0;
+
+    /// A watch that starts now. The first question is one interval away, because
+    /// the board has only just started to leave the bus.
+    pub fn start(now: f64) -> Self {
+        Self {
+            until: now + Self::SECONDS,
+            next: now + Self::EVERY,
+        }
+    }
+
+    /// Whether to ask the browser now, and if so, when to ask next.
+    ///
+    /// It answers `true` at most once per interval, and never once the watch has
+    /// run its course.
+    pub fn due(&mut self, now: f64) -> bool {
+        if now >= self.next && !self.expired(now) {
+            self.next = now + Self::EVERY;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether the watch has run its course.
+    pub fn expired(&self, now: f64) -> bool {
+        now >= self.until
+    }
+
+    /// When the next question is due, so the caller can ask for a frame then.
+    pub fn next_at(&self) -> f64 {
+        self.next
+    }
+
+    /// Whether a listing holds what the watch waits for: a Rockchip board in
+    /// loader mode.
+    pub fn satisfied_by(devices: &[DeviceInfo]) -> bool {
+        devices.iter().any(|device| {
+            device.vendor == pyrographer_core::discovery::Vendor::Rockchip
+                && device.mode == pyrographer_core::discovery::Mode::Loader
+        })
+    }
+}
+
 /// Where a connection to one board stands.
 ///
 /// **Busy is a state, not an absence.** A job borrows the agent and hands it
