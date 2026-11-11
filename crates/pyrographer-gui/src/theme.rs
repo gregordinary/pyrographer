@@ -348,7 +348,7 @@ pub fn focus_ring(ctx: &egui::Context) {
     let visuals = ctx.style_of(ctx.theme()).visuals.clone();
     ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::new("pyrographer_focus_ring"),
+        egui::Id::unique("pyrographer_focus_ring"),
     ))
     .rect_stroke(
         ring,

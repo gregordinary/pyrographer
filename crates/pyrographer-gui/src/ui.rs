@@ -249,6 +249,11 @@ trait Explain {
     /// The visible text stays short and the accessible name grows, as WCAG 2.2 SC
     /// 2.5.3 requires. The visible label must be contained in the accessible name.
     /// `Use` and `Use /dev/sdb` therefore agree, and `Select /dev/sdb` would not.
+    ///
+    /// Name a control after whatever relates a label to it. egui's `labelled_by`
+    /// clears the name a control already has, so that the label wins, and a name
+    /// given first is lost. A field in a [`Column`] is named once
+    /// [`Column::field`] returns it.
     fn named(self, name: impl Into<String>) -> Self;
 }
 
@@ -270,11 +275,7 @@ impl Explain for egui::Response {
     }
 
     fn named(self, name: impl Into<String>) -> Self {
-        let name = name.into();
-        self.ctx.accesskit_node_builder(self.id, |node| {
-            node.set_label(name);
-        });
-        self
+        self.accessible_name(name)
     }
 }
 
@@ -314,7 +315,7 @@ fn describe(response: &egui::Response, text: &str) {
 /// which SC 2.5.3 asks for.
 fn disclosure(ui: &mut egui::Ui, name: &str, open: bool, level: Level) -> egui::Response {
     let accent = ui.visuals().hyperlink_color;
-    let icon = egui::Id::new("disclosure triangle");
+    let icon = egui::IdSalt::new("disclosure triangle");
     let side = ui.text_style_height(&level.style()) * 0.5;
     let text = egui::RichText::new(name)
         .text_style(level.style())
@@ -448,16 +449,17 @@ impl Column {
     /// A field: `label` in the column, naming the control `add` draws.
     ///
     /// A [`egui::TextEdit`], a [`egui::DragValue`] and a [`egui::ComboBox`] reach
-    /// the accessibility tree with `label: None`, because egui has no text to give
-    /// them. A screen reader announces the role and stops. The label drawn beside
-    /// one is a separate node with no relation to it.
+    /// the accessibility tree with no name a person would recognize, because egui
+    /// has no text to give them. A screen reader announces the role and stops. The
+    /// label drawn beside one is a separate node with no relation to it.
     ///
-    /// `labelled_by` relates the two, and it works here because these controls
-    /// have no direct label. When a node has a direct label, `accesskit_consumer`
-    /// composes its name from that label. When it has none, it falls back to the
-    /// `labelled_by` targets. On a button the same call would be inert, because the
-    /// button's own text wins. `add` therefore returns the field, and any buttons
-    /// it draws after the field carry their own names.
+    /// `labelled_by` relates the two. `accesskit_consumer` composes a name from a
+    /// node's direct label before it falls back to the `labelled_by` targets, so
+    /// egui clears the direct label first, and the column's label becomes the
+    /// field's name. That would replace a button's own text as well, so `add`
+    /// returns the field alone, and any buttons it draws beside the field keep
+    /// their names. A field that needs a more specific name than its label is
+    /// named on what this returns, as [`Explain::named`] describes.
     fn field(
         self,
         ui: &mut egui::Ui,
@@ -558,7 +560,7 @@ impl Gate {
 
     /// This gate's focus flag.
     fn focus_id(self) -> egui::Id {
-        egui::Id::new((GATE_FOCUS_PLACED, self as u8))
+        egui::Id::unique((GATE_FOCUS_PLACED, self as u8))
     }
 }
 
@@ -1345,7 +1347,7 @@ fn disks(app: &mut App, ui: &mut egui::Ui) {
         };
         // Whether the list is open is the window's business alone, so it is kept
         // in egui's memory, as egui's own collapsing header keeps it.
-        let id = ui.id().with("no_medium");
+        let id = ui.scope_id().with("no_medium");
         let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
         if disclosure(ui, &format!("{count} with no medium"), open, Level::Part)
             .explain(
@@ -4182,47 +4184,51 @@ fn port_field(app: &mut App, ui: &mut egui::Ui, column: Column, which: PortField
         PortField::Console => &mut app.console.port,
     };
     let ports = &app.serial_ports;
-    column.field(ui, "Port", |ui| {
-        let field = ui
-            .add(
+    // Named once the field is in its column, not inside the row. The column's label
+    // relates itself to the field and takes its name, as `Column::field` describes,
+    // so a name given inside the row would be replaced by plain "Port" -- the same
+    // word for the BootROM's port and the console's.
+    column
+        .field(ui, "Port", |ui| {
+            let field = ui.add(
                 egui::TextEdit::singleline(port)
                     .hint_text("/dev/ttyUSB0")
                     .desired_width(FIELD_WIDTH),
-            )
-            .named(name);
-        let menu = ui.menu_button("Ports", |ui| match ports {
-            Ok(listed) if listed.is_empty() => {
-                ui.weak("This machine lists no serial ports.");
-            }
-            Ok(listed) => {
-                for listed in listed {
-                    let label = match &listed.by_id {
-                        Some(by_id) => format!(
-                            "{}  {}",
-                            listed.path,
-                            by_id.rsplit('/').next().unwrap_or(by_id)
-                        ),
-                        None => listed.path.clone(),
-                    };
-                    if ui.button(label).clicked() {
-                        chosen = Some(listed.path.clone());
-                        ui.close();
+            );
+            let menu = ui.menu_button("Ports", |ui| match ports {
+                Ok(listed) if listed.is_empty() => {
+                    ui.weak("This machine lists no serial ports.");
+                }
+                Ok(listed) => {
+                    for listed in listed {
+                        let label = match &listed.by_id {
+                            Some(by_id) => format!(
+                                "{}  {}",
+                                listed.path,
+                                by_id.rsplit('/').next().unwrap_or(by_id)
+                            ),
+                            None => listed.path.clone(),
+                        };
+                        if ui.button(label).clicked() {
+                            chosen = Some(listed.path.clone());
+                            ui.close();
+                        }
                     }
                 }
-            }
-            Err(error) => {
-                ui.weak(error.to_string());
-            }
-        });
-        relist = menu
-            .response
-            .named(match which {
-                PortField::Recovery => "Ports on this machine, for the BootROM's port",
-                PortField::Console => "Ports on this machine, for the console's port",
-            })
-            .clicked();
-        field
-    });
+                Err(error) => {
+                    ui.weak(error.to_string());
+                }
+            });
+            relist = menu
+                .response
+                .named(match which {
+                    PortField::Recovery => "Ports on this machine, for the BootROM's port",
+                    PortField::Console => "Ports on this machine, for the console's port",
+                })
+                .clicked();
+            field
+        })
+        .named(name);
     if let Some(path) = chosen {
         match which {
             PortField::Recovery => app.recover.port = path,
@@ -4662,7 +4668,7 @@ fn recovery_job_panel(app: &App, job: &crate::state::RecoveryJob, ui: &mut egui:
         },
     );
 
-    let id = ui.id().with("recovery_transcript");
+    let id = ui.scope_id().with("recovery_transcript");
     let seen = job.bytes_seen();
     let cached: Option<(u64, String)> = ui.memory(|memory| memory.data.get_temp(id));
     let text = match cached {
@@ -4679,7 +4685,7 @@ fn recovery_job_panel(app: &App, job: &crate::state::RecoveryJob, ui: &mut egui:
     // there have been.
     let events = job.events_seen();
     if events > 0 {
-        let id = ui.id().with("recovery_transfer");
+        let id = ui.scope_id().with("recovery_transfer");
         let cached: Option<(u64, String)> = ui.memory(|memory| memory.data.get_temp(id));
         let lines = match cached {
             Some((at, lines)) if at == events => lines,
@@ -5119,7 +5125,7 @@ fn console_job_panel(job: &crate::state::ConsoleJob, ui: &mut egui::Ui) {
         // bytes the session has *seen*, not the tail's length -- the tail stops
         // growing the moment it is full, and a session that has filled it is
         // exactly the one whose text is still moving.
-        let id = ui.id().with("console_transcript");
+        let id = ui.scope_id().with("console_transcript");
         let seen = job.bytes_seen();
         let cached: Option<(u64, String)> = ui.memory(|memory| memory.data.get_temp(id));
         let text = match cached {
@@ -7327,7 +7333,7 @@ fn partitions(
         Which::Target => "partitions of the target",
         Which::Source => "partitions of the source",
     };
-    let id = egui::Id::new(salt);
+    let id = egui::Id::unique(salt);
     let mut open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(true);
     let toggle = column.row(ui, "Partitions", |ui| {
         disclosure(

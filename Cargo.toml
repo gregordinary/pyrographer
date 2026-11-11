@@ -48,7 +48,15 @@ nusb = "0.2.9"
 serial2 = "0.2.37"
 
 pico-args = "0.5"
-eframe = "0.36"
+
+# The default features stay on, `system_fonts` among them. It finds a system font
+# for a glyph egui's own fonts lack, which cover Latin, Greek and Cyrillic, so a
+# file name or a partition label in another script reads as itself rather than as
+# boxes -- on the plan a person confirms a write from, among other places. It adds
+# fontique to the native build, which dlopens libfontconfig at runtime and links
+# no C, the standing rfd's libdbus has. A tab draws such a glyph on a canvas, and
+# needs none of it.
+eframe = "0.37"
 pollster = "1.0"
 
 # Native file dialogs, and a picked `Blob` on the web. `file-handle-inner` is
@@ -56,7 +64,7 @@ pollster = "1.0"
 # `Blob`, so it slices, so the web flasher streams instead of buffering an image
 # it cannot hold. `gtk3` stays off: it would pull `gtk-sys` and real C linkage,
 # where the default backend only dlopens libdbus at runtime.
-rfd = { version = "0.17", features = ["file-handle-inner"] }
+rfd = { version = "0.18", features = ["file-handle-inner"] }
 
 # The web build. `js-sys` is not a fourth dependency in any meaningful sense --
 # it ships with wasm-bindgen and web-sys is built on it -- but the WebUSB
