@@ -3395,23 +3395,10 @@ fn cmd_db(mut args: pico_args::Arguments) -> Run {
     // `device` was refused above unless it is Rockchip, so matching its vendor
     // is matching Rockchip.
     //
-    // The watcher sends the new device nothing, so the message claims no more
-    // than a new device on the bus. Whether a loader answers is settled by the
-    // next command: every verb probes a maskrom-flagged board before trusting
-    // it.
-    match await_loader(device, &present_before) {
-        Some(found) => println!(
-            "Loader uploaded. A new Rockchip device appeared at {}:{}. `list` can still \
-             report it as maskrom, because this loader keeps the bcdUSB flag even. The next \
-             command sent to it checks that a loader answers.",
-            found.bus_id, found.device_address
-        ),
-        None => println!(
-            "Loader uploaded. The board did not reappear within ten seconds. Run `list` to \
-             check. A full U-Boot answers on the board's serial port rather than on the bus, \
-             and `console` reads it."
-        ),
-    }
+    println!(
+        "{}",
+        upload_report(await_loader(device, &present_before).as_ref())
+    );
     Ok(())
 }
 
@@ -5192,6 +5179,34 @@ fn await_loader(before: &DeviceInfo, present_before: &[DeviceInfo]) -> Option<De
     None
 }
 
+/// What `db` says once the upload is done, given the board the watcher found.
+///
+/// The watcher sends the new device nothing, so the report claims no more than its
+/// descriptors do. A loader that presents a serial string is classified as one,
+/// and is named so. A device still classified as maskrom is reported with the
+/// reason. Either way, the next command sent to it probes it before trusting it,
+/// as [`DeviceInfo::probe_settles_mode`] describes.
+fn upload_report(found: Option<&DeviceInfo>) -> String {
+    match found {
+        Some(found) if found.mode == Mode::Loader => format!(
+            "Loader uploaded. A Rockchip loader appeared at {}:{}.",
+            found.bus_id, found.device_address
+        ),
+        Some(found) => format!(
+            "Loader uploaded. A new Rockchip device appeared at {}:{}. `list` reports it as \
+             {}, because it keeps the bcdUSB flag even and presents no serial string. The \
+             next command sent to it checks that a loader answers.",
+            found.bus_id,
+            found.device_address,
+            found.mode.name()
+        ),
+        None => "Loader uploaded. The board did not reappear within ten seconds. Run `list` to \
+                 check. A full U-Boot answers on the board's serial port rather than on the \
+                 bus, and `console` reads it."
+            .to_string(),
+    }
+}
+
 /// Whether `found` can be the board that left the bus as `before`.
 ///
 /// It must be the same vendor, on the same bus, at an address that was not on the
@@ -5217,14 +5232,18 @@ fn is_returned_board(
 /// [`open_ingenic_dfu`]. An Android device has no flash agent, and is refused in
 /// the words of [`verbs::flash_agent_refusal`]. For a Rockchip device, the mode in
 /// the descriptors is a claim, not a finding. The bcdUSB flag is odd on a loader
-/// that sets it. The RK3576 SPL loader does not set it, and runs
-/// rockusb behind the even flag of the maskrom it replaced.
+/// that sets it. The RK3576 SPL loader and the RK3588 usbplug do not set it, and
+/// run rockusb behind the even flag of the maskrom they replaced. Their serial
+/// string is what classifies them as loaders, as
+/// [`discovery::classify_rockchip`] describes, and two boards are its evidence.
 ///
 /// The open itself does not settle an even flag either. The RK3576 BootROM
 /// presents the same vendor interface and bulk pair a loader does, with nothing
 /// serving the endpoints. Claiming the interface therefore succeeds on both. One
-/// probe command settles it: a loader answers `TEST_UNIT_READY`, and a BootROM's
-/// dead endpoints fault. A board that brings no answer back is refused as maskrom,
+/// probe command settles it, whichever mode the serial string made of the board:
+/// a loader answers `TEST_UNIT_READY`, and a BootROM's dead endpoints fault. See
+/// [`DeviceInfo::probe_settles_mode`]. A board that brings no answer back is refused
+/// as maskrom,
 /// and the hint names the upload that changes that. A board whose answer is refused
 /// is a loader, and that refusal is the error reported.
 ///
@@ -5258,7 +5277,7 @@ async fn open_rockchip_loader(device: &DeviceInfo) -> Result<FlashAgent<UsbTrans
     }
     let transport = UsbTransport::open(device).await?;
     let mut agent = RockusbAgent::new(transport);
-    if device.mode == Mode::Maskrom && !agent.probe_loader().await? {
+    if device.probe_settles_mode() && !agent.probe_loader().await? {
         return Err(Error::WrongMode {
             found: "maskrom",
             needed: "loader",
@@ -6190,6 +6209,34 @@ mod tests {
             ),
             "nor a new board on another bus"
         );
+    }
+
+    /// `db` names a returned board a loader when its descriptors say so, and gives
+    /// the reason when they still say maskrom.
+    #[test]
+    fn the_upload_report_names_what_came_back() {
+        // The RK3576 SPL loader: an even flag, and a serial string.
+        let loader = DeviceInfo {
+            bcd_usb: 0x0200,
+            device_address: 15,
+            ..a_device()
+        };
+        assert_eq!(
+            upload_report(Some(&loader)),
+            "Loader uploaded. A Rockchip loader appeared at 003:15."
+        );
+
+        let unnamed = DeviceInfo {
+            mode: Mode::Maskrom,
+            ..loader
+        };
+        let said = upload_report(Some(&unnamed));
+        assert!(said.contains("at 003:15"), "{said}");
+        assert!(said.contains("reports it as maskrom"), "{said}");
+        assert!(said.contains("no serial string"), "{said}");
+        assert!(said.contains("checks that a loader answers"), "{said}");
+
+        assert!(upload_report(None).contains("did not reappear"));
     }
 
     /// The flags are taken out of the command line before the positional

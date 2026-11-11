@@ -59,7 +59,7 @@ pyrographer capability
 ```
 
 ```text
-Device:       2207:350b (maskrom)
+Device:       2207:350b (loader)
 Capability:   3f 07 00 00 00 00 00 00
   yes direct LBA
   yes vendor storage
@@ -75,7 +75,7 @@ This loader set bits pyrographer has no name for: 10 04 00 00 00 00 00 00
 ```
 
 This reply is from the usbplug loader on an RK3588 board. That loader keeps the even `bcdUSB`
-flag, so the heading reads maskrom although a loader answered, as
+flag and presents a serial string, so the heading reads loader, as
 [Listing devices](index.md#listing-devices) describes.
 
 The flags are the loader's own account of itself, and can disagree with what pyrographer

@@ -28,11 +28,16 @@ each phone maker uses its own. Its mode reads `fastboot` or `ADB`, whatever vend
 That includes a Rockchip device booted into Android. Neither mode reads flash back, so the block
 verbs refuse an Android device.
 
-The mode column is a claim, read from the low bit of `bcdUSB`. An odd flag means a loader, and
-pyrographer trusts it. An even flag means either the BootROM or a loader that does not set the
-flag. The RK3576 SPL loader and the RK3588 usbplug loader both leave it even.
+The mode column is a claim, read from the low bit of `bcdUSB` and the serial string. An odd
+flag means a loader, and pyrographer trusts it. An even flag means either the BootROM or a loader
+that does not set the flag. The RK3576 SPL loader and the RK3588 usbplug loader both leave it
+even.
 
-The device-bound commands settle an even flag by asking. They open the board and send one probe
+Both loaders present a serial string, and the BootROM on both presents no string at all. An even
+flag with a serial string is therefore listed as a loader. Two boards are the evidence for that
+reading.
+
+The device-bound commands settle every even flag by asking. They open the board and send one probe
 command, which a running loader answers. A BootROM presents the same bulk endpoints with nothing
 serving them, so it fails the probe. The command then refuses, names the mode as maskrom, and
 points to [`db`](bootstrapping.md#bringing-a-maskrom-board-to-loader-mode).

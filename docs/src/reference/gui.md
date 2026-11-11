@@ -61,7 +61,7 @@ drive are listed too. Each row shows the board's mode:
 | Mode | What it means |
 |---|---|
 | `loader` | A loader is running and the flash is reachable. |
-| `maskrom` | The bcdUSB flag reports the BootROM. Some loaders present the same even flag, the RK3576 SPL and the RK3588 usbplug among them, so *Open* probes the board to confirm the mode. A board running its BootROM needs a loader first: select the board and use *Upload loader...*. |
+| `maskrom` | The board presents an even bcdUSB flag and no serial string, which is what the BootROM presents. *Open* probes the board to confirm the mode. A board running its BootROM needs a loader first: select the board and use *Upload loader...*. |
 | `mass storage` | The board re-enumerated as a USB mass-storage device, and the host operating system owns it as a disk. Open it from [Disks](#disks). |
 | `boot ROM` | An Ingenic device is running its USB boot ROM, which has no flash commands. [Bootstrap it](#bootstrapping-an-ingenic-board) to DFU first. |
 | `DFU` | An Ingenic device is running a DFU-capable U-Boot. Its flash is reachable as named alt-settings. |
@@ -166,9 +166,9 @@ they are for.
 
 On success, the maskrom USB device disconnects, and the board re-enumerates as a new device at a
 new address. On an RK3576, this takes somewhat over three seconds, and on an RK3588S, under one.
-The window clears the old selection and rescans. When the board reappears, select it. It can
-still be listed as `maskrom`, because some loaders present an even bcdUSB flag, and *Open*
-probes the board to confirm the mode.
+The window clears the old selection and rescans. When the board reappears, select it. A loader
+that presents a serial string, as the RK3576 SPL and the RK3588 usbplug do, is listed as
+`loader`. *Open* probes the board to confirm the mode either way.
 
 The container parse, the upload and the re-enumeration are verified on an RK3576 and an RK3588S
 through the CLI's `db`. The window's own run of this flow is `[UNVERIFIED]` against hardware.

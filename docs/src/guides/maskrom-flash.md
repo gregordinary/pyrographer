@@ -62,9 +62,7 @@ pyrographer db --soc rk3588 --loader MiniLoaderAll.bin
 This loader's chip field holds 38 38 35 33 "8853" (rk3588).
 Uploading 166.01 KiB...
 Uploaded 166.01 KiB in 0.3s.
-Loader uploaded. A new Rockchip device appeared at 003:8. `list` can still report it as
-maskrom, because this loader keeps the bcdUSB flag even. The next command sent to it checks
-that a loader answers.
+Loader uploaded. A Rockchip loader appeared at 003:8.
 ```
 
 Check that the loader answers, and read the size of the eMMC:
@@ -75,17 +73,18 @@ pyrographer info
 ```
 
 ```text
-Device:       2207:350b (maskrom)
+Device:       2207:350b (loader)
 Chip version: 16 bytes
   hex         38 38 35 33 ff ff ff ff ff ff ff ff ff ff ff ff
   ascii       8853............
-Device:       2207:350b (maskrom)
+Device:       2207:350b (loader)
 Flash ID:     45 4d 4d 43 20
 Flash size:   28.91 GiB (60620800 sectors of 512 bytes)
 ```
 
-The heading still reads maskrom, because this loader keeps the even flag. The replies come from
-the loader. Note the sector count, which [Clearing a stale backup GPT](#clearing-a-stale-backup-gpt)
+The heading reads loader. This loader keeps the even bcdUSB flag the BootROM presents, and adds
+a serial string the BootROM does not. Each command still probes the board before it trusts the
+heading. The replies come from the loader. Note the sector count, which [Clearing a stale backup GPT](#clearing-a-stale-backup-gpt)
 uses.
 
 If every command after the upload reports maskrom, no loader answered. Power-cycle the board

@@ -1799,10 +1799,10 @@ fn mode_label(device: &DeviceInfo, ui: &mut egui::Ui) {
         Mode::Maskrom => {
             ui.colored_label(ui.visuals().warn_fg_color, "maskrom")
                 .explain(
-                    "The bcdUSB flag reports that the BootROM is running. If it is, the flash \
-                     cannot be reached until a loader is uploaded into SRAM. Some loaders present \
-                     the same even flag, so Open probes the board to confirm the mode. Upload \
-                     loader is for a board in maskrom.",
+                    "The board presents an even bcdUSB flag and no serial string, which is what \
+                     the BootROM presents. If the BootROM is running, the flash cannot be \
+                     reached until a loader is uploaded into SRAM. Open probes the board to \
+                     confirm the mode. Upload loader is for a board in maskrom.",
                 );
         }
         Mode::BootRom => {

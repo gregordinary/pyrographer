@@ -281,11 +281,30 @@ pub struct DeviceInfo {
     pub device: web_sys::UsbDevice,
 }
 
+impl DeviceInfo {
+    /// Whether opening this device settles its mode with a probe before trusting it.
+    ///
+    /// True for a Rockchip device behind an even `bcdUSB` flag, whichever mode its
+    /// serial string made of it. The BootROM presents the vendor interface and bulk
+    /// pair a loader does, with nothing serving the endpoints, so claiming the
+    /// interface succeeds on both. One `TEST_UNIT_READY` tells them apart: a loader
+    /// answers, and a BootROM's endpoints fault. [`classify_rockchip`] reads the
+    /// even flag together with the serial string, and that reading rests on two
+    /// boards. The probe is what the board itself says.
+    pub fn probe_settles_mode(&self) -> bool {
+        self.vendor == Vendor::Rockchip
+            && matches!(self.mode, Mode::Maskrom | Mode::Loader)
+            && self.bcd_usb & 1 == 0
+    }
+}
+
 /// Name the backend that owns a device, and the mode it is in, from its
 /// descriptors. `None` is a device no backend of pyrographer's claims.
 ///
 /// It is the rule both builds share. The native [`list`] runs it over every device
 /// on the bus. The web build runs it over the one device a chooser returned.
+/// `serial` is the device's serial-number string, if it presents one. Only the
+/// Rockchip rule reads it, as [`classify_rockchip`] describes.
 ///
 /// The interfaces are asked first. A device presenting [`FASTBOOT_INTERFACE`] or
 /// [`ADB_INTERFACE`] is Android, whatever its vendor ID says. Only a device with
@@ -299,6 +318,7 @@ pub fn classify(
     vendor_id: u16,
     product_id: u16,
     bcd_usb: u16,
+    serial: Option<&str>,
     interfaces: &[InterfaceClass],
 ) -> Option<(Vendor, Mode)> {
     if let Some(mode) = classify_android(interfaces) {
@@ -308,7 +328,10 @@ pub fn classify(
         .iter()
         .any(|interface| interface.class == CLASS_MASS_STORAGE);
     match Vendor::from_vid(vendor_id)? {
-        Vendor::Rockchip => Some((Vendor::Rockchip, classify_rockchip(bcd_usb, mass_storage))),
+        Vendor::Rockchip => Some((
+            Vendor::Rockchip,
+            classify_rockchip(bcd_usb, mass_storage, serial),
+        )),
         Vendor::Ingenic => Some((
             Vendor::Ingenic,
             classify_ingenic(product_id, mass_storage, interfaces),
@@ -363,6 +386,7 @@ pub fn list() -> Result<Vec<DeviceInfo>> {
                 dev.vendor_id(),
                 dev.product_id(),
                 dev.usb_version(),
+                serial_string(&dev).as_deref(),
                 &interfaces,
             )?;
             Some(DeviceInfo {
@@ -377,6 +401,22 @@ pub fn list() -> Result<Vec<DeviceInfo>> {
             })
         })
         .collect())
+}
+
+/// A Rockchip device's serial-number string, or `None`.
+///
+/// Linux and macOS cache the string as they enumerate, so this does no device
+/// I/O there. Windows usually caches it too, and where it has not, the string is
+/// fetched from the hub without opening the device. A fetch that fails reads as
+/// no string, which leaves an even flag classified as maskrom and settled by the
+/// probe, as it was before the string was read. Only [`classify_rockchip`] reads
+/// the string, so only a Rockchip device is asked.
+#[cfg(not(target_arch = "wasm32"))]
+fn serial_string(device: &nusb::DeviceInfo) -> Option<String> {
+    if device.vendor_id() != ROCKCHIP_VID {
+        return None;
+    }
+    device.get_serial_number_string().wait().ok().flatten()
 }
 
 /// The chain of hub ports a device hangs from, where the native USB stack reports
@@ -399,31 +439,40 @@ fn port_chain(_device: &nusb::DeviceInfo) -> Vec<u8> {
 /// Classify a Rockchip device from its descriptors.
 ///
 /// Rockchip encodes the mode in the low bit of `bcdUSB`. Odd advertises loader,
-/// and even advertises maskrom. Treat the even case as a **claim, not a finding**.
+/// and even advertises maskrom. The even flag does not hold to that: the RK3576
+/// SPL loader and the RK3588 usbplug both run rockusb behind it, verified on
+/// hardware.
 ///
-/// The RK3576 SPL loader runs rockusb behind an even flag, verified on hardware.
-/// In the descriptors, that loader is therefore indistinguishable from the maskrom
-/// it replaced. [`Mode::Maskrom`] is a mode to probe rather than trust. A verb
-/// settles an even flag by opening the device and sending a `TEST_UNIT_READY`, then
-/// the probe command. Only a device that faults every command is a real BootROM.
+/// The serial string tells them apart. On both boards measured, the BootROM
+/// presents no string descriptors at all. The loader presents a serial string:
+/// `Rockchip` on the RK3576, `rockchip` on the RK3588. An even flag with a
+/// serial string is therefore a loader, and an even flag without one is maskrom.
 ///
-/// An odd flag is trusted as loader, because no device has been seen to run maskrom
-/// behind one. A decoded mode is still a starting point for the verbs, not a final
-/// answer.
+/// Only the string's presence is read. Its text names no board, because every
+/// board running a given loader presents the same one. An empty string counts as
+/// none, which is how a browser can report a device without one.
+///
+/// Both answers are still **claims, not findings**. Two boards are the evidence,
+/// and a BootROM on another part could present a string. A verb therefore settles
+/// every even flag by opening the device and sending a `TEST_UNIT_READY`, as
+/// [`DeviceInfo::probe_settles_mode`] describes. Only a device that faults it is a
+/// real BootROM. An odd flag is trusted as loader, because no device has been seen
+/// to run maskrom behind one.
 ///
 /// A device that re-enumerated as mass storage is neither. Its low bit would
 /// classify it as one of two modes it is not in, so the interface class is checked
 /// first. [`classify`] has already set aside a device presenting an Android
 /// interface, for the same reason.
 ///
-/// The rule takes two plain arguments, which either build can supply.
-pub fn classify_rockchip(bcd_usb: u16, mass_storage: bool) -> Mode {
+/// The rule takes plain arguments, which either build can supply.
+pub fn classify_rockchip(bcd_usb: u16, mass_storage: bool, serial: Option<&str>) -> Mode {
+    let has_serial = serial.is_some_and(|serial| !serial.is_empty());
     if mass_storage {
         Mode::MassStorage
-    } else if bcd_usb & 1 == 0 {
-        Mode::Maskrom
-    } else {
+    } else if bcd_usb & 1 == 1 || has_serial {
         Mode::Loader
+    } else {
+        Mode::Maskrom
     }
 }
 
@@ -539,7 +588,8 @@ pub(crate) fn webusb_interfaces(device: &web_sys::UsbDevice) -> Vec<InterfaceCla
 ///
 /// `bcdUSB` is reconstructed, because the browser splits it into three numbers and
 /// the Rockchip mode convention is carried in its low bit. `2.0.1` is `0x0201`,
-/// which is odd, and so a loader.
+/// which is odd, and so a loader. The serial string comes from `serialNumber`,
+/// which a browser reports without opening the device.
 #[cfg(target_arch = "wasm32")]
 pub fn describe_webusb(device: &web_sys::UsbDevice) -> Result<DeviceInfo> {
     let bcd_usb = bcd_usb(
@@ -552,6 +602,7 @@ pub fn describe_webusb(device: &web_sys::UsbDevice) -> Result<DeviceInfo> {
         device.vendor_id(),
         device.product_id(),
         bcd_usb,
+        device.serial_number().as_deref(),
         &webusb_interfaces(device),
     )
     .ok_or_else(|| {
@@ -582,18 +633,93 @@ mod tests {
     #[test]
     fn an_even_bcd_usb_is_maskrom_and_an_odd_one_is_loader() {
         // The values Rockchip parts actually advertise.
-        assert_eq!(classify_rockchip(0x0200, false), Mode::Maskrom);
-        assert_eq!(classify_rockchip(0x0201, false), Mode::Loader);
+        assert_eq!(classify_rockchip(0x0200, false, None), Mode::Maskrom);
+        assert_eq!(classify_rockchip(0x0201, false, None), Mode::Loader);
         // The rule is the low bit, not the value, so it holds for a part that
         // advertises something else entirely.
-        assert_eq!(classify_rockchip(0x0110, false), Mode::Maskrom);
-        assert_eq!(classify_rockchip(0x0301, false), Mode::Loader);
+        assert_eq!(classify_rockchip(0x0110, false, None), Mode::Maskrom);
+        assert_eq!(classify_rockchip(0x0301, false, None), Mode::Loader);
     }
 
     #[test]
     fn a_mass_storage_interface_outranks_the_bcd_usb_rule() {
-        assert_eq!(classify_rockchip(0x0201, true), Mode::MassStorage);
-        assert_eq!(classify_rockchip(0x0200, true), Mode::MassStorage);
+        assert_eq!(classify_rockchip(0x0201, true, None), Mode::MassStorage);
+        assert_eq!(classify_rockchip(0x0200, true, None), Mode::MassStorage);
+    }
+
+    /// The descriptors two boards presented, measured on hardware: the BootROM
+    /// and the loader behind the same vendor ID and the same even flag, told apart
+    /// by the serial string only the loader presents.
+    #[test]
+    fn an_even_flag_with_a_serial_string_is_a_loader() {
+        let rockusb = InterfaceClass::new(0xff, 0x06, 0x05);
+        // An RK3576 (H96 Max M9): the BootROM, then the SPL loader.
+        assert_eq!(
+            classify(ROCKCHIP_VID, 0x350e, 0x0200, None, &[rockusb]),
+            Some((Vendor::Rockchip, Mode::Maskrom))
+        );
+        assert_eq!(
+            classify(ROCKCHIP_VID, 0x350e, 0x0200, Some("Rockchip"), &[rockusb]),
+            Some((Vendor::Rockchip, Mode::Loader))
+        );
+        // An RK3588S (NanoPi R6S): the BootROM, then the usbplug loader.
+        assert_eq!(
+            classify(ROCKCHIP_VID, 0x350b, 0x0200, None, &[rockusb]),
+            Some((Vendor::Rockchip, Mode::Maskrom))
+        );
+        assert_eq!(
+            classify(ROCKCHIP_VID, 0x350b, 0x0200, Some("rockchip"), &[rockusb]),
+            Some((Vendor::Rockchip, Mode::Loader))
+        );
+    }
+
+    /// A browser can report a device with no serial string as an empty one. It
+    /// is no string, so it cannot turn a BootROM into a loader.
+    #[test]
+    fn an_empty_serial_string_is_no_serial_string() {
+        assert_eq!(classify_rockchip(0x0200, false, Some("")), Mode::Maskrom);
+    }
+
+    /// The serial string can only add a loader. An odd flag is a loader without
+    /// one, and mass storage outranks it as it outranks the flag.
+    #[test]
+    fn the_serial_string_neither_overrides_an_odd_flag_nor_mass_storage() {
+        assert_eq!(classify_rockchip(0x0201, false, None), Mode::Loader);
+        assert_eq!(
+            classify_rockchip(0x0201, false, Some("Rockchip")),
+            Mode::Loader
+        );
+        assert_eq!(
+            classify_rockchip(0x0200, true, Some("Rockchip")),
+            Mode::MassStorage
+        );
+    }
+
+    /// A Rockchip device with these descriptors, for the probe rule.
+    fn rockchip(bcd_usb: u16, mode: Mode) -> DeviceInfo {
+        DeviceInfo {
+            vendor: Vendor::Rockchip,
+            vendor_id: ROCKCHIP_VID,
+            product_id: 0x350e,
+            bcd_usb,
+            mode,
+            bus_id: "001".to_string(),
+            device_address: 5,
+            port_chain: Vec::new(),
+        }
+    }
+
+    /// Every even flag is probed, whichever mode the serial string made of it. An
+    /// odd flag is trusted, and a mode the interfaces named is not a claim.
+    #[test]
+    fn an_open_probes_every_even_flag() {
+        assert!(rockchip(0x0200, Mode::Maskrom).probe_settles_mode());
+        assert!(rockchip(0x0200, Mode::Loader).probe_settles_mode());
+        assert!(!rockchip(0x0201, Mode::Loader).probe_settles_mode());
+        assert!(!rockchip(0x0200, Mode::MassStorage).probe_settles_mode());
+        let mut ingenic = rockchip(0x0200, Mode::BootRom);
+        ingenic.vendor = Vendor::Ingenic;
+        assert!(!ingenic.probe_settles_mode());
     }
 
     /// The DFU interface the post-bootstrap gadget presents.
@@ -647,11 +773,17 @@ mod tests {
         // What a Rockchip loader advertises: 2.0.1, and the low bit is what says
         // so.
         assert_eq!(bcd_usb(2, 0, 1), 0x0201);
-        assert_eq!(classify_rockchip(bcd_usb(2, 0, 1), false), Mode::Loader);
+        assert_eq!(
+            classify_rockchip(bcd_usb(2, 0, 1), false, None),
+            Mode::Loader
+        );
 
         // And a maskrom: 2.0.0.
         assert_eq!(bcd_usb(2, 0, 0), 0x0200);
-        assert_eq!(classify_rockchip(bcd_usb(2, 0, 0), false), Mode::Maskrom);
+        assert_eq!(
+            classify_rockchip(bcd_usb(2, 0, 0), false, None),
+            Mode::Maskrom
+        );
 
         // Each number lands in its own nibble, so a version that uses all three
         // still comes back whole.
@@ -698,7 +830,7 @@ mod tests {
     fn every_interface_the_web_chooser_filters_on_has_a_backend() {
         for interface in USB_INTERFACE_FILTERS {
             assert_eq!(
-                classify(0x1234, 0x5678, 0x0200, &[interface]).map(|(vendor, _)| vendor),
+                classify(0x1234, 0x5678, 0x0200, None, &[interface]).map(|(vendor, _)| vendor),
                 Some(Vendor::Android),
                 "the chooser offers {interface:?}, which no backend claims"
             );
@@ -728,7 +860,7 @@ mod tests {
     fn a_phone_presenting_mtp_before_adb_is_an_adb_device() {
         let mtp = InterfaceClass::new(0x06, 0x01, 0x01);
         assert_eq!(
-            classify(0x18d1, 0x4ee2, 0x0200, &[mtp, ADB_INTERFACE]),
+            classify(0x18d1, 0x4ee2, 0x0200, None, &[mtp, ADB_INTERFACE]),
             Some((Vendor::Android, Mode::Adb))
         );
     }
@@ -749,21 +881,21 @@ mod tests {
     #[test]
     fn an_android_interface_on_rockchips_vendor_id_is_android_not_rockusb() {
         assert_eq!(
-            classify(ROCKCHIP_VID, 0x0006, 0x0200, &[ADB_INTERFACE]),
+            classify(ROCKCHIP_VID, 0x0006, 0x0200, None, &[ADB_INTERFACE]),
             Some((Vendor::Android, Mode::Adb))
         );
         assert_eq!(
-            classify(ROCKCHIP_VID, 0x0006, 0x0201, &[FASTBOOT_INTERFACE]),
+            classify(ROCKCHIP_VID, 0x0006, 0x0201, None, &[FASTBOOT_INTERFACE]),
             Some((Vendor::Android, Mode::Fastboot))
         );
         // The rockusb interface on the same vendor ID is still Rockchip's.
         let rockusb = InterfaceClass::new(0xff, 0x06, 0x05);
         assert_eq!(
-            classify(ROCKCHIP_VID, 0x350e, 0x0201, &[rockusb]),
+            classify(ROCKCHIP_VID, 0x350e, 0x0201, None, &[rockusb]),
             Some((Vendor::Rockchip, Mode::Loader))
         );
         assert_eq!(
-            classify(ROCKCHIP_VID, 0x350e, 0x0200, &[rockusb]),
+            classify(ROCKCHIP_VID, 0x350e, 0x0200, None, &[rockusb]),
             Some((Vendor::Rockchip, Mode::Maskrom))
         );
     }
@@ -774,15 +906,15 @@ mod tests {
     fn ingenic_devices_classify_by_product_id_unless_they_present_android() {
         let dfu = InterfaceClass::new(0xfe, 0x01, 0x02);
         assert_eq!(
-            classify(INGENIC_VID, INGENIC_DFU_PID, 0x0200, &[dfu]),
+            classify(INGENIC_VID, INGENIC_DFU_PID, 0x0200, None, &[dfu]),
             Some((Vendor::Ingenic, Mode::Dfu))
         );
         assert_eq!(
-            classify(INGENIC_VID, 0xc309, 0x0200, &[]),
+            classify(INGENIC_VID, 0xc309, 0x0200, None, &[]),
             Some((Vendor::Ingenic, Mode::BootRom))
         );
         assert_eq!(
-            classify(INGENIC_VID, 0xc309, 0x0200, &[FASTBOOT_INTERFACE]),
+            classify(INGENIC_VID, 0xc309, 0x0200, None, &[FASTBOOT_INTERFACE]),
             Some((Vendor::Android, Mode::Fastboot))
         );
     }
@@ -792,11 +924,11 @@ mod tests {
     fn a_mass_storage_interface_is_mass_storage_on_either_vendor() {
         let storage = InterfaceClass::new(CLASS_MASS_STORAGE, 0x06, 0x50);
         assert_eq!(
-            classify(ROCKCHIP_VID, 0x350e, 0x0201, &[storage]),
+            classify(ROCKCHIP_VID, 0x350e, 0x0201, None, &[storage]),
             Some((Vendor::Rockchip, Mode::MassStorage))
         );
         assert_eq!(
-            classify(INGENIC_VID, INGENIC_DFU_PID, 0x0200, &[storage]),
+            classify(INGENIC_VID, INGENIC_DFU_PID, 0x0200, None, &[storage]),
             Some((Vendor::Ingenic, Mode::MassStorage))
         );
     }
@@ -806,7 +938,10 @@ mod tests {
     #[test]
     fn a_device_no_backend_claims_is_not_classified() {
         let serial_adapter = InterfaceClass::new(0xff, 0xff, 0xff);
-        assert_eq!(classify(0x0403, 0x6001, 0x0200, &[serial_adapter]), None);
+        assert_eq!(
+            classify(0x0403, 0x6001, 0x0200, None, &[serial_adapter]),
+            None
+        );
     }
 
     /// Only the Android modes name an interface to open.

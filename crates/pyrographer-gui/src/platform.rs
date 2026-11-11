@@ -460,7 +460,7 @@ mod native {
                 }
                 let transport = UsbTransport::open(device).await?;
                 let mut agent = RockusbAgent::new(transport);
-                if device.mode == Mode::Maskrom && !agent.probe_loader().await? {
+                if device.probe_settles_mode() && !agent.probe_loader().await? {
                     return Err(Error::WrongMode {
                         found: "maskrom",
                         needed: "loader",
@@ -964,7 +964,7 @@ mod web {
                 }
                 let transport = WebUsbTransport::open(device.clone()).await?;
                 let mut agent = RockusbAgent::new(transport);
-                if info.mode == Mode::Maskrom && !agent.probe_loader().await? {
+                if info.probe_settles_mode() && !agent.probe_loader().await? {
                     return Err(Error::WrongMode {
                         found: "maskrom",
                         needed: "loader",

@@ -33,9 +33,7 @@ This loader's chip field holds 36 37 35 33 "6753" (rk3576).
 Uploading 420.01 KiB...
   100.0%  420.01 KiB of 420.01 KiB  455.10 KiB/s
 Uploaded 420.01 KiB in 0.9s.
-Loader uploaded. A new Rockchip device appeared at 003:13. `list` can still report it as
-maskrom, because this loader keeps the bcdUSB flag even. The next command sent to it checks
-that a loader answers.
+Loader uploaded. A Rockchip loader appeared at 003:13.
 ```
 
 `db` parses the file before it opens any device, and refuses a file that is not an RKBOOT
