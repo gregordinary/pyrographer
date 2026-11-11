@@ -63,10 +63,13 @@ const PINNED: &[Soc] = &[
             0x00, 0x00,
         ],
         length: 16,
-        // Measured at offset 21 of four RK3576 containers: rkbin's own
-        // `rk3576_spl_loader_v1.12.108.bin`, and three built by `boot_merger`
-        // from an `.ini` whose `[CHIP_NAME] NAME=RK3576` is what puts the bytes
-        // there. All four carry `"6753"`.
+        // Measured at offset 21 of five RK3576 containers: rkbin's own
+        // `rk3576_spl_loader_v1.12.108.bin`, three built by `boot_merger` from an
+        // `.ini` whose `[CHIP_NAME] NAME=RK3576` is what puts the bytes there, and
+        // an earlier rkbin SPL loader released 2025-04-11, the one the edk2-webflash
+        // page uploads to the ROCK 4D and the CM5 IO. All five carry `"6753"`, and
+        // the fifth parses, passes this gate and lays out an ID block whose hashes
+        // all check.
         container_chip: Some(b"6753"),
     },
     // NanoPi R6S, an RK3588S, through the usbplug loader in the
