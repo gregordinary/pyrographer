@@ -492,6 +492,14 @@ impl<T: Transport> RockusbAgent<T> {
     /// After such an ending, every command is refused with
     /// [`Error::Desynchronized`] before anything is sent.
     ///
+    /// A stalled data phase is not one of those endings on its own. Bulk-only
+    /// transport lets a device refuse a data phase by stalling the pipe, and send
+    /// the command's CSW after the host clears the halt (BOT 1.0, section 6.7.2).
+    /// Both transports clear the halt as they report the stall, so the CSW is read
+    /// next, as [`status_after_stall`](Self::status_after_stall) describes. A
+    /// device that refuses a command it does not serve can do it this way, and
+    /// the agent then stays usable.
+    ///
     /// Recovering in place would need a Bulk-Only Mass Storage Reset. The rockusb
     /// loader only borrows the mass-storage framing, and whether it implements that
     /// class request is **\[UNVERIFIED\]**. Refusing assumes nothing about the
@@ -530,27 +538,27 @@ impl<T: Transport> RockusbAgent<T> {
         let cbw = bot::build_cbw(tag, data_len, direction, &cdb[..opcode.cdb_len()]);
         self.transport.write_bulk(&cbw).await?;
 
-        let received = match data {
-            DataPhase::None => Vec::new(),
-            DataPhase::In(len) => {
-                let bytes = self.transport.read_bulk(len).await?;
-                if bytes.len() != len {
-                    return Err(Error::Protocol(format!(
-                        "{} returned {} of the {len} bytes it announced",
-                        opcode.name(),
-                        bytes.len()
-                    )));
-                }
-                bytes
-            }
-            // Short is not wrong here: the length was the question. See
-            // [`DataPhase::InAtMost`].
-            DataPhase::InAtMost(len) => self.transport.read_bulk(len).await?,
-            DataPhase::Out(bytes) => {
-                self.transport.write_bulk(bytes).await?;
-                Vec::new()
-            }
+        let phase = match data {
+            DataPhase::None => Ok(Vec::new()),
+            DataPhase::In(len) | DataPhase::InAtMost(len) => self.transport.read_bulk(len).await,
+            DataPhase::Out(bytes) => self.transport.write_bulk(bytes).await.map(|()| Vec::new()),
         };
+        let received = match phase {
+            Ok(bytes) => bytes,
+            Err(Error::Stalled { .. }) => return self.status_after_stall(opcode, tag).await,
+            Err(error) => return Err(error),
+        };
+        // Short is not wrong for `InAtMost`: the length was the question. See
+        // [`DataPhase::InAtMost`].
+        if let DataPhase::In(len) = data
+            && received.len() != len
+        {
+            return Err(Error::Protocol(format!(
+                "{} returned {} of the {len} bytes it announced",
+                opcode.name(),
+                received.len()
+            )));
+        }
 
         let csw = bot::parse_csw(&self.transport.read_bulk(bot::CSW_LEN).await?)?;
         if csw.tag != tag {
@@ -595,6 +603,49 @@ impl<T: Transport> RockusbAgent<T> {
             // A phase error is the device reporting that the host asked for
             // something it could not sequence. It is the one status that says
             // nothing about where the device now is, so the agent stays poisoned.
+            CswStatus::PhaseError => Err(Error::CommandFailed {
+                command: opcode.name(),
+                status: 2,
+            }),
+        }
+    }
+
+    /// Read the status of a command whose data phase the device stalled.
+    ///
+    /// The transport has cleared the halt, and the device sends the command's CSW
+    /// next. A CSW that answers this command puts both ends back at a command
+    /// boundary, so the agent stays usable whatever it reports. A failure is the
+    /// device refusing the command, and is returned as
+    /// [`Error::CommandFailed`]. A pass is a contradiction, a data phase refused by
+    /// a command that then succeeded, and is returned as [`Error::Protocol`]. A
+    /// phase error leaves the agent poisoned, as it does anywhere. Anything that is
+    /// not this command's CSW leaves it poisoned too, as no CSW arriving does.
+    async fn status_after_stall(&mut self, opcode: Opcode, tag: u32) -> Result<Vec<u8>> {
+        let csw = bot::parse_csw(&self.transport.read_bulk(bot::CSW_LEN).await?)?;
+        if csw.tag != tag {
+            return Err(Error::Protocol(format!(
+                "after {} stalled its data phase, a CSW tagged {:#x} answered the command tagged \
+                 {tag:#x}. The device and the host are no longer synchronized",
+                opcode.name(),
+                csw.tag
+            )));
+        }
+        match csw.status {
+            CswStatus::Failed => {
+                self.desynchronized = false;
+                Err(Error::CommandFailed {
+                    command: opcode.name(),
+                    status: 1,
+                })
+            }
+            CswStatus::Passed => {
+                self.desynchronized = false;
+                Err(Error::Protocol(format!(
+                    "{} stalled its data phase and then reported success, so the command did \
+                     not do what was asked",
+                    opcode.name()
+                )))
+            }
             CswStatus::PhaseError => Err(Error::CommandFailed {
                 command: opcode.name(),
                 status: 2,
@@ -3029,6 +3080,88 @@ mod tests {
         let error = pollster::block_on(agent.info())
             .expect_err("which is what it says when it is asked to do anything");
         assert!(matches!(error, Error::Desynchronized), "{error:?}");
+    }
+
+    /// A device that refuses a data phase by stalling it, then answers the command
+    /// with a failed CSW, has refused the command and nothing more. Both ends are
+    /// at a command boundary, so the next command goes out. A loader that does not
+    /// serve the storage-medium question can refuse it this way.
+    #[test]
+    fn a_stalled_data_phase_answered_by_a_failed_status_leaves_the_agent_usable() {
+        let transport = ScriptedTransport::new(vec![
+            cbw(1, 4, Direction::In, Opcode::GetStorageMedia, 0, 0),
+            Step::StallBulkIn,
+            csw_failed(1),
+            cbw(2, 0, Direction::Out, Opcode::TestUnitReady, 0, 0),
+            csw_passed(2),
+        ]);
+
+        let mut agent = RockusbAgent::new(transport);
+        let error = pollster::block_on(agent.storage_medium())
+            .expect_err("the loader refused the question");
+        assert!(
+            matches!(
+                error,
+                Error::CommandFailed {
+                    command: "get storage media",
+                    status: 1
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(!agent.is_desynchronized(), "the CSW answered this command");
+        pollster::block_on(agent.test_unit_ready()).expect("and the next command goes out");
+        agent.transport.assert_drained();
+    }
+
+    /// A refused write is the same: the device stalls the data it will not take,
+    /// then fails the command.
+    #[test]
+    fn a_stalled_write_answered_by_a_failed_status_leaves_the_agent_usable() {
+        let transport = ScriptedTransport::new(vec![
+            cbw(1, 512, Direction::Out, Opcode::LbaWrite, 0, 1),
+            Step::StallBulkOut,
+            csw_failed(1),
+        ]);
+
+        let mut agent = RockusbAgent::new(transport);
+        let error = pollster::block_on(agent.write(0, &[0; 512])).expect_err("refused");
+        assert!(matches!(error, Error::CommandFailed { .. }), "{error:?}");
+        assert!(!agent.is_desynchronized());
+        agent.transport.assert_drained();
+    }
+
+    /// A stall with no CSW after it is a lost exchange, as any missing CSW is.
+    #[test]
+    fn a_stalled_data_phase_with_no_status_after_it_leaves_the_agent_refusing() {
+        let transport = ScriptedTransport::new(vec![
+            cbw(1, 4, Direction::In, Opcode::GetStorageMedia, 0, 0),
+            Step::StallBulkIn,
+            Step::Timeout,
+        ]);
+
+        let mut agent = RockusbAgent::new(transport);
+        let error = pollster::block_on(agent.storage_medium()).expect_err("no status");
+        assert!(matches!(error, Error::Timeout { .. }), "{error:?}");
+        assert!(agent.is_desynchronized());
+        agent.transport.assert_drained();
+    }
+
+    /// A stall followed by a passing CSW contradicts itself. It is the command's
+    /// failure, and the CSW still answered it, so the agent stays usable.
+    #[test]
+    fn a_stalled_data_phase_that_then_passes_fails_the_command_alone() {
+        let transport = ScriptedTransport::new(vec![
+            cbw(1, 4, Direction::In, Opcode::GetStorageMedia, 0, 0),
+            Step::StallBulkIn,
+            csw_passed(1),
+        ]);
+
+        let mut agent = RockusbAgent::new(transport);
+        let error = pollster::block_on(agent.storage_medium()).expect_err("no data came");
+        assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+        assert!(!agent.is_desynchronized());
+        agent.transport.assert_drained();
     }
 
     /// The same holds for a CSW that answers a command nobody sent. That CSW

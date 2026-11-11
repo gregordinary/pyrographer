@@ -668,6 +668,17 @@ pub mod testing {
         /// The device stalls the next control-IN, as a DFU loader does when it is
         /// asked for a block its counter does not expect.
         StallControlIn,
+        /// The device stalls the next bulk read, as a mass-storage device does to
+        /// refuse a data phase it will not send.
+        ///
+        /// The real transports clear the halt and report
+        /// [`Error::Stalled`](crate::Error::Stalled). Bulk-only transport then
+        /// sends the command's status all the same, which the script supplies as
+        /// the next step.
+        StallBulkIn,
+        /// The device stalls the next bulk write, refusing a data phase it will not
+        /// take. The bytes the host offered are not checked.
+        StallBulkOut,
         /// The next transfer waits out its deadline and receives nothing, as on a
         /// wedged device.
         ///
@@ -845,6 +856,7 @@ pub mod testing {
                     what: "bulk OUT",
                     waited: std::time::Duration::from_secs(10),
                 }),
+                Step::StallBulkOut => Err(Error::Stalled { what: "bulk OUT" }),
                 other => panic!("the host wrote when the script expected {other:?}"),
             }
         }
@@ -872,6 +884,7 @@ pub mod testing {
                     what: "bulk IN",
                     waited: deadline,
                 }),
+                Step::StallBulkIn => Err(Error::Stalled { what: "bulk IN" }),
                 Step::Disconnect => Err(Error::Disconnected),
                 other => panic!("the host read when the script expected {other:?}"),
             }
