@@ -29,8 +29,11 @@ license = "MIT OR Apache-2.0"
 pyrographer-core = { path = "crates/pyrographer-core" }
 
 # 0.2.5 fixed a leak in every macOS control-IN transfer, and every DFU status
-# poll is one.
-nusb = "0.2.5"
+# poll is one. 0.2.9 fixed a lost wakeup in transfer completion: a transfer could
+# finish and its waiter go unwoken, which here reads as a timeout on a transfer
+# that landed, and then as an agent out of step with its board. Every bulk
+# transfer goes through that path.
+nusb = "0.2.9"
 
 # The native serial transport, for StarFive's UART recovery. Setting a baud rate
 # on any OS is termios/ioctl or the Win32 equivalent -- irreducible platform FFI,
