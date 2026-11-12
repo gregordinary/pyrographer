@@ -32,7 +32,7 @@ use crate::codec::rkboot::{self, LoaderImage};
 use crate::codec::rkfw::{self, Archive, PackageHeader};
 use crate::codec::rkparam;
 use crate::image::{BoxFuture, ImageReader};
-use crate::layout::{Layout, LayoutPartition};
+use crate::layout::{Layout, ListTarget};
 use crate::progress::{Cancel, Progress, ProgressSink};
 use crate::{Error, Result};
 
@@ -123,24 +123,16 @@ impl Package {
     /// it is written as a `PARM` block whose offsets depend on the medium, and a
     /// package carrying one is refused.
     ///
-    /// Two lines of the parameter shape the table beyond the `mtdparts` list:
-    ///
-    /// - **`uuid:<name>=<GUID>` pins that partition's unique GUID.** A kernel
-    ///   command line that finds its root by `PARTUUID` depends on it. A line that
-    ///   names no partition, or whose GUID does not parse, is refused.
-    /// - **The partition whose size is `-` grows to the GPT's last usable sector**,
-    ///   not to the end of the part, because the backup GPT holds the last sectors.
+    /// The parameter is read by [`Layout::parse_mtdparts`], the one reader of a
+    /// partition list `author-gpt` uses too. Its `uuid:` lines pin GUIDs. The
+    /// partition whose size is `-` grows to the GPT's last usable sector, because
+    /// the backup GPT holds the sectors after it.
     pub fn layout(&self, flash_sectors: u64) -> Result<Layout> {
-        let lines: Vec<(&str, &str)> = self
+        let gpt = self
             .parameter
             .lines()
             .filter_map(|line| line.trim().split_once(':'))
-            .map(|(key, value)| (key.trim(), value.trim()))
-            .collect();
-
-        let gpt = lines
-            .iter()
-            .any(|(key, value)| *key == "TYPE" && value.eq_ignore_ascii_case("GPT"));
+            .any(|(key, value)| key.trim() == "TYPE" && value.trim().eq_ignore_ascii_case("GPT"));
         if !gpt {
             return Err(Error::InvalidRequest(
                 "firmware package: its parameter has no 'TYPE: GPT' line, so its partitions are \
@@ -150,64 +142,14 @@ impl Package {
             ));
         }
 
-        let cmdline = lines
-            .iter()
-            .find(|(key, _)| *key == "CMDLINE")
-            .map(|(_, value)| *value)
-            .ok_or_else(|| {
-                Error::InvalidRequest(
-                    "firmware package: its parameter has no CMDLINE line, so it lists no \
-                     partitions"
-                        .to_string(),
-                )
-            })?;
-        let mtdparts = cmdline
-            .split_whitespace()
-            .find_map(|token| token.strip_prefix("mtdparts="))
-            .ok_or_else(|| {
-                Error::InvalidRequest(
-                    "firmware package: its parameter's CMDLINE has no mtdparts= in it".to_string(),
-                )
-            })?;
-
         let grow_end = gpt::grow_end(flash_sectors, SECTOR_LEN as usize)?;
-        let partitions = rkparam::parse_mtdparts_growing_to(mtdparts, 0, flash_sectors, grow_end)?;
-        let mut layout = Layout {
-            partitions: partitions
-                .into_iter()
-                .map(LayoutPartition::from_mtdparts)
-                .collect::<Result<Vec<_>>>()?,
-            disk_guid: None,
-        };
-
-        // `uuid:` is a key of its own, so its value is `<name>=<GUID>`.
-        for (_, pin) in lines.iter().filter(|(key, _)| *key == "uuid") {
-            let (name, guid) = pin.split_once('=').ok_or_else(|| {
-                Error::InvalidRequest(format!(
-                    "firmware package: the parameter line 'uuid:{pin}' is not uuid:<name>=<GUID>"
-                ))
-            })?;
-            let (name, guid) = (name.trim(), guid.trim());
-            gpt::Guid::parse(guid).map_err(|error| {
-                Error::InvalidRequest(format!(
-                    "firmware package: the parameter pins partition '{name}' to an invalid GUID: \
-                     {error}"
-                ))
-            })?;
-            let partition = layout
-                .partitions
-                .iter_mut()
-                .find(|part| part.name == name)
-                .ok_or_else(|| {
-                    Error::InvalidRequest(format!(
-                        "firmware package: the parameter pins a GUID for '{name}', which is not \
-                         one of its partitions"
-                    ))
-                })?;
-            partition.unique_guid = Some(guid.to_string());
-        }
-
-        Ok(layout)
+        Layout::parse_mtdparts(&self.parameter, ListTarget::Gpt { grow_end }, flash_sectors)
+            .map_err(|error| match error {
+                Error::InvalidRequest(why) => {
+                    Error::InvalidRequest(format!("firmware package: its parameter: {why}"))
+                }
+                other => other,
+            })
     }
 }
 

@@ -241,8 +241,19 @@ name first_lba sectors [type] [uuid=<GUID>] [bootable]
 
 Numbers are hex or decimal. A `-` in place of `sectors` grows the partition to the end of the
 device. For `author-gpt` it stops at the last sector before the backup GPT. `#` starts a
-comment. Both commands also read a board's own `mtdparts=` line from a
-file given with `--mtdparts`.
+comment.
+
+Both commands also read a Rockchip partition list from a file given with `--mtdparts`. The file
+can hold a whole parameter file, its `CMDLINE:` line, an `mtdparts=` token or the bare
+`rk29xxnand:` list. A parameter file's `uuid:<name>=<GUID>` lines pin GUIDs, as they do in a
+firmware package.
+
+A parameter file's `TYPE: GPT` line says its offsets are true LBAs. A parameter without it counts
+its offsets from the medium's base, sector `0x2000` on an eMMC. Read for the other table, every
+partition would land 4 MiB from where the file means. So `author-gpt` refuses a parameter file
+without `TYPE: GPT`, and `author-param` refuses one with it. A bare list or an `mtdparts=` token
+states neither. `author-gpt` reads its offsets as true LBAs, and `author-param` counts them from
+the medium's base.
 
 `bootable` marks the partition bootable, as `:bootable` does in an `mtdparts=` line. On a
 Rockchip layout, partition 1 is `uboot` or `security`. Mark the root filesystem, or U-Boot looks

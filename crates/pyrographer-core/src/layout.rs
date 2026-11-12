@@ -14,11 +14,13 @@
 //! same authoring path. The two input formats are these:
 //!
 //! - [`Layout::parse_mtdparts`] reads the `mtdparts=` list a Rockchip board already
-//!   carries, with the same parser [`rkparam`] uses to read a board's table. It is
-//!   exact for a parameter block. Its offsets are relative to a base
+//!   carries, or the whole parameter file around it. Its parser is the one
+//!   [`rkparam`] reads a board's table with. It is exact for a parameter block.
+//!   For one, its offsets are relative to a base
 //!   ([eMMC or NAND](crate::codec::rkparam::parse)), which it needs to resolve them
 //!   to the absolute sectors a [`Layout`] holds. This is the one place a person
-//!   must name the medium.
+//!   must name the medium. A parameter that says `TYPE: GPT` holds true LBAs, and
+//!   is read for a GPT ([`ListTarget`]).
 //! - [`Layout::parse_native`] reads pyrographer's own format, one partition per
 //!   line. Its LBAs are absolute, with no base to fix up, so it cannot place a
 //!   partition 4 MiB from where it was meant. It also carries three things a GPT
@@ -87,7 +89,8 @@ pub struct LayoutPartition {
     /// authoring synthesizes this partition's unique GUID, and `Some` means it uses
     /// this. It is kept raw for the same reason [`kind`](Self::kind) is, and the
     /// parameter format ignores it the same way. It comes from the native format's
-    /// `uuid=<GUID>` attribute, which `mtdparts` cannot express.
+    /// `uuid=<GUID>` attribute, or from a parameter file's `uuid:<name>=<GUID>` line
+    /// ([`Layout::parse_mtdparts`]).
     pub unique_guid: Option<String>,
     /// Whether the table marks it bootable.
     ///
@@ -127,59 +130,160 @@ impl LayoutPartition {
     }
 }
 
-impl Layout {
-    /// Parse an `mtdparts` value into a layout, offsets counted from `base_lba`.
-    ///
-    /// `input` takes one of three forms: the `mtdparts=rk29xxnand:<list>` from a
-    /// board's command line, the `rk29xxnand:<list>` alone, or a whole `CMDLINE:`
-    /// line carrying one. In each case, the list is parsed by the same
-    /// [`rkparam::parse_mtdparts`] that reads a board's own table. A layout authored
-    /// from an `mtdparts` line therefore means exactly what that line means on the
-    /// board it came from.
-    ///
-    /// `base_lba` is the medium's base: [`EMMC_BASE_LBA`](rkparam::EMMC_BASE_LBA)
-    /// for an eMMC, and `0` for raw NAND. An `mtdparts` offset is relative to it,
-    /// and a [`Layout`] is absolute. `flash_sectors` is what a `-` size is resolved
-    /// against.
-    pub fn parse_mtdparts(input: &str, base_lba: u64, flash_sectors: u64) -> Result<Layout> {
-        Self::parse_mtdparts_growing_to(input, base_lba, flash_sectors, flash_sectors)
-    }
-
-    /// [`parse_mtdparts`](Self::parse_mtdparts), with a partition marked to grow
-    /// ending at `grow_end` rather than at the end of the part.
-    ///
-    /// A GPT authored from the layout passes [`gpt::grow_end`], for the reason
-    /// [`parse_native_growing_to`](Self::parse_native_growing_to) gives.
-    /// `flash_sectors` still bounds where a partition can begin.
-    ///
-    /// [`gpt::grow_end`]: crate::codec::gpt::grow_end
-    pub fn parse_mtdparts_growing_to(
-        input: &str,
-        base_lba: u64,
-        flash_sectors: u64,
+/// The table a layout read from a Rockchip partition list is authored into.
+///
+/// It decides what the list's offsets count from, which parameters can be read
+/// for it, and where a partition marked to grow ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListTarget {
+    /// A GPT. The list's offsets are true LBAs, which a parameter states with a
+    /// `TYPE: GPT` line. A partition marked to grow ends at `grow_end`.
+    Gpt {
+        /// The sector after the GPT's last usable one, [`gpt::grow_end`]. The
+        /// backup GPT holds the sectors from there to the end of the part.
+        ///
+        /// [`gpt::grow_end`]: crate::codec::gpt::grow_end
         grow_end: u64,
-    ) -> Result<Layout> {
-        // Accept a whole command line, an `mtdparts=...` token, or the bare
-        // `rk29xxnand:...`: find the token if it is there, else take the input as
-        // the list itself.
-        let mtdparts = input
-            .split_whitespace()
-            .find_map(|token| token.strip_prefix("mtdparts="))
-            .unwrap_or_else(|| input.trim());
+    },
+    /// A Rockchip parameter block. The list's offsets count from `base_lba`, and a
+    /// partition marked to grow ends at the end of the part.
+    Parameter {
+        /// The medium's base: [`EMMC_BASE_LBA`](rkparam::EMMC_BASE_LBA) for an
+        /// eMMC, and `0` for raw NAND. [`rkparam::parse`] explains it.
+        base_lba: u64,
+    },
+}
+
+impl Layout {
+    /// Parse a Rockchip partition list into a layout for the `target` table.
+    ///
+    /// `input` takes any of the forms a list reaches a person in:
+    ///
+    /// - A whole parameter file
+    /// - Its `CMDLINE:` line
+    /// - The `mtdparts=rk29xxnand:<list>` token from a command line
+    /// - The `rk29xxnand:<list>` alone
+    ///
+    /// The list is parsed by [`rkparam::parse_mtdparts`], which reads a board's own
+    /// table. A layout therefore means exactly what its list means on its board. A
+    /// firmware package's parameter is read by this function too.
+    ///
+    /// A parameter file shapes the layout beyond its list:
+    ///
+    /// - **`uuid:<name>=<GUID>` pins that partition's unique GUID** in an authored
+    ///   GPT. A kernel command line that finds its root by `PARTUUID` depends on
+    ///   it. A line that names no partition, or whose GUID does not parse, is
+    ///   refused.
+    /// - **`TYPE: GPT` says the list's offsets are true LBAs.** A parameter
+    ///   without it is the legacy kind, whose offsets count from the medium's
+    ///   base. Read for the other table, either one lands every partition 4 MiB
+    ///   from where its file means on an eMMC. So a GPT is authored only from a
+    ///   `CMDLINE` line in a parameter that says `TYPE: GPT`, and a parameter block
+    ///   never from one that does. A bare list or an `mtdparts=` token states
+    ///   nothing, and is read for the table `target` names.
+    ///
+    /// `flash_sectors` bounds where a partition can begin, and is what a partition
+    /// marked to grow fills for a parameter block.
+    pub fn parse_mtdparts(input: &str, target: ListTarget, flash_sectors: u64) -> Result<Layout> {
+        let lines: Vec<(&str, &str)> = input
+            .lines()
+            .filter_map(|line| line.trim().split_once(':'))
+            .map(|(key, value)| (key.trim(), value.trim()))
+            .collect();
+        let value_of = |wanted: &str| {
+            lines
+                .iter()
+                .find(|(key, _)| *key == wanted)
+                .map(|(_, value)| *value)
+        };
+        let cmdline = value_of("CMDLINE");
+        let says_gpt = value_of("TYPE").is_some_and(|value| value.eq_ignore_ascii_case("GPT"));
+
+        let (base_lba, grow_end) = match target {
+            ListTarget::Gpt { grow_end } => {
+                if cmdline.is_some() && !says_gpt {
+                    return Err(Error::InvalidRequest(
+                        "the parameter has no 'TYPE: GPT' line, so its offsets count from the \
+                         medium's base, as a parameter block's do. A GPT holds true LBAs, and \
+                         read as those, every partition lands 4 MiB from where the file means on \
+                         an eMMC. Author a parameter block from it, or a GPT from a parameter \
+                         that says TYPE: GPT"
+                            .to_string(),
+                    ));
+                }
+                (0, grow_end)
+            }
+            ListTarget::Parameter { base_lba } => {
+                if says_gpt {
+                    return Err(Error::InvalidRequest(
+                        "the parameter says 'TYPE: GPT', so its offsets are true LBAs and it \
+                         describes a GPT. A parameter block counts its offsets from the \
+                         medium's base, and every partition would land 4 MiB from where the file \
+                         means on an eMMC. Author a GPT from it"
+                            .to_string(),
+                    ));
+                }
+                (base_lba, flash_sectors)
+            }
+        };
+
+        let list = match cmdline {
+            Some(cmdline) => mtdparts_token(cmdline).ok_or_else(|| {
+                Error::InvalidRequest(
+                    "the parameter's CMDLINE has no mtdparts= in it, so it names no partitions"
+                        .to_string(),
+                )
+            })?,
+            None => match mtdparts_token(input) {
+                Some(list) => list,
+                None if input.trim().lines().count() > 1 => {
+                    return Err(Error::InvalidRequest(
+                        "the text has no CMDLINE line and no mtdparts= list, so it names no \
+                         partitions"
+                            .to_string(),
+                    ));
+                }
+                None => input.trim(),
+            },
+        };
 
         let partitions =
-            rkparam::parse_mtdparts_growing_to(mtdparts, base_lba, flash_sectors, grow_end)?
+            rkparam::parse_mtdparts_growing_to(list, base_lba, flash_sectors, grow_end)?
                 .into_iter()
                 .map(LayoutPartition::from_mtdparts)
                 .collect::<Result<Vec<_>>>()?;
-
-        // An `mtdparts` line expresses neither partition types nor GUIDs, so an
-        // authored GPT from one gets the default type and synthesized GUIDs. A
-        // person who wants to pin either reaches for the native format.
-        Ok(Layout {
+        let mut layout = Layout {
             partitions,
             disk_guid: None,
-        })
+        };
+
+        // `uuid:` is a key of its own, so its value is `<name>=<GUID>`.
+        for (_, pin) in lines.iter().filter(|(key, _)| *key == "uuid") {
+            let (name, guid) = pin.split_once('=').ok_or_else(|| {
+                Error::InvalidRequest(format!(
+                    "the parameter line 'uuid:{pin}' is not uuid:<name>=<GUID>"
+                ))
+            })?;
+            let (name, guid) = (name.trim(), guid.trim());
+            crate::codec::gpt::Guid::parse(guid).map_err(|error| {
+                Error::InvalidRequest(format!(
+                    "the parameter pins partition '{name}' to an invalid GUID: {error}"
+                ))
+            })?;
+            let partition = layout
+                .partitions
+                .iter_mut()
+                .find(|part| part.name == name)
+                .ok_or_else(|| {
+                    Error::InvalidRequest(format!(
+                        "the parameter pins a GUID for '{name}', which is not one of its \
+                         partitions"
+                    ))
+                })?;
+            partition.unique_guid = Some(guid.to_string());
+        }
+
+        Ok(layout)
     }
 
     /// Parse pyrographer's native layout format into a layout.
@@ -472,6 +576,12 @@ pub fn check_placement(partitions: &[Partition], flash_sectors: u64) -> Result<(
     Ok(())
 }
 
+/// The list behind the first `mtdparts=` token in `text`, or `None`.
+fn mtdparts_token(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .find_map(|token| token.strip_prefix("mtdparts="))
+}
+
 /// A layout line that is not a partition.
 fn malformed(lineno: usize, line: &str) -> Error {
     Error::InvalidRequest(format!(
@@ -504,6 +614,14 @@ mod tests {
     use super::*;
 
     const FLASH_SECTORS: u64 = 122_142_720;
+
+    /// A parameter block on an eMMC, whose offsets count from its base.
+    const EMMC: ListTarget = ListTarget::Parameter {
+        base_lba: rkparam::EMMC_BASE_LBA,
+    };
+
+    /// A parameter block on raw NAND, whose offsets count from sector zero.
+    const NAND: ListTarget = ListTarget::Parameter { base_lba: 0 };
 
     /// The native format parses into a layout, in absolute sectors, with hex and
     /// decimal both read and the optional type column kept.
@@ -627,7 +745,7 @@ mod tests {
 
         let mtdparts = Layout::parse_mtdparts(
             "mtdparts=rk29xxnand:0x2000@0x2000(uboot),-@0x6000(rootfs:grow:bootable)",
-            rkparam::EMMC_BASE_LBA,
+            EMMC,
             FLASH_SECTORS,
         )
         .expect("an mtdparts line");
@@ -638,12 +756,9 @@ mod tests {
             .collect();
         assert_eq!(marks, [("uboot", false), ("rootfs", true)]);
 
-        let unknown = Layout::parse_mtdparts(
-            "rk29xxnand:0x2000@0x2000(uboot:ro)",
-            rkparam::EMMC_BASE_LBA,
-            FLASH_SECTORS,
-        )
-        .expect_err("a flag the authored table would drop");
+        let unknown =
+            Layout::parse_mtdparts("rk29xxnand:0x2000@0x2000(uboot:ro)", EMMC, FLASH_SECTORS)
+                .expect_err("a flag the authored table would drop");
         assert!(
             unknown
                 .to_string()
@@ -696,7 +811,7 @@ mod tests {
         // as the native format in the absolute sectors that base resolves to.
         let from_mtdparts = Layout::parse_mtdparts(
             "mtdparts=rk29xxnand:0x2000@0x2000(uboot),0x2000@0x4000(trust)",
-            rkparam::EMMC_BASE_LBA,
+            EMMC,
             FLASH_SECTORS,
         )
         .expect("a well-formed mtdparts line");
@@ -740,11 +855,10 @@ mod tests {
             grow_end,
         )
         .expect("a well-formed layout");
-        let mtdparts = Layout::parse_mtdparts_growing_to(
+        let mtdparts = Layout::parse_mtdparts(
             "rk29xxnand:0x2000@0x4000(boot),-@0x8000(rootfs)",
-            0,
+            ListTarget::Gpt { grow_end },
             FLASH_SECTORS,
-            grow_end,
         )
         .expect("a well-formed mtdparts line");
         for layout in [&native, &mtdparts] {
@@ -778,17 +892,112 @@ mod tests {
     /// the list itself.
     #[test]
     fn the_mtdparts_front_end_accepts_a_bare_list_or_a_whole_cmdline() {
-        let bare = Layout::parse_mtdparts("rk29xxnand:0x100@0x200(boot)", 0, FLASH_SECTORS)
+        let bare = Layout::parse_mtdparts("rk29xxnand:0x100@0x200(boot)", NAND, FLASH_SECTORS)
             .expect("a bare list");
         assert_eq!(bare.partitions[0].first_lba, 0x200);
 
         let cmdline = Layout::parse_mtdparts(
             "CMDLINE: console=ttyFIQ0 mtdparts=rk29xxnand:0x100@0x200(boot) root=/dev/mmcblk0p1",
-            0,
+            NAND,
             FLASH_SECTORS,
         )
         .expect("a whole command line");
         assert_eq!(cmdline.partitions[0].first_lba, 0x200);
+    }
+
+    /// A whole Rockchip parameter file, its keys around the list, written the
+    /// way an SDK writes one: `CMDLINE:mtdparts=` as one token.
+    fn a_parameter_file(type_line: &str) -> String {
+        format!(
+            "FIRMWARE_VER: 1.0\n\
+             MACHINE_MODEL: RK3588\n\
+             MAGIC: 0x5041524B\n\
+             CHECK_MASK: 0x80\n\
+             {type_line}\
+             CMDLINE:mtdparts=rk29xxnand:0x00002000@0x00004000(uboot),\
+             0x00020000@0x00008000(boot),-@0x00028000(rootfs:grow)\n\
+             uuid:rootfs=614e0000-0000-4b53-8000-1d28000054a9\n"
+        )
+    }
+
+    /// A whole parameter file reads for a GPT through the one reader a firmware
+    /// package's parameter goes through: the list behind a `CMDLINE:mtdparts=`
+    /// token, its offsets as true LBAs, the growing partition ending where the
+    /// backup begins, and the `uuid:` line pinning rootfs's GUID.
+    #[test]
+    fn a_whole_parameter_file_reads_for_a_gpt() {
+        let grow_end = crate::codec::gpt::grow_end(FLASH_SECTORS, 512).expect("room");
+        let layout = Layout::parse_mtdparts(
+            &a_parameter_file("TYPE: GPT\n"),
+            ListTarget::Gpt { grow_end },
+            FLASH_SECTORS,
+        )
+        .expect("a GPT parameter file");
+
+        let parts: Vec<(&str, u64, u64)> = layout
+            .partitions
+            .iter()
+            .map(|p| (p.name.as_str(), p.first_lba, p.sectors))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("uboot", 0x4000, 0x2000),
+                ("boot", 0x8000, 0x20000),
+                ("rootfs", 0x28000, grow_end - 0x28000),
+            ]
+        );
+        assert_eq!(
+            layout.partitions[2].unique_guid.as_deref(),
+            Some("614e0000-0000-4b53-8000-1d28000054a9")
+        );
+    }
+
+    /// A parameter's `TYPE` decides what its offsets count from, and a list read
+    /// for the other table would land every partition 4 MiB away on an eMMC. So a
+    /// legacy parameter does not author a GPT, a GPT parameter does not author a
+    /// parameter block, and each authors its own.
+    #[test]
+    fn a_parameter_authors_only_the_table_its_offsets_are_for() {
+        let gpt = ListTarget::Gpt {
+            grow_end: FLASH_SECTORS - 33,
+        };
+        let legacy = a_parameter_file("");
+        let error = Layout::parse_mtdparts(&legacy, gpt, FLASH_SECTORS)
+            .expect_err("legacy offsets are not true LBAs");
+        assert!(error.to_string().contains("no 'TYPE: GPT' line"), "{error}");
+        let block = Layout::parse_mtdparts(&legacy, EMMC, FLASH_SECTORS)
+            .expect("a legacy parameter authors a parameter block");
+        assert_eq!(
+            block.partitions[0].first_lba, 0x6000,
+            "counted from the base"
+        );
+
+        let error = Layout::parse_mtdparts(&a_parameter_file("TYPE: GPT\n"), EMMC, FLASH_SECTORS)
+            .expect_err("GPT offsets are not counted from a base");
+        assert!(error.to_string().contains("says 'TYPE: GPT'"), "{error}");
+
+        // A bare list states nothing, and is read for the table named.
+        Layout::parse_mtdparts("rk29xxnand:0x100@0x4000(boot)", gpt, FLASH_SECTORS)
+            .expect("a bare list for a GPT");
+    }
+
+    /// Text that names no list is refused for what it lacks, not parsed as one.
+    #[test]
+    fn a_parameter_with_no_list_is_refused() {
+        let error = Layout::parse_mtdparts(
+            "TYPE: GPT\nCMDLINE: console=ttyFIQ0\n",
+            ListTarget::Gpt {
+                grow_end: FLASH_SECTORS - 33,
+            },
+            FLASH_SECTORS,
+        )
+        .expect_err("a CMDLINE with no list");
+        assert!(error.to_string().contains("no mtdparts="), "{error}");
+
+        let error = Layout::parse_mtdparts("FIRMWARE_VER: 1.0\nMAGIC: 0x5041524B\n", NAND, 1 << 20)
+            .expect_err("no CMDLINE and no list");
+        assert!(error.to_string().contains("no CMDLINE line"), "{error}");
     }
 
     /// A layout whose partitions overlap is refused: a fresh table cannot have two

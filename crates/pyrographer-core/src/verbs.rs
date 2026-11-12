@@ -7216,14 +7216,13 @@ mod tests {
     fn a_bootable_flag_reaches_the_authored_gpt() {
         let (path, mut agent) = a_block_agent("bootable-author", FIXUP_DISK_SECTORS);
         let grow_end = gpt::grow_end(FIXUP_DISK_SECTORS, 512).expect("a GPT fits");
-        let layout = Layout::parse_mtdparts_growing_to(
-            "CMDLINE: console=ttyS2 mtdparts=rk29xxnand:0x800@0x800(uboot),\
-             -@0x1000(rootfs:grow:bootable)",
-            0,
+        let layout = Layout::parse_mtdparts(
+            "TYPE: GPT\n\
+             CMDLINE:mtdparts=rk29xxnand:0x800@0x800(uboot),-@0x1000(rootfs:grow:bootable)\n",
+            crate::layout::ListTarget::Gpt { grow_end },
             FIXUP_DISK_SECTORS,
-            grow_end,
         )
-        .expect("a parameter line");
+        .expect("a parameter file");
 
         let plan = pollster::block_on(plan_author_gpt(&mut agent, &layout, None)).expect("a plan");
         let marks: Vec<(&str, bool)> = plan

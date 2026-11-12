@@ -30,7 +30,7 @@ use pyrographer_core::discovery::{self, DeviceInfo, Mode};
 use pyrographer_core::fill::FillReport;
 use pyrographer_core::firmware::{self, Package};
 use pyrographer_core::image::{SyncReader, SyncWriter};
-use pyrographer_core::layout::Layout;
+use pyrographer_core::layout::{Layout, ListTarget};
 use pyrographer_core::partition::{Partition, PartitionTable, TableFormat};
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::recovery::{self, RecoveryPlan, RecoveryRequest};
@@ -236,12 +236,16 @@ AUTHOR OPTIONS (author-param, author-gpt):
                                   several from sector 0. A GPT is absolute and takes
                                   no medium.
     --layout <file>               A native-format layout: one partition per line,
-                                  `name first_lba sectors [type] [uuid=<GUID>]`, hex
-                                  or decimal, `-` to grow to the end, `#` for a
-                                  comment. For author-gpt the type, the uuid=, and a
-                                  `disk-guid <GUID>` line are read. author-param
-                                  ignores them.
-    --mtdparts <file>             A file holding a board's own `mtdparts=` line.
+                                  `name first_lba sectors [type] [uuid=<GUID>]
+                                  [bootable]`, hex or decimal, `-` to grow to the
+                                  end, `#` for a comment. For author-gpt the type,
+                                  the uuid=, and a `disk-guid <GUID>` line are read.
+                                  author-param ignores them.
+    --mtdparts <file>             A Rockchip partition list: a whole parameter file,
+                                  its CMDLINE line, an `mtdparts=` token, or the bare
+                                  list. author-gpt takes a parameter file only if it
+                                  says TYPE: GPT, and author-param only if it does
+                                  not.
     --from-block <file>           author-param only: an existing parameter's whole
                                   text, framed verbatim, with FIRMWARE_VER and every
                                   other key kept.
@@ -2336,7 +2340,7 @@ fn render_segmented_plan(device: &Chosen, plan: &SegmentedPlan) -> String {
 enum AuthorSource {
     /// A native-format layout file: `name first_lba sectors [type]` lines.
     Layout(String),
-    /// A file of `mtdparts=` text, a board's own partition line.
+    /// A file holding a Rockchip partition list, or the parameter file around one.
     Mtdparts(String),
     /// A file of an existing parameter's whole text, framed verbatim, keys and all.
     Block(String),
@@ -2463,7 +2467,13 @@ fn cmd_author_param(mut args: pico_args::Arguments) -> Run {
                 ParamAuthorSource::Layout(&layout)
             }
             AuthorSource::Mtdparts(path) => {
-                layout = Layout::parse_mtdparts(&read(path)?, medium.base_lba(), flash_sectors)?;
+                layout = Layout::parse_mtdparts(
+                    &read(path)?,
+                    ListTarget::Parameter {
+                        base_lba: medium.base_lba(),
+                    },
+                    flash_sectors,
+                )?;
                 ParamAuthorSource::Layout(&layout)
             }
             AuthorSource::Block(path) => {
@@ -2490,15 +2500,16 @@ fn cmd_author_param(mut args: pico_args::Arguments) -> Run {
 
 /// Where the partition layout an `author-gpt` reads comes from.
 ///
-/// The native format or a board's `mtdparts` line, the two absolute-LBA layout
-/// front-ends. A GPT is not built from parameter text, so it takes no
-/// `--from-block`. A GPT has no medium base, so an `mtdparts` line is resolved at
-/// base zero, and its offsets are the absolute sectors a GPT addresses.
+/// The native format or a Rockchip partition list, the two absolute-LBA layout
+/// front-ends. A GPT is not framed from parameter text, so it takes no
+/// `--from-block`. A GPT has no medium base, so an `mtdparts` list is resolved at
+/// base zero, and its offsets are the absolute sectors a GPT addresses. A whole
+/// parameter file is read only where it says `TYPE: GPT`, which states that.
 #[derive(Debug, PartialEq, Eq)]
 enum GptSource {
     /// A native-format layout file, with its optional types and GUID overrides.
     Layout(String),
-    /// A file of `mtdparts=` text, resolved as absolute LBAs.
+    /// A file holding a Rockchip partition list, resolved as absolute LBAs.
     Mtdparts(String),
 }
 
@@ -2585,9 +2596,11 @@ fn cmd_author_gpt(mut args: pico_args::Arguments) -> Run {
         let flash = agent.info().await?;
         let flash_sectors = flash.size_bytes / u64::from(flash.sector_size);
 
-        // A GPT is absolute, so an mtdparts line is resolved at base zero: its offsets
+        // A GPT is absolute, so an mtdparts list is resolved at base zero: its offsets
         // are the sectors a GPT addresses from, with no eMMC reserved-region base a
-        // parameter would count from. A growing partition stops short of the backup.
+        // parameter would count from. A parameter file has to say TYPE: GPT for that
+        // to hold, and the reader refuses one that does not. A growing partition
+        // stops short of the backup.
         let grow_end =
             pyrographer_core::codec::gpt::grow_end(flash_sectors, flash.sector_size as usize)?;
         let layout = match &source {
@@ -2595,7 +2608,7 @@ fn cmd_author_gpt(mut args: pico_args::Arguments) -> Run {
                 Layout::parse_native_growing_to(&read(path)?, flash_sectors, grow_end)?
             }
             GptSource::Mtdparts(path) => {
-                Layout::parse_mtdparts_growing_to(&read(path)?, 0, flash_sectors, grow_end)?
+                Layout::parse_mtdparts(&read(path)?, ListTarget::Gpt { grow_end }, flash_sectors)?
             }
         };
 

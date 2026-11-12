@@ -37,7 +37,7 @@ use pyrographer_core::console::{self, ConsoleSink, Watched};
 use pyrographer_core::fill::FillReport;
 use pyrographer_core::firmware;
 use pyrographer_core::image::ImageReader;
-use pyrographer_core::layout::Layout;
+use pyrographer_core::layout::{Layout, ListTarget};
 use pyrographer_core::modem::ModemEvent;
 use pyrographer_core::partition::{PartitionTable, TableFormat};
 use pyrographer_core::progress::{Cancel, Progress};
@@ -1014,7 +1014,13 @@ async fn execute<T: Transport>(
                     ParamAuthorSource::Layout(&layout)
                 }
                 LayoutSource::Mtdparts(text) => {
-                    layout = Layout::parse_mtdparts(text, medium.base_lba(), flash_sectors)?;
+                    layout = Layout::parse_mtdparts(
+                        text,
+                        ListTarget::Parameter {
+                            base_lba: medium.base_lba(),
+                        },
+                        flash_sectors,
+                    )?;
                     ParamAuthorSource::Layout(&layout)
                 }
                 LayoutSource::Text(text) => ParamAuthorSource::Text(text),
@@ -1035,7 +1041,7 @@ async fn execute<T: Transport>(
                 }
                 // A GPT is absolute, so mtdparts offsets count from zero.
                 LayoutSource::Mtdparts(text) => {
-                    Layout::parse_mtdparts_growing_to(text, 0, flash_sectors, grow_end)?
+                    Layout::parse_mtdparts(text, ListTarget::Gpt { grow_end }, flash_sectors)?
                 }
                 LayoutSource::Text(_) => {
                     return Err(Error::InvalidRequest(
