@@ -62,12 +62,12 @@ impl TableFormat {
 
 /// One partition, in the form every table format can express.
 ///
-/// It has the three fields every format can express: a name, where it starts, and
-/// how long it is. An MBR stores no name, and [`read`] names its partitions by
-/// number. Each format records more. GPT has type and instance GUIDs and attribute
-/// bits. A Rockchip parameter carries a kernel command line around its partition
-/// list, and an MBR entry carries a type byte and a boot flag. The codecs parse all
-/// of it.
+/// It has the four fields every format can express: a name, where it starts, how
+/// long it is, and whether it is marked bootable. An MBR stores no name, and
+/// [`read`] names its partitions by number. Each format records more. GPT has type
+/// and instance GUIDs and attribute bits. A Rockchip parameter carries a kernel
+/// command line around its partition list, and an MBR entry carries a type byte. The
+/// codecs parse all of it.
 ///
 /// This type carries none of the extras, because nothing that consumes it reads
 /// them. A uniform type carrying every format's extras would promise fields that
@@ -88,6 +88,14 @@ pub struct Partition {
     /// parameter records a length. Each codec converts its form to a count once, so
     /// a caller does no subtraction.
     pub sectors: u64,
+    /// Whether its table marks it bootable.
+    ///
+    /// Each format has the mark: a GPT's legacy BIOS bootable attribute, bit 2
+    /// ([`gpt::LEGACY_BIOS_BOOTABLE`]), an MBR entry's `0x80` status, and a
+    /// Rockchip parameter's `:bootable` flag. A DFU alt-setting has none. U-Boot's
+    /// distro boot and its standard boot scan only the bootable partitions, or
+    /// partition 1 alone where none is marked. **\[DOC\]**
+    pub bootable: bool,
 }
 
 impl Partition {
@@ -426,6 +434,7 @@ fn dfu_table(alts: &[dfu_alt::AltSetting], sector_size: u32) -> PartitionTable {
                 name: alt.name.clone(),
                 first_lba: dfu_alt::alt_base_lba(alt.index),
                 sectors: alt.sectors(sector_size),
+                bootable: false,
             })
             .collect(),
         recovery: None,
@@ -574,6 +583,7 @@ async fn read_gpt_copy_bytes<T: Transport>(
             // place it does.
             sectors: entry.sectors(),
             first_lba: entry.first_lba,
+            bootable: entry.bootable(),
             name: entry.name,
         })
         .collect();
@@ -949,6 +959,7 @@ async fn read_param_at<T: Transport>(
                 name: part.name,
                 first_lba: part.first_lba,
                 sectors: part.sectors,
+                bootable: part.bootable,
             })
             .collect(),
         // The parameter format keeps several copies too, and `read_param` steps
@@ -999,6 +1010,7 @@ async fn read_mbr<T: Transport>(
             name: primary.number.to_string(),
             first_lba: primary.entry.first_lba,
             sectors: primary.entry.sectors,
+            bootable: primary.entry.bootable(),
         })
         .collect();
 
@@ -1013,6 +1025,7 @@ async fn read_mbr<T: Transport>(
                     name: number.to_string(),
                     first_lba: logical.first_lba,
                     sectors: logical.sectors,
+                    bootable: logical.bootable(),
                 });
                 number += 1;
             }
@@ -1181,6 +1194,7 @@ pub async fn read_param_repair_source<T: Transport>(
                         name: part.name,
                         first_lba: part.first_lba,
                         sectors: part.sectors,
+                        bootable: part.bootable,
                     })
                     .collect();
                 found.push(Found::Intact {
@@ -1629,6 +1643,12 @@ mod tests {
             "the second EBR's, plus 2048"
         );
         assert_eq!(table.partitions[3].sectors, 50_000);
+        let marks: Vec<bool> = table.partitions.iter().map(|p| p.bootable).collect();
+        assert_eq!(
+            marks,
+            [true, false, false, false],
+            "the 0x80 status marks partition 1"
+        );
 
         // `--partition 1` finds the first partition, and the extended partition's
         // own number names nothing.
@@ -2089,16 +2109,19 @@ mod tests {
                     name: "uboot".to_string(),
                     first_lba: 16384,
                     sectors: 8192,
+                    bootable: false,
                 },
                 Partition {
                     name: "trust".to_string(),
                     first_lba: 24576,
                     sectors: 8192,
+                    bootable: false,
                 },
                 Partition {
                     name: "boot".to_string(),
                     first_lba: 32768,
                     sectors: 229376,
+                    bootable: false,
                 },
             ],
             recovery: None,
@@ -2149,6 +2172,7 @@ mod tests {
             name: "boot".to_string(),
             first_lba: 262144,
             sectors: 229376,
+            bootable: false,
         });
 
         let error = table.find("boot").expect_err("there are two of them");
@@ -2245,11 +2269,13 @@ mod tests {
                     name: "last".to_string(),
                     first_lba: 2048,
                     sectors: 1024,
+                    bootable: false,
                 },
                 Partition {
                     name: "first".to_string(),
                     first_lba: 1024,
                     sectors: 1024,
+                    bootable: false,
                 },
             ],
             recovery: None,

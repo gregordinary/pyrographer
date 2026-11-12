@@ -6473,6 +6473,9 @@ fn partition_list(partitions: &[Partition], ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 ui.monospace(egui::RichText::new(&partition.name).strong());
                 ui.label(format!("{} sectors", partition.sectors));
+                if partition.bootable {
+                    ui.label("bootable");
+                }
             });
         }
     });
@@ -7384,9 +7387,11 @@ fn partitions(
     if !open {
         return;
     }
+    // A column for the bootable mark, drawn only where a partition carries it.
+    let marks = table.partitions.iter().any(|partition| partition.bootable);
     column.under(ui, |ui| {
         egui::Grid::new(salt)
-            .num_columns(4)
+            .num_columns(if marks { 5 } else { 4 })
             .striped(true)
             .spacing([16.0, 2.0])
             .show(ui, |ui| {
@@ -7404,6 +7409,9 @@ fn partitions(
                                  read from this device yet. Run Flash info.",
                             );
                         }
+                    }
+                    if marks {
+                        ui.label(if partition.bootable { "bootable" } else { "" });
                     }
                     ui.end_row();
                 }
@@ -8255,11 +8263,13 @@ mod tests {
                     name: "uboot".to_string(),
                     first_lba: 16384,
                     sectors: 8192,
+                    bootable: false,
                 },
                 Partition {
                     name: "trust".to_string(),
                     first_lba: 24576,
                     sectors: 8192,
+                    bootable: false,
                 },
             ],
             flash: FlashInfo {
@@ -8683,6 +8693,7 @@ mod tests {
                 name: "uboot".to_string(),
                 first_lba: 16384,
                 sectors: 8192,
+                bootable: false,
             }],
             recovery: None,
         };
@@ -8708,6 +8719,34 @@ mod tests {
             known.contains("32.00 MiB"),
             "with a measured 4Kn geometry the bytes are the device's: {known}"
         );
+    }
+
+    /// A partition its table marks bootable says so on the list, because U-Boot
+    /// looks there for what to boot. A table with no mark draws no column for one.
+    #[test]
+    fn the_partition_list_marks_a_bootable_partition() {
+        let mut table = PartitionTable {
+            format: TableFormat::Gpt,
+            partitions: vec![Partition {
+                name: "rootfs".to_string(),
+                first_lba: 16384,
+                sectors: 8192,
+                bootable: false,
+            }],
+            recovery: None,
+        };
+        let draw = |table: &PartitionTable| {
+            drawn(|ui| {
+                let column = Column::fit(ui, &["Partitions"]);
+                partitions(table, Some(512), None, column, Which::Target, ui);
+            })
+        };
+
+        let unmarked = draw(&table);
+        assert!(!unmarked.contains("bootable"), "{unmarked}");
+        table.partitions[0].bootable = true;
+        let marked = draw(&table);
+        assert!(marked.contains("bootable"), "{marked}");
     }
 
     /// The reason the confirm button is disabled follows the device.
@@ -9640,6 +9679,7 @@ mod tests {
                 name: "boot".to_string(),
                 first_lba: 0xa000,
                 sectors: 0x20000,
+                bootable: false,
             }],
             skipped: vec![pyrographer_core::firmware::Skipped {
                 name: "package-file".to_string(),
@@ -10897,6 +10937,7 @@ mod tests {
                 name: "boot".to_string(),
                 first_lba: 2048,
                 sectors: 1_048_576,
+                bootable: false,
             }],
             recovery: None,
         });

@@ -866,9 +866,10 @@ fn cmd_partitions(mut args: pico_args::Arguments) -> Run {
 /// Render a partition table for a person deciding what to dump or overwrite.
 ///
 /// The columns are the ones a flashing tool is asked for: a partition's name,
-/// where it begins, and how far it runs. A GPT also records type and instance
-/// GUIDs and attribute bits. None of those changes what a person does next, so
-/// none of them is shown.
+/// where it begins, and how far it runs. A table that marks a partition bootable
+/// gains a column saying which, because U-Boot looks there for what to boot. A GPT
+/// also records type and instance GUIDs and its other attribute bits. None of
+/// those changes what a person does next, so none of them is shown.
 fn render_partitions(table: &PartitionTable, sector_size: u32) -> String {
     let mut out = String::new();
 
@@ -883,23 +884,32 @@ fn render_partitions(table: &PartitionTable, sector_size: u32) -> String {
         ));
     }
 
+    // The bootable column is drawn only where a partition carries the mark, so a
+    // table without one reads as it always has.
+    let marks = table.partitions.iter().any(|partition| partition.bootable);
+    let row = |name: &str, first: &str, sectors: &str, size: &str, bootable: &str| {
+        let line = if marks {
+            format!("  {name:<20} {first:>12} {sectors:>12}  {size:<10}  {bootable}")
+        } else {
+            format!("  {name:<20} {first:>12} {sectors:>12}  {size}")
+        };
+        format!("{}\n", line.trim_end())
+    };
+
     out.push_str(&format!(
-        "\nPartition table: {} ({} partitions)\n\n  {:<20} {:>12} {:>12}  {}\n",
+        "\nPartition table: {} ({} partitions)\n\n{}",
         table.format.name(),
         table.partitions.len(),
-        "NAME",
-        "FIRST LBA",
-        "SECTORS",
-        "SIZE"
+        row("NAME", "FIRST LBA", "SECTORS", "SIZE", "BOOTABLE"),
     ));
 
     for partition in &table.partitions {
-        out.push_str(&format!(
-            "  {:<20} {:>12} {:>12}  {}\n",
-            partition.name,
-            partition.first_lba,
-            partition.sectors,
-            human_bytes(partition.sectors.saturating_mul(u64::from(sector_size))),
+        out.push_str(&row(
+            &partition.name,
+            &partition.first_lba.to_string(),
+            &partition.sectors.to_string(),
+            &human_bytes(partition.sectors.saturating_mul(u64::from(sector_size))),
+            if partition.bootable { "yes" } else { "" },
         ));
     }
 
@@ -2235,7 +2245,10 @@ fn render_partition_lines(partitions: &[Partition]) -> Vec<String> {
     let mut lines: Vec<String> = partitions
         .iter()
         .take(PARTITIONS_LISTED)
-        .map(|partition| format!("{:<16} {} sectors", partition.name, partition.sectors))
+        .map(|partition| {
+            let mark = if partition.bootable { ", bootable" } else { "" };
+            format!("{:<16} {} sectors{mark}", partition.name, partition.sectors)
+        })
         .collect();
     if let Some(dropped) = partitions.len().checked_sub(PARTITIONS_LISTED)
         && dropped > 0
@@ -2806,9 +2819,10 @@ fn render_package(path: &str, package: &Package) -> String {
                     } else {
                         format!("{} sectors at LBA {}", part.sectors, part.first_lba)
                     };
+                    let mark = if part.bootable { ", bootable" } else { "" };
                     match &part.unique_guid {
-                        Some(guid) => format!("{:<16} {extent}, GUID {guid}", part.name),
-                        None => format!("{:<16} {extent}", part.name),
+                        Some(guid) => format!("{:<16} {extent}{mark}, GUID {guid}", part.name),
+                        None => format!("{:<16} {extent}{mark}", part.name),
                     }
                 })
                 .collect()
@@ -6845,11 +6859,13 @@ mod tests {
                     name: "uboot".to_string(),
                     first_lba: 16384,
                     sectors: 8192,
+                    bootable: false,
                 },
                 Partition {
                     name: "trust".to_string(),
                     first_lba: 24576,
                     sectors: 8192,
+                    bootable: false,
                 },
             ],
             flash: FlashInfo {
@@ -7096,6 +7112,7 @@ mod tests {
                 name: "boot".to_string(),
                 first_lba: 32768,
                 sectors: 229_376,
+                bootable: false,
             }],
             recovery: None,
         };
@@ -7113,6 +7130,46 @@ mod tests {
         );
     }
 
+    /// A table that marks a partition bootable gains a column saying which, and
+    /// the plan's partition lines carry the same word.
+    #[test]
+    fn a_bootable_partition_is_marked_where_it_is_listed() {
+        let partition = |name: &str, first_lba, bootable| Partition {
+            name: name.to_string(),
+            first_lba,
+            sectors: 2048,
+            bootable,
+        };
+        let table = PartitionTable {
+            format: TableFormat::Gpt,
+            partitions: vec![
+                partition("uboot", 2048, false),
+                partition("rootfs", 4096, true),
+            ],
+            recovery: None,
+        };
+
+        let rendered = render_partitions(&table, 512);
+        assert!(rendered.contains("  BOOTABLE\n"), "the column: {rendered}");
+        assert!(
+            rendered.contains("1.00 MiB    yes\n"),
+            "the mark: {rendered}"
+        );
+        assert!(
+            rendered.contains("1.00 MiB\n"),
+            "no mark, no padding: {rendered}"
+        );
+
+        let lines = render_partition_lines(&table.partitions);
+        assert_eq!(
+            lines,
+            [
+                "uboot            2048 sectors",
+                "rootfs           2048 sectors, bootable"
+            ]
+        );
+    }
+
     /// A table recovered from the backup leads with the reason: the partitions
     /// are the backup's, and the device's primary copy is damaged. A person
     /// reading a table from a board they are about to write to must see that
@@ -7125,6 +7182,7 @@ mod tests {
                 name: "boot".to_string(),
                 first_lba: 32768,
                 sectors: 229_376,
+                bootable: false,
             }],
             recovery: Some(TableRecovery {
                 primary_detail: "the header's CRC is 0x00000000, and the header says 0xdeadbeef"
@@ -7709,6 +7767,7 @@ mod tests {
                 name: "boot".to_string(),
                 first_lba: 0xa000,
                 sectors: 0x20000,
+                bootable: false,
             }],
             skipped: vec![pyrographer_core::firmware::Skipped {
                 name: "package-file".to_string(),

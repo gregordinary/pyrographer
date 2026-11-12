@@ -24,6 +24,9 @@
 //!   partition 4 MiB from where it was meant. It also carries three things a GPT
 //!   needs and an `mtdparts` line cannot express: a partition type, a
 //!   per-partition unique GUID, and a `disk-guid` directive.
+//!
+//! Both formats mark a partition bootable: `mtdparts` with a `:bootable` flag
+//! behind the name, and the native format with a `bootable` token.
 
 use crate::codec::rkparam;
 use crate::partition::Partition;
@@ -86,6 +89,42 @@ pub struct LayoutPartition {
     /// parameter format ignores it the same way. It comes from the native format's
     /// `uuid=<GUID>` attribute, which `mtdparts` cannot express.
     pub unique_guid: Option<String>,
+    /// Whether the table marks it bootable.
+    ///
+    /// An authored GPT sets the legacy BIOS bootable attribute
+    /// ([`LEGACY_BIOS_BOOTABLE`](crate::codec::gpt::LEGACY_BIOS_BOOTABLE)) on it,
+    /// and an authored parameter block writes the
+    /// [`BOOTABLE_FLAG`](rkparam::BOOTABLE_FLAG) behind its name. U-Boot looks for
+    /// what to boot in the bootable partitions, or in partition 1 alone where none
+    /// is marked. It comes from the `mtdparts` flag and from the native format's
+    /// `bootable` token.
+    pub bootable: bool,
+}
+
+impl LayoutPartition {
+    /// The partition an `mtdparts` entry describes, with its bootable flag kept.
+    ///
+    /// An entry carrying a flag other than `grow` and `bootable` is refused by
+    /// name, because the table authored from it would drop that flag.
+    pub(crate) fn from_mtdparts(part: rkparam::Partition) -> Result<LayoutPartition> {
+        if let Some(flag) = part.other_flags.first() {
+            return Err(Error::InvalidRequest(format!(
+                "'{}' carries the flag '{flag}'. pyrographer reads '{}' and '{}', and a table \
+                 authored from this list would drop any other",
+                part.name,
+                rkparam::GROW_FLAG,
+                rkparam::BOOTABLE_FLAG
+            )));
+        }
+        Ok(LayoutPartition {
+            name: part.name,
+            first_lba: part.first_lba,
+            sectors: part.sectors,
+            kind: None,
+            unique_guid: None,
+            bootable: part.bootable,
+        })
+    }
 }
 
 impl Layout {
@@ -131,14 +170,8 @@ impl Layout {
         let partitions =
             rkparam::parse_mtdparts_growing_to(mtdparts, base_lba, flash_sectors, grow_end)?
                 .into_iter()
-                .map(|part| LayoutPartition {
-                    name: part.name,
-                    first_lba: part.first_lba,
-                    sectors: part.sectors,
-                    kind: None,
-                    unique_guid: None,
-                })
-                .collect();
+                .map(LayoutPartition::from_mtdparts)
+                .collect::<Result<Vec<_>>>()?;
 
         // An `mtdparts` line expresses neither partition types nor GUIDs, so an
         // authored GPT from one gets the default type and synthesized GUIDs. A
@@ -152,7 +185,7 @@ impl Layout {
     /// Parse pyrographer's native layout format into a layout.
     ///
     /// One partition per line, whitespace-separated: `name first_lba sectors [type]
-    /// [uuid=<GUID>]`. The first sector and the size are hexadecimal with a `0x`
+    /// [uuid=<GUID>] [bootable]`. The first sector and the size are hexadecimal with a `0x`
     /// prefix, and decimal otherwise. A size of `-` grows the partition to the end
     /// of the part, resolved against `flash_sectors`. A `#` begins a comment, to the
     /// end of the line, and blank lines are skipped.
@@ -169,11 +202,14 @@ impl Layout {
     /// - A **`disk-guid <GUID>`** directive on its own line, pinning the table's disk
     ///   GUID. It is the table-level half.
     ///
-    /// The type and the `uuid=` attribute can appear in either order after the three
-    /// required columns. A `key=value` token is an attribute, and only `uuid=` is
-    /// defined. A bare token is the type. Whatever is not pinned is synthesized
-    /// deterministically as the table is authored, and the parameter format ignores
-    /// all three.
+    /// A **`bootable`** token marks the partition bootable, which both formats can
+    /// express ([`LayoutPartition::bootable`]).
+    ///
+    /// The type, the `uuid=` attribute and `bootable` can appear in any order after
+    /// the three required columns. A `key=value` token is an attribute, and only
+    /// `uuid=` is defined. `bootable` is the mark, and any other bare token is the
+    /// type. Whatever is not pinned is synthesized deterministically as the table
+    /// is authored, and the parameter format ignores the type and both GUIDs.
     pub fn parse_native(text: &str, flash_sectors: u64) -> Result<Layout> {
         Self::parse_native_growing_to(text, flash_sectors, flash_sectors)
     }
@@ -238,11 +274,13 @@ impl Layout {
             let first = columns.next().ok_or_else(|| malformed(lineno, line))?;
             let size = columns.next().ok_or_else(|| malformed(lineno, line))?;
 
-            // The tail is an optional type token and an optional `uuid=<GUID>`
-            // attribute, in either order: a `key=value` token is an attribute, a
-            // bare token is the type, and a second of either is the person's mistake.
+            // The tail is an optional type token, an optional `uuid=<GUID>`
+            // attribute and an optional `bootable`, in any order: a `key=value`
+            // token is an attribute, `bootable` is the mark, any other bare token
+            // is the type, and a second of any is the person's mistake.
             let mut kind = None;
             let mut unique_guid = None;
+            let mut bootable = false;
             for token in columns {
                 if let Some(value) = token.strip_prefix("uuid=") {
                     if unique_guid.replace(value.to_string()).is_some() {
@@ -250,10 +288,17 @@ impl Layout {
                             "layout line {lineno}: '{name}' has more than one 'uuid=' attribute"
                         )));
                     }
+                } else if token == rkparam::BOOTABLE_FLAG {
+                    if bootable {
+                        return Err(Error::InvalidRequest(format!(
+                            "layout line {lineno}: '{name}' is marked bootable twice"
+                        )));
+                    }
+                    bootable = true;
                 } else if token.contains('=') {
                     return Err(Error::InvalidRequest(format!(
                         "layout line {lineno}: '{token}' is not a column of 'name first_lba sectors \
-                         [type] [uuid=<GUID>]'. The only attribute is 'uuid='"
+                         [type] [uuid=<GUID>] [bootable]'. The only attribute is 'uuid='"
                     )));
                 } else if kind.replace(token.to_string()).is_some() {
                     return Err(Error::InvalidRequest(format!(
@@ -298,6 +343,7 @@ impl Layout {
                 sectors,
                 kind,
                 unique_guid,
+                bootable,
             });
         }
 
@@ -328,7 +374,7 @@ impl Layout {
     /// The layout's partitions in the neutral shape the placement check reads.
     ///
     /// The type token and any pinned GUID say nothing about where a partition sits,
-    /// so the result omits them.
+    /// so the result omits them. The bootable mark is kept, because a plan lists it.
     pub fn as_partitions(&self) -> Vec<Partition> {
         self.partitions
             .iter()
@@ -336,6 +382,7 @@ impl Layout {
                 name: part.name.clone(),
                 first_lba: part.first_lba,
                 sectors: part.sectors,
+                bootable: part.bootable,
             })
             .collect()
     }
@@ -429,7 +476,8 @@ pub fn check_placement(partitions: &[Partition], flash_sectors: u64) -> Result<(
 fn malformed(lineno: usize, line: &str) -> Error {
     Error::InvalidRequest(format!(
         "layout line {lineno} is not a partition: a line is 'name first_lba sectors [type] \
-         [uuid=<GUID>]', the first sector and the size in hex or decimal sectors: '{line}'"
+         [uuid=<GUID>] [bootable]', the first sector and the size in hex or decimal sectors: \
+         '{line}'"
     ))
 }
 
@@ -554,6 +602,53 @@ mod tests {
         assert!(
             !refuses("boot 0x4000 0x100 linux uuid=A\n"),
             "a type and one uuid parse"
+        );
+    }
+
+    /// Both formats mark a partition bootable. The native format's `bootable`
+    /// token stands anywhere after the three columns, and an `mtdparts` entry's
+    /// `:bootable` flag comes off its name onto the mark. Marking one twice, and an
+    /// `mtdparts` flag pyrographer does not know, are refused by name.
+    #[test]
+    fn both_formats_mark_a_partition_bootable() {
+        let native = Layout::parse_native(
+            "uboot 0x4000 0x2000\nrootfs 0x8000 0x1000 bootable linux\n",
+            FLASH_SECTORS,
+        )
+        .expect("a bootable partition");
+        let marks: Vec<bool> = native.partitions.iter().map(|p| p.bootable).collect();
+        assert_eq!(marks, [false, true]);
+        assert_eq!(native.partitions[1].kind.as_deref(), Some("linux"));
+        assert!(native.as_partitions()[1].bootable, "the plan sees the mark");
+
+        let twice = Layout::parse_native("rootfs 0x8000 0x1000 bootable bootable\n", FLASH_SECTORS)
+            .expect_err("marked twice");
+        assert!(twice.to_string().contains("bootable twice"), "{twice}");
+
+        let mtdparts = Layout::parse_mtdparts(
+            "mtdparts=rk29xxnand:0x2000@0x2000(uboot),-@0x6000(rootfs:grow:bootable)",
+            rkparam::EMMC_BASE_LBA,
+            FLASH_SECTORS,
+        )
+        .expect("an mtdparts line");
+        let marks: Vec<(&str, bool)> = mtdparts
+            .partitions
+            .iter()
+            .map(|p| (p.name.as_str(), p.bootable))
+            .collect();
+        assert_eq!(marks, [("uboot", false), ("rootfs", true)]);
+
+        let unknown = Layout::parse_mtdparts(
+            "rk29xxnand:0x2000@0x2000(uboot:ro)",
+            rkparam::EMMC_BASE_LBA,
+            FLASH_SECTORS,
+        )
+        .expect_err("a flag the authored table would drop");
+        assert!(
+            unknown
+                .to_string()
+                .contains("'uboot' carries the flag 'ro'"),
+            "{unknown}"
         );
     }
 
@@ -728,6 +823,7 @@ mod tests {
                 sectors: 0,
                 kind: None,
                 unique_guid: None,
+                bootable: false,
             }],
             disk_guid: None,
         };
@@ -755,6 +851,7 @@ mod tests {
                     sectors: 0x1000,
                     kind: None,
                     unique_guid: None,
+                    bootable: false,
                 },
                 LayoutPartition {
                     name: "boot".to_string(),
@@ -762,6 +859,7 @@ mod tests {
                     sectors: 0x1000,
                     kind: None,
                     unique_guid: None,
+                    bootable: false,
                 },
             ],
             disk_guid: None,
@@ -786,6 +884,7 @@ mod tests {
                 sectors: 200,
                 kind: None,
                 unique_guid: None,
+                bootable: false,
             }],
             disk_guid: None,
         };
@@ -802,6 +901,7 @@ mod tests {
                 sectors: 100,
                 kind: None,
                 unique_guid: None,
+                bootable: false,
             }],
             disk_guid: None,
         };

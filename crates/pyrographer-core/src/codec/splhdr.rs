@@ -486,6 +486,7 @@ mod tests {
             sectors: 4096,
             type_guid: gpt::JH7110_SPL,
             unique_guid: gpt::derive_guid(1, b"spl"),
+            bootable: false,
         };
         let table = gpt::author(&[spl], gpt::derive_guid(0, b"disk"), 1 << 20, 512)
             .expect("a well-formed table");

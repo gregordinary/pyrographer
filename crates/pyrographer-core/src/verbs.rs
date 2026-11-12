@@ -2727,6 +2727,8 @@ pub async fn plan_author_param<T: Transport>(
                     name: part.name.clone(),
                     first_lba: part.first_lba,
                     sectors: part.sectors,
+                    bootable: part.bootable,
+                    other_flags: Vec::new(),
                 })
                 .collect();
             let mtdparts = rkparam::render_mtdparts(&parts, base_lba)?;
@@ -2738,6 +2740,7 @@ pub async fn plan_author_param<T: Transport>(
                     name: part.name,
                     first_lba: part.first_lba,
                     sectors: part.sectors,
+                    bootable: part.bootable,
                 })
                 .collect();
             (block, partitions)
@@ -2756,6 +2759,7 @@ pub async fn plan_author_param<T: Transport>(
                     name: part.name,
                     first_lba: part.first_lba,
                     sectors: part.sectors,
+                    bootable: part.bootable,
                 })
                 .collect();
 
@@ -2891,6 +2895,7 @@ pub fn author_gpt(
                 sectors: part.sectors,
                 type_guid,
                 unique_guid,
+                bootable: part.bootable,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2930,15 +2935,7 @@ pub async fn plan_author_gpt<T: Transport>(
     // The partitions the authored table holds, in the layout's order -- what a person
     // recognizes it by, and what each segment reports it lands beside (which, for the
     // metadata a table write is, is no partition at all).
-    let partitions: Vec<Partition> = layout
-        .partitions
-        .iter()
-        .map(|part| Partition {
-            name: part.name.clone(),
-            first_lba: part.first_lba,
-            sectors: part.sectors,
-        })
-        .collect();
+    let partitions = layout.as_partitions();
     let table = Table::Read(PartitionTable {
         format: TableFormat::Gpt,
         partitions: partitions.clone(),
@@ -6714,6 +6711,8 @@ mod tests {
                 name: part.name.clone(),
                 first_lba: part.first_lba,
                 sectors: part.sectors,
+                bootable: part.bootable,
+                other_flags: Vec::new(),
             })
             .collect();
         let mtdparts = rkparam::render_mtdparts(&parts, base).unwrap();
@@ -7204,6 +7203,60 @@ mod tests {
         let entries = gpt::parse_entries(&header, &disk[1024..34 * 512]).expect("its array");
         assert_eq!(entries[0].name, "spl");
         assert_eq!(entries[0].type_guid, gpt::JH7110_SPL);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A GPT authored from a parameter line whose root filesystem is marked
+    /// `:bootable` carries the legacy BIOS bootable attribute on that entry and on
+    /// no other. The plan lists the mark, the GPT codec reads bit 2 back, and
+    /// `partitions` reports it, so U-Boot finds `rootfs` where it looks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bootable_flag_reaches_the_authored_gpt() {
+        let (path, mut agent) = a_block_agent("bootable-author", FIXUP_DISK_SECTORS);
+        let grow_end = gpt::grow_end(FIXUP_DISK_SECTORS, 512).expect("a GPT fits");
+        let layout = Layout::parse_mtdparts_growing_to(
+            "CMDLINE: console=ttyS2 mtdparts=rk29xxnand:0x800@0x800(uboot),\
+             -@0x1000(rootfs:grow:bootable)",
+            0,
+            FIXUP_DISK_SECTORS,
+            grow_end,
+        )
+        .expect("a parameter line");
+
+        let plan = pollster::block_on(plan_author_gpt(&mut agent, &layout, None)).expect("a plan");
+        let marks: Vec<(&str, bool)> = plan
+            .partitions
+            .iter()
+            .map(|p| (p.name.as_str(), p.bootable))
+            .collect();
+        assert_eq!(marks, [("uboot", false), ("rootfs", true)]);
+
+        pollster::block_on(write_table(
+            &mut agent,
+            plan.confirm(),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("written and read back");
+
+        let table = pollster::block_on(partitions(&mut agent))
+            .expect("a table")
+            .expect("the authored one");
+        let marks: Vec<bool> = table.partitions.iter().map(|p| p.bootable).collect();
+        assert_eq!(marks, [false, true], "partitions reports the mark");
+        drop(agent);
+
+        let disk = std::fs::read(&path).expect("the disk");
+        let header = gpt::parse_header(&disk[512..1024]).expect("the primary checks");
+        let entries = gpt::parse_entries(&header, &disk[1024..34 * 512]).expect("its array");
+        assert_eq!(entries[0].attributes, 0, "uboot carries no attribute");
+        assert_eq!(
+            entries[1].attributes,
+            gpt::LEGACY_BIOS_BOOTABLE,
+            "bit 2 alone"
+        );
 
         let _ = std::fs::remove_file(&path);
     }

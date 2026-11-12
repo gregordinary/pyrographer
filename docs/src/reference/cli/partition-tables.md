@@ -57,6 +57,27 @@ Partition table: MBR (3 partitions)
 
 Aim a write at an MBR partition by its number, such as `--partition 1`.
 
+### Bootable partitions
+
+Each format can mark a partition bootable:
+
+- A GPT entry's legacy BIOS bootable attribute, bit 2
+- An MBR entry's `0x80` status
+- A parameter block's `:bootable` flag behind a name
+
+U-Boot's
+distro boot and its standard boot scan only the bootable partitions, or partition 1 alone where
+none is marked `[DOC]`. A table that marks a partition gains a `BOOTABLE` column:
+
+```text
+Partition table: MBR (3 partitions)
+
+  NAME                    FIRST LBA      SECTORS  SIZE        BOOTABLE
+  1                            2048        63488  31.00 MiB   yes
+  3                          465536       100000  48.83 MiB
+  5                           67584       100000  48.83 MiB
+```
+
 Sector 0 ends in the bytes `55 AA` on more disks than carry an MBR. pyrographer reads no table
 from three of them:
 
@@ -215,13 +236,20 @@ loader match, reads back every window, and cannot be undone.
 Both read the same native layout, one partition per line:
 
 ```text
-name first_lba sectors [type] [uuid=<GUID>]
+name first_lba sectors [type] [uuid=<GUID>] [bootable]
 ```
 
 Numbers are hex or decimal. A `-` in place of `sectors` grows the partition to the end of the
 device. For `author-gpt` it stops at the last sector before the backup GPT. `#` starts a
 comment. Both commands also read a board's own `mtdparts=` line from a
 file given with `--mtdparts`.
+
+`bootable` marks the partition bootable, as `:bootable` does in an `mtdparts=` line. On a
+Rockchip layout, partition 1 is `uboot` or `security`. Mark the root filesystem, or U-Boot looks
+for a boot script in the wrong place. `author-gpt` sets the GPT's bootable attribute on a marked
+partition, `author-param` writes the flag back behind its name, and the plan lists the mark. An
+`mtdparts=` line whose names carry a flag other than `grow` and `bootable` is refused by name,
+because the authored table would drop it.
 
 A layout file, `rk3576.layout`:
 

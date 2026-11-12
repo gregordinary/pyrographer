@@ -116,6 +116,11 @@ impl Entry {
         self.first_lba.saturating_add(self.sectors)
     }
 
+    /// Whether the entry is marked bootable, its status `0x80`.
+    pub fn bootable(&self) -> bool {
+        self.status == 0x80
+    }
+
     /// Whether the entry is an extended partition, which holds a chain of EBRs
     /// rather than data.
     pub fn is_extended(&self) -> bool {

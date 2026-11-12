@@ -175,14 +175,8 @@ impl Package {
         let mut layout = Layout {
             partitions: partitions
                 .into_iter()
-                .map(|part| LayoutPartition {
-                    name: part.name,
-                    first_lba: part.first_lba,
-                    sectors: part.sectors,
-                    kind: None,
-                    unique_guid: None,
-                })
-                .collect(),
+                .map(LayoutPartition::from_mtdparts)
+                .collect::<Result<Vec<_>>>()?,
             disk_guid: None,
         };
 

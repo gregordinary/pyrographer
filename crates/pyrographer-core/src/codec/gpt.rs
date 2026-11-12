@@ -72,6 +72,14 @@ fn check_sector_size(sector_size: usize) -> core::result::Result<(), String> {
 /// expect this one.
 pub const ENTRY_LEN: usize = 128;
 
+/// The attribute bit that marks a partition a legacy BIOS boots, bit 2.
+///
+/// U-Boot reads it as the GPT's bootable mark. Its distro boot and its standard
+/// boot scan only the partitions that carry it, or partition 1 alone where none
+/// does. U-Boot's `disk/part_efi.c` reads the bit, and `include/config_distro_bootcmd.h`
+/// and `boot/bootdev-uclass.c` scan by it. **\[DOC\]**
+pub const LEGACY_BIOS_BOOTABLE: u64 = 1 << 2;
+
 /// The largest partition-entry array, in bytes, that pyrographer reads from a device.
 ///
 /// The header gives the number of entries and the size of each, and their product
@@ -260,9 +268,11 @@ pub struct Entry {
     /// rather than subtracting these.
     pub last_lba: u64,
     /// The specification's attribute bits. Bit 0 marks a partition the platform
-    /// requires. The `type_guid` defines the meaning of bits 48 through 63.
+    /// requires, and bit 2 one a legacy BIOS boots ([`LEGACY_BIOS_BOOTABLE`]). The
+    /// `type_guid` defines the meaning of bits 48 through 63.
     ///
-    /// They are carried raw, and nothing in pyrographer acts on them.
+    /// They are carried raw. pyrographer reads bit 2 alone, through
+    /// [`bootable`](Self::bootable).
     pub attributes: u64,
     /// The partition's name, decoded from the 36 UTF-16 code units the entry
     /// holds. It is empty for an entry that names nothing.
@@ -270,6 +280,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Whether the entry carries the legacy BIOS bootable attribute, bit 2.
+    pub fn bootable(&self) -> bool {
+        self.attributes & LEGACY_BIOS_BOOTABLE != 0
+    }
+
     /// How many sectors the partition occupies.
     ///
     /// This is the one place the inclusive `last_lba` becomes a count.
@@ -906,6 +921,9 @@ pub struct AuthoredPartition {
     pub type_guid: Guid,
     /// Its own identifier, unique within the table.
     pub unique_guid: Guid,
+    /// Whether the entry carries the legacy BIOS bootable attribute,
+    /// [`LEGACY_BIOS_BOOTABLE`]. Every other attribute bit is written zero.
+    pub bootable: bool,
 }
 
 /// A fresh GPT, laid out and ready to write: both copies and the disk GUID.
@@ -1093,7 +1111,12 @@ pub fn author(
         slot[0x10..0x20].copy_from_slice(&part.unique_guid.0);
         slot[0x20..0x28].copy_from_slice(&part.first_lba.to_le_bytes());
         slot[0x28..0x30].copy_from_slice(&last.to_le_bytes());
-        // 0x30..0x38 attributes stay zero.
+        let attributes = if part.bootable {
+            LEGACY_BIOS_BOOTABLE
+        } else {
+            0
+        };
+        slot[0x30..0x38].copy_from_slice(&attributes.to_le_bytes());
         for (unit_slot, unit) in slot[0x38..0x80]
             .as_chunks_mut::<2>()
             .0
@@ -1982,6 +2005,7 @@ mod tests {
             sectors,
             type_guid: LINUX_DATA,
             unique_guid: Guid([unique; 16]),
+            bootable: false,
         }
     }
 
@@ -2000,6 +2024,7 @@ mod tests {
                     unique_guid: Guid([0x22; 16]),
                     first_lba: 64,
                     sectors: 64,
+                    bootable: false,
                 }],
                 Guid([0x33; 16]),
                 4096,

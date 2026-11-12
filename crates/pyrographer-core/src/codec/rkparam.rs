@@ -146,6 +146,18 @@ pub const LOCATIONS: &[Location] = &[
 /// **\[COMMUNITY\]**
 const GROW: u64 = 0xffff_ffff;
 
+/// The flag that marks the partition that grows to fill the part, as
+/// `(userdata:grow)` does. A `-` size is what makes it grow, and the flag
+/// repeats it.
+pub const GROW_FLAG: &str = "grow";
+
+/// The flag that marks a partition bootable, as `(rootfs:bootable)` does.
+///
+/// A GPT compiled from the parameter carries it as the legacy BIOS bootable
+/// attribute, bit 2, which Rockchip's rkdeveloptool sets for it. U-Boot looks in
+/// the partitions that carry it for what to boot. **\[DOC\]**
+pub const BOOTABLE_FLAG: &str = "bootable";
+
 /// One partition, as an `mtdparts` entry names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Partition {
@@ -157,6 +169,15 @@ pub struct Partition {
     /// How many sectors it occupies, with a `-` resolved against the size of the
     /// part.
     pub sectors: u64,
+    /// Whether its name carries the [`BOOTABLE_FLAG`].
+    pub bootable: bool,
+    /// The flags behind its name other than [`GROW_FLAG`] and [`BOOTABLE_FLAG`],
+    /// as written.
+    ///
+    /// A board's own table is read with them. A layout authored from an entry
+    /// that carries one is refused, because the table authored from it would drop
+    /// the flag.
+    pub other_flags: Vec<String>,
 }
 
 /// A parameter block's partition table.
@@ -374,11 +395,22 @@ fn parse_spec(spec: &str, base_lba: u64, flash_sectors: u64, grow_end: u64) -> R
     let (offset, name) = rest.split_once('(').ok_or_else(malformed)?;
     let name = name.strip_suffix(')').ok_or_else(malformed)?;
 
-    // A name may carry flags behind a colon -- `grow`, `bootable` -- and they are
+    // A name may carry flags behind colons -- `grow`, `bootable` -- and they are
     // not part of it. rkdeveloptool keeps them, with the consequence that its own
     // lookup cannot find a partition written `(userdata:grow)` under the name
-    // `userdata`. That is a bug rather than a convention, so the flags come off.
-    let (name, _flags) = name.split_once(':').unwrap_or((name, ""));
+    // `userdata`. That is a bug rather than a convention, so the flags come off,
+    // and each is kept beside the name.
+    let mut parts = name.split(':');
+    let name = parts.next().unwrap_or(name);
+    let mut bootable = false;
+    let mut other_flags = Vec::new();
+    for flag in parts {
+        match flag {
+            GROW_FLAG => {}
+            BOOTABLE_FLAG => bootable = true,
+            other => other_flags.push(other.to_string()),
+        }
+    }
 
     let offset = hex_sectors(offset, spec)?;
     let first_lba = base_lba.checked_add(offset).ok_or_else(|| {
@@ -423,6 +455,8 @@ fn parse_spec(spec: &str, base_lba: u64, flash_sectors: u64, grow_end: u64) -> R
         name: name.to_string(),
         first_lba,
         sectors,
+        bootable,
+        other_flags,
     })
 }
 
@@ -488,7 +522,8 @@ pub fn frame(text: &str) -> Result<Vec<u8>> {
 ///
 /// It is the inverse of the per-entry parsing [`parse`] does. Each partition
 /// becomes `<size>@<offset>(<name>)`, size first, both in hexadecimal sectors,
-/// exactly the shape [`parse`] reads. The offset written is the partition's
+/// exactly the shape [`parse`] reads. A bootable partition's name carries the
+/// [`BOOTABLE_FLAG`] behind it, as `(rootfs:bootable)`. The offset written is the partition's
 /// absolute first sector minus the base its offsets are counted from, which undoes
 /// the fixup [`parse`] applies. A layout in absolute LBAs, rendered against the base
 /// it will be read at, therefore round-trips to the same LBAs.
@@ -526,8 +561,13 @@ pub fn render_mtdparts(partitions: &[Partition], base_lba: u64) -> Result<String
             ))
         })?;
 
+        let flag = if part.bootable {
+            format!(":{BOOTABLE_FLAG}")
+        } else {
+            String::new()
+        };
         list.push_str(&format!(
-            "0x{:x}@0x{:x}({})",
+            "0x{:x}@0x{:x}({}{flag})",
             part.sectors, offset, part.name
         ));
     }
@@ -852,6 +892,30 @@ mod tests {
         assert!(!refuses("0x100@0x200(boot)"), "this one is a partition");
     }
 
+    /// The flags behind a name come off it and are kept beside it. `bootable` is
+    /// read as the mark, `grow` repeats what the `-` size says, and a flag
+    /// pyrographer does not know is kept as written. A board's own table that
+    /// carries one still reads.
+    #[test]
+    fn the_flags_behind_a_name_are_kept_beside_it() {
+        let text = "CMDLINE: mtdparts=rk29xxnand:0x100@0x200(rootfs:bootable),\
+                    0x10@0x300(odd:ro:bootable),-@0x400(userdata:grow)";
+        let param = parse(&block(text), 0, FLASH_SECTORS).expect("a board's own table reads");
+        let flags: Vec<(&str, bool, Vec<String>)> = param
+            .partitions
+            .iter()
+            .map(|p| (p.name.as_str(), p.bootable, p.other_flags.clone()))
+            .collect();
+        assert_eq!(
+            flags,
+            [
+                ("rootfs", true, vec![]),
+                ("odd", true, vec!["ro".to_string()]),
+                ("userdata", false, vec![]),
+            ]
+        );
+    }
+
     /// A parameter with no partition list in it is not a partition table, and
     /// answering "no partitions" would hide that behind an empty list.
     #[test]
@@ -876,15 +940,23 @@ mod tests {
                 name: "uboot".to_string(),
                 first_lba: 0x4000,
                 sectors: 0x2000,
+                bootable: false,
+                other_flags: Vec::new(),
             },
             Partition {
-                name: "trust".to_string(),
+                name: "rootfs".to_string(),
                 first_lba: 0x6000,
                 sectors: 0x2000,
+                bootable: true,
+                other_flags: Vec::new(),
             },
         ];
 
         let mtdparts = render_mtdparts(&layout, EMMC_BASE_LBA).expect("a renderable layout");
+        assert!(
+            mtdparts.ends_with("(rootfs:bootable)"),
+            "the flag is written back: {mtdparts}"
+        );
         let block = frame(&format!("CMDLINE: mtdparts={mtdparts}\n")).expect("a framable text");
 
         let parsed = parse(&block, EMMC_BASE_LBA, FLASH_SECTORS).expect("a well-formed block");
@@ -941,6 +1013,8 @@ mod tests {
             name: "uboot".to_string(),
             first_lba: 0x1000, // below the eMMC base
             sectors: 0x2000,
+            bootable: false,
+            other_flags: Vec::new(),
         }];
         assert!(matches!(
             render_mtdparts(&layout, EMMC_BASE_LBA),
@@ -958,6 +1032,8 @@ mod tests {
                 name: name.to_string(),
                 first_lba: 0x2000,
                 sectors: 0x100,
+                bootable: false,
+                other_flags: Vec::new(),
             }];
             matches!(render_mtdparts(&layout, 0), Err(Error::InvalidRequest(_)))
         };
