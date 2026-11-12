@@ -88,8 +88,15 @@ Warning: TFTP carries no checksum the board checks, and with no console nothing 
 board what it received. A completed transfer says the board took every block, not what it did
 with them.
 A board in a recovery mode can write what it receives to its flash.
+Leave the board powered until it reports a result or restarts on its own. A board can keep
+writing its flash for minutes after the transfer ends, and a power cut then can leave it unable
+to boot.
 Proceed? [y/N]
 ```
+
+The last sentence is printed again when the transfer ends, because that is when it matters. A
+recovery mode can write its flash long after the last block arrives. A power cut in that window
+can leave the board unable to boot `[COMMUNITY]`.
 
 The push asks once a second until the server answers, so you can start it before the board's
 server starts. It asks for 1468-byte blocks, and uses whatever the server agrees to.
@@ -117,7 +124,7 @@ pyrographer tftp serve recovery.itb --bind 192.168.1.254
 ```
 
 A board in a recovery mode can write what it fetches. So `tftp serve` prints a plan and asks
-first, as a push with no console does. It binds the port before the plan, so a port it cannot
+first, as a push with no console does, and says the same about leaving the board powered. It binds the port before the plan, so a port it cannot
 bind is refused before you agree to anything.
 
 `tftp serve` serves one name, the file's own unless `--as` names another. It prints every request

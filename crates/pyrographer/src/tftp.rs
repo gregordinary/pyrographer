@@ -19,6 +19,7 @@ use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::tftp::{self, Event, PushPlan, ServePlan, UBootPush};
 use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UdpTransport};
 use pyrographer_core::uboot::{self, UBoot};
+use pyrographer_core::verbs;
 
 use super::{
     CliError, ProgressRenderer, Run, baud_flag, confirmed_that, echo_console, human_bytes, no_more,
@@ -373,6 +374,7 @@ fn tftp_push(mut args: pico_args::Arguments) -> Run {
                 sent.crc32
             );
             println!("{}", tftp::NOT_READ_BACK);
+            println!("{}", verbs::LEAVE_POWERED);
             Ok(())
         }
         PushRoute::Console {
@@ -442,7 +444,8 @@ fn render_push_plan(path: &str, plan: &PushPlan) -> String {
          asks   once a second, for up to {wait} seconds, until the server answers\n\
          \n\
          Warning: {not_read_back}\n\
-         A board in a recovery mode can write what it receives to its flash.\n",
+         A board in a recovery mode can write what it receives to its flash.\n\
+         {leave_powered}\n",
         to = plan.to,
         size = human_bytes(plan.bytes),
         name = plan.name,
@@ -450,6 +453,7 @@ fn render_push_plan(path: &str, plan: &PushPlan) -> String {
         ip = plan.to.ip(),
         wait = plan.attempts,
         not_read_back = tftp::NOT_READ_BACK,
+        leave_powered = verbs::LEAVE_POWERED,
     )
 }
 
@@ -546,6 +550,7 @@ fn tftp_serve(mut args: pico_args::Arguments) -> Run {
         served.crc32
     );
     println!("{}", tftp::NOT_READ_BACK);
+    println!("{}", verbs::LEAVE_POWERED);
     Ok(())
 }
 
@@ -562,11 +567,13 @@ fn render_serve_plan<S>(path: &str, plan: &ServePlan<S>) -> String {
          ends      after one complete transfer\n\
          \n\
          Warning: {not_read_back}\n\
-         A board in a recovery mode can write what it fetches to its flash.\n",
+         A board in a recovery mode can write what it fetches to its flash.\n\
+         {leave_powered}\n",
         size = human_bytes(plan.bytes()),
         name = listener.name(),
         local = listener.local(),
         not_read_back = tftp::NOT_READ_BACK,
+        leave_powered = verbs::LEAVE_POWERED,
     )
 }
 
@@ -676,6 +683,25 @@ mod tests {
         );
         assert_eq!(socket_address("[fe80::1]:69", "--to").unwrap().port(), 69);
         assert!(socket_address("board", "--to").is_err());
+    }
+
+    /// A push with no console says, before anything is agreed to, that nothing
+    /// reads the write back and that the board stays powered until it is done.
+    #[test]
+    fn a_push_plan_says_to_leave_the_board_powered() {
+        let plan = PushPlan {
+            to: "192.168.1.1:69".parse().unwrap(),
+            from: "192.168.1.254".parse().unwrap(),
+            name: "openwrt.bin".to_string(),
+            bytes: 3 << 20,
+            attempts: 30,
+        };
+        let rendered = render_push_plan("openwrt.bin", &plan);
+        assert!(rendered.contains(tftp::NOT_READ_BACK), "{rendered}");
+        assert!(
+            rendered.ends_with(&format!("{}\n", verbs::LEAVE_POWERED)),
+            "{rendered}"
+        );
     }
 
     #[test]

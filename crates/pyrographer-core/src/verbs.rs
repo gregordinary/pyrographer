@@ -1163,6 +1163,19 @@ pub async fn flash<T: Transport>(
     Ok(())
 }
 
+/// What the plan of a write that nothing watches says about the board's power.
+///
+/// A board handed an image to write itself can keep writing for minutes after the
+/// last block arrives. A power cut inside that window has left boards unable to
+/// boot. A D-Link restarts its copy to the backup half when its power returns.
+/// **\[COMMUNITY\]**
+///
+/// The plan of a TFTP push or serve with no console says it. So does the report
+/// when such a transfer ends.
+pub const LEAVE_POWERED: &str = "Leave the board powered until it reports a result or restarts \
+     on its own. A board can keep writing its flash for minutes after the transfer ends, and a \
+     power cut then can leave it unable to boot.";
+
 /// How many of an image's first bytes [`image_refusal`] judges.
 ///
 /// The deepest magic it reads is a tar archive's `ustar`, at byte 257.
