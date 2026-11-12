@@ -24,6 +24,7 @@ update.img: a Rockchip firmware package, 12.57 MiB.
   version      1.0.0, built 2026-10-04 12:00:00
   chip field   38 00 00 00 (reported, not compared)
   loader       772.49 KiB at byte 102, naming 36 37 35 33 "6753" (rk3576)
+               Its signature flag is 00: the container says it is unsigned.
   archive      11.81 MiB at byte 791135, and its checksum holds
   trailer      MD5 4da475d9293b2235b480e827eca3f63c, reported and not checked
   ID block     704 sectors, laid out by the FlashHead header, every hash checked
@@ -169,7 +170,7 @@ pyrographer db --soc rk3576 --loader update.img
 
 ```text
 Using the loader inside the firmware package update.img.
-This loader's chip field holds 36 37 35 33 "6753" (rk3576).
+This loader's chip field holds 36 37 35 33 "6753" (rk3576). Its signature flag is 00: the container says it is unsigned.
 ```
 
 ## Writing the ID block alone

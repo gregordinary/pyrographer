@@ -59,7 +59,7 @@ pyrographer db --soc rk3588 --loader MiniLoaderAll.bin
 ```
 
 ```text
-This loader's chip field holds 38 38 35 33 "8853" (rk3588).
+This loader's chip field holds 38 38 35 33 "8853" (rk3588). Its signature flag is 00: the container says it is unsigned.
 Uploading 166.01 KiB...
 Uploaded 166.01 KiB in 0.3s.
 Loader uploaded. A Rockchip loader appeared at 003:8.

@@ -479,6 +479,7 @@ mod tests {
                 .collect(),
             chip: Some(*b"6753"),
             rc4_disabled: true,
+            sign_flag: Some(0),
         }
     }
 

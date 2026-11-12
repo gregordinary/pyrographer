@@ -249,6 +249,7 @@ mod tests {
             code_472: vec![blob("Loader", data_472.clone())],
             flash_stages: Vec::new(),
             rc4_disabled: true,
+            sign_flag: None,
         };
 
         let payload_471 = rkboot::download_payload(&data_471);
@@ -297,6 +298,7 @@ mod tests {
             code_472: vec![],
             flash_stages: Vec::new(),
             rc4_disabled: true,
+            sign_flag: None,
         };
 
         let mut transport = ScriptedTransport::new(expect_section(CODE_471, &payload));
@@ -403,6 +405,7 @@ mod tests {
             code_472: vec![],
             flash_stages: Vec::new(),
             rc4_disabled: true,
+            sign_flag: None,
         };
         // No scripted steps: a pre-canceled token must return before any control
         // transfer is issued, so none is expected.
@@ -424,6 +427,7 @@ mod tests {
             code_472: vec![],
             flash_stages: Vec::new(),
             rc4_disabled: true,
+            sign_flag: None,
         };
         let mut transport = ScriptedTransport::new(vec![]);
         let result = pollster::block_on(download_boot(

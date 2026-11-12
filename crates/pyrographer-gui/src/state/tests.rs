@@ -1328,6 +1328,7 @@ fn a_maskrom_bootstrap_uploads_the_loader_and_forgets_the_board() {
         }],
         flash_stages: Vec::new(),
         rc4_disabled: true,
+        sign_flag: None,
     };
 
     let mut steps = expect_control(0x0471, &rkboot::download_payload(&data_471));
@@ -1410,6 +1411,7 @@ fn a_bootstrap_forgets_the_board_it_uploaded_to_and_leaves_any_other_alone() {
             chip: None,
             flash_stages: Vec::new(),
             rc4_disabled: true,
+            sign_flag: None,
         };
         let steps = expect_control(0x0471, &rkboot::download_payload(&data_471));
 
@@ -1713,6 +1715,7 @@ fn a_bare_loader() -> LoaderImage {
         code_472: vec![],
         flash_stages: Vec::new(),
         rc4_disabled: true,
+        sign_flag: None,
     }
 }
 

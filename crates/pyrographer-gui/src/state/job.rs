@@ -391,6 +391,9 @@ pub enum Report {
         /// gate's work is to make the claim visible, and that requires something to
         /// render it. It is shown uninterpreted, as a `chipver` reply is.
         chip: Option<Vec<u8>>,
+        /// The container's signature flag, raw, or `None` for bare stage files.
+        /// It is shown beside the chip claim, and nothing gates on it.
+        sign_flag: Option<u8>,
     },
     /// An Ingenic boot-ROM board was bootstrapped to DFU.
     ///
@@ -1197,6 +1200,9 @@ pub struct BootstrapJob<P = ()> {
     /// carry no container and so claim nothing. Also `None` for the Ingenic
     /// bootstrap, whose stages are bare blobs either way.
     pub chip: Option<Vec<u8>>,
+    /// The container's signature flag, raw, shown beside the chip claim. `None`
+    /// wherever [`chip`](Self::chip) is.
+    pub sign_flag: Option<u8>,
     cancel: Cancel,
     shared: Shared<BootstrapPublished<P>>,
 }
@@ -1261,6 +1267,7 @@ impl<T: Transport> BootstrapWork<T> {
             // the window can show it while the upload runs and in the report
             // afterwards. Bare stage files carry no container and claim nothing.
             chip: loader.chip.map(|chip| chip.to_vec()),
+            sign_flag: loader.sign_flag,
             cancel: cancel.clone(),
             shared: shared.clone(),
         };
@@ -1350,6 +1357,7 @@ impl<T: Transport> IngenicBootstrapWork<T> {
             // there is no claim to make visible: the identity comes back from
             // the ROM at the end of the run instead, which is the report's.
             chip: None,
+            sign_flag: None,
             cancel: cancel.clone(),
             shared: shared.clone(),
         };

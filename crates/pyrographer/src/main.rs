@@ -2651,13 +2651,18 @@ fn read_loader(path: &str) -> std::result::Result<rkboot::LoaderImage, CliError>
 ///
 /// A container names the SoC it was built for, and printing it turns "which of
 /// these six loaders is the RK3576 one" from a guess into a thing a person can
-/// read. A file that claims nothing, bare stage blobs, says so rather than staying
-/// silent, because silence would read as a check that passed.
+/// read. It also says whether it is signed, which a secure-boot BootROM cares
+/// about. A file that claims nothing, bare stage blobs, says so rather than
+/// staying silent, because silence would read as a check that passed.
 fn print_loader_claim(loader: &rkboot::LoaderImage) {
     match loader.chip {
         Some(_) => println!(
-            "This loader's chip field holds {}.",
-            loader_claim(loader.chip)
+            "This loader's chip field holds {}.{}",
+            loader_claim(loader.chip),
+            loader
+                .sign_flag
+                .map(|flag| format!(" {}", rkboot::describe_sign_flag(flag)))
+                .unwrap_or_default()
         ),
         None => println!(
             "These are bare stage files, which carry no container and so name no SoC. \
@@ -2785,12 +2790,14 @@ fn render_package(path: &str, package: &Package) -> String {
         ),
         (
             "loader",
-            vec![format!(
+            std::iter::once(format!(
                 "{} at byte {}, naming {}",
                 human_bytes(header.loader.len),
                 header.loader.offset,
                 loader_claim(package.loader.chip)
-            )],
+            ))
+            .chain(package.loader.sign_flag.map(rkboot::describe_sign_flag))
+            .collect(),
         ),
         (
             "archive",
@@ -7140,6 +7147,34 @@ mod tests {
         assert!(
             !rendered.contains("Warning"),
             "no caution on a healthy table: {rendered}"
+        );
+    }
+
+    /// `firmware-info` names the loader's SoC claim and, beneath it, what the
+    /// container's signature flag says.
+    #[test]
+    fn firmware_info_says_whether_the_loader_is_signed() {
+        let file = pyrographer_core::testing::firmware_package_for_a_board();
+        let mut image = SyncReader::new(file.as_slice());
+        let package = pollster::block_on(firmware::read(
+            &mut image,
+            file.len() as u64,
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("the fixture is intact");
+
+        let rendered = render_package("update.img", &package);
+        let loader_row = rendered
+            .lines()
+            .skip_while(|line| !line.trim_start().starts_with("loader "))
+            .take(2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(loader_row.contains("\"6753\" (rk3576)"), "{loader_row}");
+        assert!(
+            loader_row.ends_with("Its signature flag is 00: the container says it is unsigned."),
+            "{loader_row}"
         );
     }
 

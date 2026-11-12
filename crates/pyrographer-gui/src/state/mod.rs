@@ -1890,11 +1890,12 @@ impl<T: Transport> Session<T> {
         };
         let uploaded_to = job.board.clone();
         let chip = job.chip.clone();
+        let sign_flag = job.sign_flag;
         self.bootstrap = None;
 
         self.forget_bootstrapped_board(uploaded_to.as_ref());
 
-        self.last = Some(outcome.map(|()| Report::Bootstrapped { chip }));
+        self.last = Some(outcome.map(|()| Report::Bootstrapped { chip, sign_flag }));
         true
     }
 

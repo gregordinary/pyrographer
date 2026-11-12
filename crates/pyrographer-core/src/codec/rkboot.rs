@@ -60,6 +60,8 @@ const OFF_472_ENTRY_SIZE: usize = 36;
 const OFF_STAGE_COUNT: usize = 37;
 const OFF_STAGE_OFFSET: usize = 38;
 const OFF_STAGE_ENTRY_SIZE: usize = 42;
+/// The container's signature flag, `ucSignFlag` in the reference tool's struct.
+const OFF_SIGN_FLAG: usize = 43;
 const OFF_RC4_FLAG: usize = 44;
 /// The smallest header that carries every descriptor field above.
 const HEADER_MIN: usize = OFF_RC4_FLAG + 1;
@@ -70,6 +72,24 @@ const E_NAME_LEN: usize = 40;
 const E_DATA_OFFSET: usize = 45;
 const E_DATA_SIZE: usize = 49;
 const E_DATA_DELAY: usize = 53;
+
+/// The signature flag's value on a container that says it is signed.
+///
+/// Rockchip's rkdeveloptool reads `S` at byte 43 as signed, and any other byte as
+/// unsigned. **\[DOC\]**
+pub const SIGNED: u8 = b'S';
+
+/// What a container's signature flag says, in one sentence both front-ends show.
+pub fn describe_sign_flag(flag: u8) -> String {
+    match flag {
+        SIGNED => "Its signature flag is 'S': the container says it is signed.".to_string(),
+        0 => "Its signature flag is 00: the container says it is unsigned.".to_string(),
+        other => format!(
+            "Its signature flag is {other:02x}. Only 'S' says a container is signed, so it reads \
+             as unsigned."
+        ),
+    }
+}
 
 /// One code section from the container: a named blob, and how long to wait after
 /// uploading it.
@@ -138,6 +158,16 @@ pub struct LoaderImage {
     /// with the flag set, the flash stages are unscrambled before they are laid
     /// out, as [`idb`](super::idb) describes.
     pub rc4_disabled: bool,
+    /// The container's signature flag, raw, or `None` for a loader assembled from
+    /// bare stage files.
+    ///
+    /// [`SIGNED`] says the container is signed, and [`describe_sign_flag`] puts
+    /// the byte in words. The RK3576 reference container and the NanoPi R6S
+    /// `MiniLoaderAll.bin` both carry `00`, measured. A BootROM with secure boot
+    /// enabled refuses a loader its key did not sign. That is one reason a BootROM
+    /// refuses an upload at its first block. **\[UNVERIFIED\]** It is reported, and
+    /// nothing gates on it.
+    pub sign_flag: Option<u8>,
 }
 
 /// Milliseconds a raw 471 section settles after upload. It is the delay the real
@@ -185,6 +215,7 @@ impl LoaderImage {
             flash_stages: Vec::new(),
             chip: None,
             rc4_disabled: true,
+            sign_flag: None,
         }
     }
 }
@@ -236,6 +267,7 @@ pub fn parse(bytes: &[u8]) -> Result<LoaderImage> {
         "flash-stage",
     )?;
     let rc4_disabled = bytes[OFF_RC4_FLAG] != 0;
+    let sign_flag = Some(bytes[OFF_SIGN_FLAG]);
     // Infallible: `HEADER_MIN` is past the end of this field, and the length
     // check above has already run.
     let chip = bytes
@@ -248,6 +280,7 @@ pub fn parse(bytes: &[u8]) -> Result<LoaderImage> {
         flash_stages,
         chip,
         rc4_disabled,
+        sign_flag,
     })
 }
 
@@ -543,6 +576,7 @@ mod tests {
         let loader = parse(&bytes).expect("a well-formed container parses");
 
         assert!(loader.rc4_disabled, "flag byte 1 means RC4 disabled");
+        assert_eq!(loader.sign_flag, Some(0), "the fixture is unsigned");
         assert_eq!(loader.code_471.len(), 2);
         assert_eq!(loader.code_472.len(), 1);
         assert_eq!(loader.code_471[0].name, "UsbHead");
@@ -557,6 +591,23 @@ mod tests {
         assert_eq!(loader.code_471[1].name, "FlashHead");
         assert_eq!(loader.code_472[0].name, "Loader");
         assert_eq!(loader.code_472[0].data, [0x44, 0x55, 0x66]);
+    }
+
+    /// The signature flag is read from byte 43, raw, and put in words: `S` is
+    /// signed, and every other byte reads as unsigned, as the reference tool reads
+    /// it.
+    #[test]
+    fn the_signature_flag_is_read_and_described() {
+        let mut bytes = build(TAG_LDR, &[("UsbHead", &[1], 0)], &[], 1);
+        bytes[OFF_SIGN_FLAG] = SIGNED;
+        assert_eq!(parse(&bytes).expect("parses").sign_flag, Some(b'S'));
+
+        assert_eq!(
+            describe_sign_flag(b'S'),
+            "Its signature flag is 'S': the container says it is signed."
+        );
+        assert!(describe_sign_flag(0).ends_with("says it is unsigned."));
+        assert!(describe_sign_flag(0x41).starts_with("Its signature flag is 41. Only 'S'"));
     }
 
     #[test]
@@ -583,6 +634,10 @@ mod tests {
         assert_eq!(loader.code_472.len(), 1);
         assert_eq!(loader.code_472[0].delay_ms, RAW_DELAY_472_MS);
         assert!(loader.rc4_disabled);
+        assert_eq!(
+            loader.sign_flag, None,
+            "bare stage files carry no container"
+        );
 
         let only_472 = LoaderImage::from_raw(None, Some(("usb472.bin".to_string(), vec![0x44])));
         assert!(only_472.code_471.is_empty());
@@ -731,6 +786,11 @@ mod tests {
         assert!(
             loader.rc4_disabled,
             "the RK3576 container flags RC4 off: its ROM takes the stored bytes as they are"
+        );
+        assert_eq!(
+            loader.sign_flag,
+            Some(0),
+            "the reference container is unsigned"
         );
         assert_eq!(loader.code_471[0].name, "UsbHead");
         assert!(

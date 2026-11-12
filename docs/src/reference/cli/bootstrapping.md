@@ -29,7 +29,7 @@ pyrographer db --soc rk3576 --loader rk3576_spl_loader_v1.12.108.bin
 ```
 
 ```text
-This loader's chip field holds 36 37 35 33 "6753" (rk3576).
+This loader's chip field holds 36 37 35 33 "6753" (rk3576). Its signature flag is 00: the container says it is unsigned.
 Uploading 420.01 KiB...
   100.0%  420.01 KiB of 420.01 KiB  455.10 KiB/s
 Uploaded 420.01 KiB in 0.9s.
@@ -44,6 +44,11 @@ loader. It also refuses a board that is not in maskrom mode. A Rockchip firmware
 The container names the SoC it was built for, and `db` prints that claim first. With `--soc`,
 `db` checks the claim, and refuses a file built for another SoC before it uploads a byte.
 Without `--soc`, `db` prints the claim and checks nothing.
+
+The container's signature flag follows the claim. Rockchip's own tool reads an `S` there as
+signed and anything else as unsigned. A BootROM with secure boot enabled refuses a loader its key
+did not sign `[UNVERIFIED]`. On such a board, compare a refused upload with this line. It is
+information, and nothing checks it.
 
 This check is weaker than the [wrong-loader gate](flash.md#the-wrong-loader-gate) on a write.
 Whoever built the file wrote the claim, so the check catches a wrong file chosen by mistake, and

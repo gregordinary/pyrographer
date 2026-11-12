@@ -3801,7 +3801,7 @@ fn job_panel(app: &App, job: &crate::state::Job<crate::platform::Wire>, ui: &mut
 /// CLI prints the claim before it opens anything. This panel is the window's place
 /// for it, drawn raw and not interpreted further, as a `chipver` reply is.
 fn bootstrap_panel(app: &App, job: &crate::state::BootstrapJob, ui: &mut egui::Ui) {
-    let notes = chip_claim(job.chip.as_deref());
+    let notes = chip_claim(job.chip.as_deref(), job.sign_flag);
     progress_panel(
         ui,
         app.now(),
@@ -3815,24 +3815,27 @@ fn bootstrap_panel(app: &App, job: &crate::state::BootstrapJob, ui: &mut egui::U
     );
 }
 
-/// What a loader file claims about which SoC it was built for, as a line to draw.
+/// What a loader file claims about itself, as lines to draw: which SoC it was
+/// built for, and whether its container says it is signed.
 ///
 /// One place, so the running panel and the report that outlives it cannot word it
 /// differently. For bare stage files the claim is empty, because they carry no
 /// container. Saying nothing there would read as a check that passed, so the line
 /// says there was nothing to check.
-fn chip_claim(chip: Option<&[u8]>) -> Vec<String> {
+fn chip_claim(chip: Option<&[u8]>, sign_flag: Option<u8>) -> Vec<String> {
     match chip {
         Some(chip) => {
             let named = match pyrographer_core::soc::by_container_chip(chip) {
                 Some(soc) => soc.name().to_string(),
                 None => "no pinned SoC".to_string(),
             };
-            vec![format!(
+            std::iter::once(format!(
                 "This loader's chip field holds {} \"{}\" ({named}).",
                 hex(chip),
                 ascii(chip)
-            )]
+            ))
+            .chain(sign_flag.map(pyrographer_core::codec::rkboot::describe_sign_flag))
+            .collect()
         }
         None => vec![
             "These are bare stage files, which carry no container and so name no SoC. Nothing \
@@ -5712,11 +5715,11 @@ fn success(report: &Report, ui: &mut egui::Ui) {
             // about the board just written.
             fill_warning(ui, fill);
         }
-        Report::Bootstrapped { chip } => {
+        Report::Bootstrapped { chip, sign_flag } => {
             ui.strong("Loader uploaded.");
             // What the file claimed about itself, kept where a person can still
             // read it after the panel that first showed it has gone.
-            for note in chip_claim(chip.as_deref()) {
+            for note in chip_claim(chip.as_deref(), *sign_flag) {
                 ui.weak(note);
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -8825,6 +8828,7 @@ mod tests {
         // two fields for that reason.
         let claimed = drawn_report(&Report::Bootstrapped {
             chip: Some(vec![0x36, 0x37, 0x35, 0x33]),
+            sign_flag: Some(0),
         });
         assert!(
             claimed.contains("36 37 35 33"),
@@ -8834,8 +8838,15 @@ mod tests {
             claimed.contains("6753") && claimed.contains("rk3576"),
             "and resolved to the SoC pinned for it: {claimed}"
         );
+        assert!(
+            claimed.contains("the container says it is unsigned"),
+            "and whether it says it is signed: {claimed}"
+        );
 
-        let bare = drawn_report(&Report::Bootstrapped { chip: None });
+        let bare = drawn_report(&Report::Bootstrapped {
+            chip: None,
+            sign_flag: None,
+        });
         assert!(
             bare.contains("name no SoC"),
             "bare stages say there was nothing to check: {bare}"
@@ -9163,7 +9174,10 @@ mod tests {
     /// not told that reads a silent device list as a failure.
     #[test]
     fn the_maskrom_report_says_where_a_ram_booted_u_boot_answers() {
-        let words = drawn_report(&Report::Bootstrapped { chip: None });
+        let words = drawn_report(&Report::Bootstrapped {
+            chip: None,
+            sign_flag: None,
+        });
         assert!(
             words.contains("serial port"),
             "the handoff to the console flow is named: {words}"
