@@ -250,6 +250,14 @@ and nothing else. A console that sends that byte straight back is not the BootRO
 from the board's own storage means the BootROM's moment has passed. `uartboot` stops at either,
 and says to power the board off and start again.
 
+**An adapter that stops receiving.** An FTDI FT232R adapter reads one `0x00` when the board loses
+power with the port open. It then receives nothing until the port is opened again `[COMMUNITY]`.
+A board switched off and on while `uartboot` waits is then never heard, so power the board off
+before you start `uartboot`. A 10 kOhm pull-up resistor on the adapter's RX line also prevents it
+`[COMMUNITY]`.
+
+A probe that heard one `0x00` and then nothing names this adapter behavior when it gives up.
+
 The BPI-R3 has no USB device port, so no gadget follows the boot. `uboot` on the same port drives
 the RAM-booted U-Boot from its prompt. `--prompt` names the prompt the U-Boot in the FIP presents.
 OpenWrt's BPI-R3 build presents `MT7986> `.

@@ -25,6 +25,11 @@ A push names the address this machine faces the board from, before anything is s
 shows an address on another network means the board is not reachable from this machine as it is
 set up.
 
+On macOS, a USB network adapter can lose its address when its link goes down, as it does while a
+directly cabled board restarts `[COMMUNITY]`. A serve started before the board restarts then
+listens on an address that has gone. If a serve hears nothing after the board restarts, start it
+again once the link is back.
+
 ## A damaged U-Boot image is refused
 
 A U-Boot legacy image, a uImage, carries a CRC-32 of its header and one of its data. A board that

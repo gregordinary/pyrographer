@@ -710,6 +710,9 @@ async fn reach_bootrom<S: Serial>(
     let mut probes = 0;
     let mut echoes = 0;
     let mut noise: u64 = 0;
+    // Whether every byte that was not an answer was a zero. An adapter that read
+    // the board's power going off delivers that, and then nothing.
+    let mut zeros_only = true;
 
     while step < mtk_brom::HANDSHAKE.len() {
         if cancel.is_canceled() {
@@ -717,16 +720,26 @@ async fn reach_bootrom<S: Serial>(
         }
         if step == 0 {
             if probes == PROBES {
+                let stray = match noise {
+                    0 => String::new(),
+                    1 if zeros_only => " (one 0x00 arrived, and then nothing)".to_string(),
+                    1 => " (one byte arrived that was not an answer)".to_string(),
+                    n => format!(" ({n} bytes arrived that were not an answer)"),
+                };
+                let adapter = if noise == 1 && zeros_only {
+                    " A lone 0x00 followed by silence is what an FTDI FT232R adapter reads \
+                     when the board loses power while the port is open. The adapter then \
+                     receives nothing until the port is opened again. Starting again opens it \
+                     again, so start with the board already off. A 10 kOhm pull-up on the \
+                     adapter's RX line also prevents it."
+                } else {
+                    ""
+                };
                 return Err(Error::Protocol(format!(
-                    "the BootROM did not answer the handshake{}. It listens only for a moment \
-                     after power-on: power the board off, start again, and then power it on. \
-                     Check that the adapter's TX goes to the board's RX and its RX to the \
-                     board's TX, and that the grounds are joined",
-                    if noise > 0 {
-                        format!(" ({noise} bytes arrived that were not an answer)")
-                    } else {
-                        String::new()
-                    }
+                    "the BootROM did not answer the handshake{stray}. It listens only for a \
+                     moment after power-on: power the board off, start again, and then power it \
+                     on.{adapter} Check that the adapter's TX goes to the board's RX and its RX \
+                     to the board's TX, and that the grounds are joined"
                 )));
             }
             probes += 1;
@@ -767,6 +780,7 @@ async fn reach_bootrom<S: Serial>(
                 }
             } else if !text.is_empty() {
                 noise += text.len() as u64;
+                zeros_only &= text.iter().all(|&b| b == 0);
                 let from = console.stream_len().saturating_sub(longest - 1);
                 sink(text);
                 console.push(text);
@@ -1816,6 +1830,34 @@ mod tests {
         );
         assert!(message.contains("power it on"), "{message}");
         assert!(run.events.is_empty());
+    }
+
+    /// One `0x00` and then silence is named as the adapter behavior it matches. Any
+    /// other stray byte keeps the plain count.
+    #[test]
+    fn a_lone_zero_then_silence_names_the_adapter_that_reads_one() {
+        let lone = |first: u8| {
+            let mut steps = vec![tx(&[0xa0]), rx(&[first])];
+            for _ in 1..PROBES {
+                steps.push(tx(&[0xa0]));
+                steps.push(SerialStep::Timeout);
+            }
+            protocol_error(run(steps).result)
+        };
+
+        let message = lone(0x00);
+        assert!(
+            message.contains("(one 0x00 arrived, and then nothing)")
+                && message.contains("FT232R")
+                && message.contains("until the port is opened again"),
+            "{message}"
+        );
+        let message = lone(0x41);
+        assert!(
+            message.contains("(one byte arrived that was not an answer)")
+                && !message.contains("FT232R"),
+            "{message}"
+        );
     }
 
     /// A far end that sends the probe back is a console, not the BootROM, and the
