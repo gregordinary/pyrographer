@@ -38,6 +38,10 @@
 //! disagree. A push or a serve with no console has no checksum to compare with. It
 //! is not read back, and its plan says so in [`NOT_READ_BACK`].
 //!
+//! A file can carry checksums of its own, and [`check_uimage`] reads a U-Boot
+//! legacy image's before it is sent. A board that writes what it receives checks
+//! nothing, so a damaged image is refused at the host.
+//!
 //! # Events
 //!
 //! A transfer reports each step it takes and each datagram it hears as an
@@ -55,6 +59,7 @@ use crate::codec::tftp::{
     Sender,
 };
 use crate::codec::uboot_reply;
+use crate::codec::uimage;
 use crate::console::ConsoleSink;
 use crate::image::{ImageWriter, ReadAt};
 use crate::progress::{Cancel, Progress, ProgressSink, settle};
@@ -443,6 +448,70 @@ pub async fn push<N: Datagram>(
         &mut watch,
     )
     .await
+}
+
+/// Refuse a U-Boot legacy image that its own checksums say is damaged.
+///
+/// A file that does not begin with a uImage header passes. One that does is refused
+/// when its header fails its CRC. It is also refused when its data is cut short, or
+/// fails the CRC the header records for it. A file can
+/// run on past the data, as one with a root filesystem after its kernel does, and
+/// the rest is not checked. [`codec::uimage`](crate::codec::uimage) reads the
+/// header.
+///
+/// A board that takes a file over TFTP and writes it to its flash checks neither
+/// CRC. A damaged image would then be found only at the board's next boot. The CLI
+/// asks this before a push and before a serve. A refusal is
+/// [`Error::InvalidRequest`], and a read that fails is [`Error::Io`].
+pub async fn check_uimage(file: &mut dyn ReadAt) -> Result<()> {
+    const CHUNK: usize = 64 * 1024;
+    let size = file.size();
+    if size < uimage::HEADER_LEN as u64 {
+        return Ok(());
+    }
+    let mut head = [0u8; uimage::HEADER_LEN];
+    file.read_at(0, &mut head).await?;
+    let Some(header) = uimage::Header::parse(&head) else {
+        return Ok(());
+    };
+    let named = match header.name.text() {
+        name if name.is_empty() => String::new(),
+        name => format!(" named {name:?}"),
+    };
+    if !header.intact {
+        return Err(Error::InvalidRequest(format!(
+            "the file is a U-Boot legacy image{named} whose header fails its own CRC-32, so \
+             the image is damaged. Check the file, or download it again"
+        )));
+    }
+    let data = u64::from(header.data_bytes);
+    let held = size - uimage::HEADER_LEN as u64;
+    if held < data {
+        return Err(Error::InvalidRequest(format!(
+            "the file is a U-Boot legacy image{named} whose header records {data} bytes of \
+             data, and the file holds {held} after its header. The file is cut short. \
+             Download it again"
+        )));
+    }
+    let mut crc = 0;
+    let mut buf = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    while offset < data {
+        let take = (data - offset).min(CHUNK as u64) as usize;
+        file.read_at(uimage::HEADER_LEN as u64 + offset, &mut buf[..take])
+            .await?;
+        crc = crc32_update(crc, &buf[..take]);
+        offset += take as u64;
+    }
+    if crc != header.data_crc {
+        return Err(Error::InvalidRequest(format!(
+            "the file is a U-Boot legacy image{named} whose data fails the CRC-32 its header \
+             records: the header says {:08x}, and the data's is {crc:08x}. The image is \
+             damaged. Check the file, or download it again",
+            header.data_crc
+        )));
+    }
+    Ok(())
 }
 
 /// A push to a U-Boot prompt: what is sent, and where U-Boot puts it.
@@ -2556,5 +2625,56 @@ mod tests {
         );
         line.assert_drained();
         net.assert_drained();
+    }
+
+    /// A uImage passes when both its CRCs hold, whatever follows its data, and a
+    /// file that is not one passes unread past its first bytes.
+    #[test]
+    fn check_uimage_passes_an_intact_image_and_any_other_file() {
+        let kernel: Vec<u8> = (0..200_000u32).map(|i| (i % 253) as u8).collect();
+        let mut image = crate::testing::uimage("OpenWrt kernel", &kernel);
+        assert!(pollster::block_on(check_uimage(&mut image)).is_ok());
+
+        image.extend_from_slice(&[0xff; 4096]); // a root filesystem after the kernel
+        assert!(pollster::block_on(check_uimage(&mut image)).is_ok());
+
+        let mut other = vec![0x11u8; 4096];
+        assert!(pollster::block_on(check_uimage(&mut other)).is_ok());
+        let mut short = vec![0x27, 0x05, 0x19, 0x56];
+        assert!(pollster::block_on(check_uimage(&mut short)).is_ok());
+    }
+
+    /// A damaged header, a file cut short and damaged data are each refused, and
+    /// each refusal names the image and what failed.
+    #[test]
+    fn check_uimage_refuses_an_image_its_checksums_say_is_damaged() {
+        let kernel: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let image = crate::testing::uimage("OpenWrt kernel", &kernel);
+        let refusal = |mut file: Vec<u8>| match pollster::block_on(check_uimage(&mut file)) {
+            Err(Error::InvalidRequest(why)) => why,
+            other => panic!("{other:?}"),
+        };
+
+        let mut header = image.clone();
+        header[8] ^= 0x01;
+        let why = refusal(header);
+        assert!(
+            why.contains("named \"OpenWrt kernel\" whose header fails its own CRC-32"),
+            "{why}"
+        );
+
+        let why = refusal(image[..image.len() - 1].to_vec());
+        assert!(
+            why.contains("records 100000 bytes of data, and the file holds 99999"),
+            "{why}"
+        );
+
+        let mut data = image.clone();
+        data[70_000] ^= 0x01;
+        let why = refusal(data);
+        assert!(
+            why.contains(&format!("the header says {:08x}", crc32(&kernel))),
+            "{why}"
+        );
     }
 }

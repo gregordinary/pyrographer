@@ -150,10 +150,14 @@ fn blocks_words(agreed: &Agreed) -> String {
     }
 }
 
-/// Open `path` for reading at any offset, and measure it.
+/// Open the file a push or a serve sends, measure it, and check it.
+///
+/// A U-Boot legacy image that its own checksums say is damaged is refused here,
+/// before a port is opened or a plan is shown ([`tftp::check_uimage`]).
 fn open_file(path: &str) -> std::result::Result<(FileAt, u64), CliError> {
-    let file = FileAt::open(path)?;
+    let mut file = FileAt::open(path)?;
     let len = pyrographer_core::image::ReadAt::size(&file);
+    pollster::block_on(tftp::check_uimage(&mut file))?;
     Ok((file, len))
 }
 

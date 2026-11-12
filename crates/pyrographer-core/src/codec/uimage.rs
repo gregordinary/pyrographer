@@ -5,6 +5,8 @@
 //! file over TFTP and writes it to its flash checks nothing. A damaged image is
 //! then found only when the board next boots. [`contents`](super::contents) reads
 //! the header to name an image and say whether the header's CRC holds.
+//! [`tftp::check_uimage`](crate::tftp::check_uimage) reads the data too, before a
+//! file is sent.
 //!
 //! Every field is big-endian **\[DOC\]** U-Boot's `include/image.h`:
 //!

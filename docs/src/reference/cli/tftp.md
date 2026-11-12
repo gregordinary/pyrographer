@@ -25,6 +25,20 @@ A push names the address this machine faces the board from, before anything is s
 shows an address on another network means the board is not reachable from this machine as it is
 set up.
 
+## A damaged U-Boot image is refused
+
+A U-Boot legacy image, a uImage, carries a CRC-32 of its header and one of its data. A board that
+writes what it receives checks neither. So `tftp push` and `tftp serve` read a uImage before they
+send it, and refuse one that its own checksums say is damaged:
+
+```text
+error: invalid request: the file is a U-Boot legacy image named "OpenWrt kernel" whose data fails the CRC-32 its header records: the header says 5b721d06, and the data's is 3ad6fdb7. The image is damaged. Check the file, or download it again.
+```
+
+A uImage that ends before the data its header records is refused as cut short. A file can run on
+past that data, as an image with a root filesystem after its kernel does. Only the data the
+header records is checked. Any other file is sent as it is.
+
 ## Pushing through a U-Boot prompt
 
 Name the serial port U-Boot's console is on:
