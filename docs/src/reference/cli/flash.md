@@ -114,6 +114,10 @@ written raw:
 - A Rockchip firmware package or loader container.
   [Firmware files written raw](firmware.md#firmware-files-written-raw) shows the commands that
   write each.
+- An Amlogic upgrade package. Extract its partition images, and write each where it belongs.
+- A UF2 file. Copy it to the drive the board's UF2 bootloader presents.
+- An NXP Secure Binary 2 file (`.sb2`). Send it to the device's boot ROM, with NXP's `blhost`
+  for example.
 
 The refusal reads the file's first bytes, before a device is chosen:
 
@@ -136,8 +140,10 @@ sectors of `trust`. If you meant to write `boot`, answer `n`.
 
 The line under each partition says what it holds now, which is what the write destroys. The plan
 reads the first 68 KiB of each partition the range lands in, and names the format whose magic
-number it finds there. It recognizes the common filesystems, boot images, compressed streams and
-archives. A recognized format is still a reading of a few bytes,
+number it finds there. It recognizes the common filesystems, boot images, bootloaders, compressed
+streams and archives. It names a U-Boot legacy image and says whether its header's checksum holds,
+and names an ESP-IDF application's chip, project and version. A recognized format is still a
+reading of a few bytes,
 so check it against what you expect the partition to hold.
 
 Most raw images carry no magic number, so `holds data in no format pyrographer recognizes` is a

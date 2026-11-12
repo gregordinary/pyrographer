@@ -29,6 +29,11 @@
 //! start. A write plan reads it for each partition the write lands in. A raw write
 //! reads it to refuse an image that is compressed or archived.
 //!
+//! [`uf2`] is the file a UF2 bootloader unpacks as it is copied to the bootloader's
+//! drive. It is a list of blocks, each naming the flash address it goes to.
+//! [`contents`] names one by its first block. [`uimage`] is the header U-Boot's
+//! legacy image carries, with a CRC-32 of itself and one of its data.
+//!
 //! # Bootstrap
 //!
 //! [`rkboot`] is the loader container `db` takes, and the payload the maskrom
@@ -134,6 +139,8 @@ pub mod sparse;
 pub mod splhdr;
 pub mod tftp;
 pub mod uboot_reply;
+pub mod uf2;
+pub mod uimage;
 pub mod wire;
 pub mod xmodem;
 pub mod zip;

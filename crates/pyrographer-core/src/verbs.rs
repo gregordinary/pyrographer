@@ -1185,16 +1185,21 @@ pub const IMAGE_HEAD_LEN: usize = 512;
 ///
 /// It refuses a file a tool unpacks before anything of it goes to the flash.
 /// Written raw, none of these boots, and the write replaces what was there with
-/// bytes that cannot run. [`contents::identify`] names the format, and four kinds
+/// bytes that cannot run. [`contents::identify`] names the format, and these kinds
 /// are refused:
 ///
 /// - A Rockchip firmware package, its `RKAF` archive, or an RKBOOT loader
 ///   container.
+/// - An Amlogic upgrade package, which holds a board's partition images.
 /// - A compressed stream, in any format [`Compression`](contents::Compression)
 ///   names. A disk image is often published compressed, and is decompressed first.
 /// - An Android sparse image, which fastboot expands on the device as it writes.
 ///   pyrographer writes an image's bytes as they are.
 /// - A zip or tar archive, which holds files rather than being an image.
+/// - A UF2 file, which a UF2 bootloader unpacks block by block as it is copied to
+///   the bootloader's drive.
+/// - An NXP Secure Binary 2 file, which a microcontroller's boot ROM receives,
+///   checks and unpacks.
 ///
 /// `first` is the image's first [`IMAGE_HEAD_LEN`] bytes, or the whole image when
 /// it is shorter. An ID block, which begins `RKNS`, is written raw at sector 64
@@ -1242,6 +1247,25 @@ pub fn image_refusal(first: &[u8]) -> Option<Error> {
             "the image is {}, which holds files rather than being an image. Written raw, the \
              flash holds the archive, and nothing boots from it. Extract the image from the \
              archive first, and write that",
+            format.describe()
+        ),
+        Format::AmlogicPackage { .. } => format!(
+            "the image is {}, which a tool unpacks before anything of it goes to the flash. \
+             Written raw, it does not boot. Its partition images are written one at a time, \
+             each where it belongs, so extract them from the package first",
+            format.describe()
+        ),
+        Format::Uf2 { .. } => format!(
+            "the image is {}, which a UF2 bootloader unpacks: each block names the flash \
+             address its bytes go to. Written raw, the flash holds the blocks with their \
+             headers, and nothing runs from them. Copy the file to the drive the board's UF2 \
+             bootloader presents, and the bootloader writes each block where it belongs",
+            format.describe()
+        ),
+        Format::NxpSb2 { .. } => format!(
+            "the image is {}, which a microcontroller's boot ROM receives, checks and unpacks \
+             itself. Written raw, the flash holds the container, and nothing boots from it. \
+             Send it to the boot ROM instead, with NXP's `blhost receive-sb-file` for example",
             format.describe()
         ),
         _ => return None,
@@ -7806,6 +7830,51 @@ mod tests {
         assert!(refused(&tar).contains("a tar archive"));
     }
 
+    /// A UF2 file, an SB2 file and an Amlogic package are each refused by their
+    /// first bytes, and each refusal says what the file is for.
+    #[test]
+    fn image_refusal_names_the_files_a_device_or_its_tool_unpacks() {
+        let refused = |head: &[u8]| {
+            image_refusal(head)
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| panic!("{head:02x?} is refused"))
+        };
+
+        let uf2 = crate::testing::uf2_block(
+            crate::codec::uf2::FLAG_FAMILY_ID,
+            0x1000_0000,
+            &[0x11; 256],
+            0,
+            1024,
+            0xe48b_ff56,
+        );
+        let uf2 = refused(&uf2);
+        assert!(
+            uf2.contains("a UF2 file of 1024 blocks for the Raspberry Pi RP2040")
+                && uf2.contains("Copy the file to the drive"),
+            "{uf2}"
+        );
+
+        let mut sb2 = crate::testing::sb21_header(0x2_0000, [2, 964, 0]);
+        sb2.resize(IMAGE_HEAD_LEN, 0);
+        let sb2 = refused(&sb2);
+        assert!(
+            sb2.contains("an NXP Secure Binary 2.1 file (product version 2.964.0, ")
+                && sb2.contains("`blhost receive-sb-file`"),
+            "{sb2}"
+        );
+
+        let mut package = vec![0u8; IMAGE_HEAD_LEN];
+        package[4..8].copy_from_slice(&2u32.to_le_bytes());
+        package[8..12].copy_from_slice(&0x27b5_1956u32.to_le_bytes());
+        package[24..28].copy_from_slice(&14u32.to_le_bytes());
+        let package = refused(&package);
+        assert!(
+            package.contains("an Amlogic upgrade package (format version 2) of 14 files"),
+            "{package}"
+        );
+    }
+
     /// An image that is what it says it is goes through, whatever it holds.
     #[test]
     fn image_refusal_passes_a_raw_image() {
@@ -7823,6 +7892,12 @@ mod tests {
         // A bootloader, which is written raw at the sector its BootROM reads.
         let boot0 = crate::testing::allwinner_boot0(24 * 1024);
         assert!(image_refusal(&boot0[..IMAGE_HEAD_LEN]).is_none());
+
+        // An ESP-IDF application, which a flash holds as it is, and a U-Boot
+        // legacy image.
+        let esp = crate::testing::esp_app_image(0x0009, "hello_world", "v1.0");
+        assert!(image_refusal(&esp).is_none());
+        assert!(image_refusal(&[0x27, 0x05, 0x19, 0x56]).is_none());
     }
 
     /// `flash` refuses a firmware package written raw, from its first bytes,

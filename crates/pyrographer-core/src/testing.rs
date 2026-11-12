@@ -656,6 +656,93 @@ pub fn allwinner_boot0(length: usize) -> Vec<u8> {
     image
 }
 
+/// A U-Boot legacy image named `name` around `data`, both CRCs in place.
+///
+/// The header describes a Linux kernel for ARM, uncompressed.
+pub fn uimage(name: &str, data: &[u8]) -> Vec<u8> {
+    use crate::codec::crc::crc32;
+    let mut image = vec![0u8; 64];
+    image[..4].copy_from_slice(&[0x27, 0x05, 0x19, 0x56]);
+    image[12..16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    image[16..20].copy_from_slice(&0x4008_0000u32.to_be_bytes()); // load address
+    image[20..24].copy_from_slice(&0x4008_0000u32.to_be_bytes()); // entry point
+    image[24..28].copy_from_slice(&crc32(data).to_be_bytes());
+    image[28..32].copy_from_slice(&[5, 2, 2, 0]); // Linux, ARM, kernel, none
+    image[32..32 + name.len()].copy_from_slice(name.as_bytes());
+    let header_crc = crc32(&image);
+    image[4..8].copy_from_slice(&header_crc.to_be_bytes());
+    image.extend_from_slice(data);
+    image
+}
+
+/// A UF2 block carrying `payload` for `address`, numbered `number` of `count`.
+///
+/// `word28` is the family ID or file size the flags say the block carries.
+pub fn uf2_block(
+    flags: u32,
+    address: u32,
+    payload: &[u8],
+    number: u32,
+    count: u32,
+    word28: u32,
+) -> Vec<u8> {
+    use crate::codec::uf2;
+    let mut block = vec![0u8; uf2::BLOCK_LEN];
+    let fields = [
+        uf2::MAGIC_START0,
+        uf2::MAGIC_START1,
+        flags,
+        address,
+        payload.len() as u32,
+        number,
+        count,
+        word28,
+    ];
+    for (index, field) in fields.iter().enumerate() {
+        block[index * 4..index * 4 + 4].copy_from_slice(&field.to_le_bytes());
+    }
+    block[32..32 + payload.len()].copy_from_slice(payload);
+    block[508..512].copy_from_slice(&uf2::MAGIC_END.to_le_bytes());
+    block
+}
+
+/// The start of an ESP-IDF application image for chip `chip`, as ESP-IDF lays it
+/// out. It holds the 24-byte image header, the first segment's header, and the
+/// application description that begins that segment at byte 32.
+pub fn esp_app_image(chip: u16, project: &str, version: &str) -> Vec<u8> {
+    let mut image = vec![0u8; 512];
+    image[0] = 0xe9;
+    image[1] = 4; // segments
+    image[2] = 2; // DIO
+    image[4..8].copy_from_slice(&0x4037_5a00u32.to_le_bytes()); // entry address
+    image[12..14].copy_from_slice(&chip.to_le_bytes());
+    image[24..28].copy_from_slice(&0x3c02_0020u32.to_le_bytes()); // load address
+    image[28..32].copy_from_slice(&0x1_0000u32.to_le_bytes()); // segment length
+    image[32..36].copy_from_slice(&0xabcd_5432u32.to_le_bytes());
+    image[48..48 + version.len()].copy_from_slice(version.as_bytes());
+    image[80..80 + project.len()].copy_from_slice(project.as_bytes());
+    image
+}
+
+/// The 96-byte header of an NXP SB2.1 file whose image is `blocks` 16-byte blocks
+/// long. The product version is written in BCD, as the format stores it.
+pub fn sb21_header(blocks: u32, product: [u16; 3]) -> Vec<u8> {
+    let mut header = vec![0u8; 96];
+    header[..16].copy_from_slice(&[0x5a; 16]); // a nonce
+    header[0x14..0x18].copy_from_slice(b"STMP");
+    header[0x18] = 2;
+    header[0x19] = 1;
+    header[0x1c..0x20].copy_from_slice(&blocks.to_le_bytes());
+    header[0x2c..0x2e].copy_from_slice(&6u16.to_le_bytes()); // header blocks
+    header[0x34..0x38].copy_from_slice(b"sgtl");
+    for (index, part) in product.iter().enumerate() {
+        let digits = format!("{part:04}");
+        let bcd = u16::from_str_radix(&digits, 16).expect("four decimal digits");
+        header[0x40 + index * 4..0x42 + index * 4].copy_from_slice(&bcd.to_be_bytes());
+    }
+    header
+}
+
 /// A Rockchip board's partitions, as a GPT records them: a bootloader region
 /// outside every partition, then contiguous partitions.
 pub fn a_boards_partitions() -> Vec<Vec<u8>> {

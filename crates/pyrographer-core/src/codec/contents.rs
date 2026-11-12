@@ -36,7 +36,12 @@
 //! | Android dynamic partitions | 4096 | `0x616C4467`, little-endian | **\[DOC\]** AOSP `liblp` |
 //! | Devicetree overlay table | 0 | `D7 B7 AB 1E` | **\[DOC\]** AOSP `dt_table.h` |
 //! | Devicetree blob, FIT image | 0 | `D0 0D FE ED` | **\[DOC\]** the Devicetree Specification |
-//! | U-Boot legacy image | 0 | `27 05 19 56` | **\[DOC\]** U-Boot's `image.h` |
+//! | U-Boot legacy image | 0 | `27 05 19 56`, its header's CRC-32 at 4 | As [`uimage`] reads it |
+//! | UF2 | 0 | `UF2` and a line feed, with magics at 4 and 508 | As [`uf2`] reads it |
+//! | ESP-IDF application image | 0 | `E9`, then `0xABCD5432` little-endian at 32 | **\[DOC\]** ESP-IDF's `esp_app_format.h` and `esp_app_desc.h` |
+//! | NXP Secure Binary 2 | 20 | `STMP`, version 2 at 24, `sgtl` at 52 | **\[COMMUNITY\]** lpc55-host |
+//! | Amlogic upgrade package | 8 | `0x27B51956` little-endian, version 1 or 2 at 4 | **\[COMMUNITY\]** pyamlboot |
+//! | Amlogic eMMC info sector | 0 | Version 1, zeros from 24, a checksum at 508 | **\[COMMUNITY\]** flashthing, one board |
 //! | Rockchip ID block | 0 | `RKNS` | As [`idb`] reads it |
 //! | Rockchip ID block, legacy | 0 | `55 AA F0 0F` under the RC4 key in [`rc4`], so `3B 8C DC FC` on the flash | **\[COMMUNITY\]** |
 //! | Allwinner boot0 | 4 | `eGON.BT0`, then its checksum | **\[COMMUNITY\]** the linux-sunxi wiki |
@@ -55,13 +60,25 @@
 //! A magic of four bytes or fewer is checked with a second field where the format
 //! has one, so ordinary data matches it less often. The ext check also reads the
 //! block size, the FAT check reads the whole parameter block, and the JFFS2 check
-//! reads the node type. The Amlogic and legacy ID block magics are checked alone.
-//! A match is still a reading of a few bytes, and a person decides what it means.
+//! reads the node type. An ESP-IDF image needs its application description's magic
+//! as well as its own, and an Amlogic package needs a version its reader accepts.
+//! The Amlogic boot image and legacy ID block magics are checked alone. A match is
+//! still a reading of a few bytes, and a person decides what it means.
+//!
+//! Some formats carry a checksum the first bytes cover. An Allwinner boot0's is
+//! reported, and so is a U-Boot legacy image's header CRC. An Amlogic eMMC info
+//! sector has no magic number, so its checksum is part of recognizing it.
+//!
+//! A name read from a header, such as a U-Boot image's or an ESP-IDF project's, is
+//! a [`Label`]. It is shown as text with its control characters replaced, because
+//! the bytes come from a file or a device.
 //!
 //! [`rc4`]: super::rc4
 
+use std::fmt;
+
 use super::rc4::{MASKROM_RC4_KEY, rc4};
-use super::{android_image, idb, rkfw};
+use super::{android_image, idb, rkfw, uf2, uimage};
 
 /// How many bytes from the start of a run [`identify`] reads, at most.
 ///
@@ -162,8 +179,54 @@ pub enum Format {
     Dtbo,
     /// A devicetree blob, such as a DTB, an overlay or a FIT image.
     DeviceTree,
-    /// A U-Boot legacy image (`uImage`).
-    UImage,
+    /// A U-Boot legacy image (`uImage`), with its name and what its header's
+    /// checksum says.
+    UImage {
+        /// The name the header records.
+        name: Label,
+        /// What the header's CRC-32 says about the header.
+        header: Checksum,
+    },
+    /// A UF2 file, read from its first block.
+    Uf2 {
+        /// The family the first block names, if it names one.
+        family: Option<u32>,
+        /// How many blocks the first block says the file holds.
+        blocks: u32,
+    },
+    /// An ESP-IDF application image.
+    EspApp {
+        /// The chip the image header names, as ESP-IDF numbers chips.
+        chip: u16,
+        /// The project name the application description records.
+        project: Label,
+        /// The version the application description records.
+        version: Label,
+    },
+    /// An NXP Secure Binary 2 file, which an NXP microcontroller's boot ROM
+    /// receives and unpacks.
+    NxpSb2 {
+        /// The format's minor version, 0 or 1.
+        minor: u8,
+        /// The product version the header records, or `None` when a part of it is
+        /// not a BCD number.
+        product: Option<[u16; 3]>,
+        /// The file's length, as the header records it.
+        bytes: u64,
+    },
+    /// An Amlogic upgrade package, an `aml_upgrade_package.img`.
+    AmlogicPackage {
+        /// The package format's version.
+        version: u32,
+        /// How many files the package holds.
+        items: u32,
+    },
+    /// An Amlogic eMMC info sector, which sits in sector 0 ahead of a bootloader in
+    /// sector 1.
+    AmlogicInfoSector {
+        /// Where the eMMC's reserved area begins, in sectors.
+        reserved: u32,
+    },
     /// A Rockchip ID block, `RKNS`.
     RockchipIdBlock,
     /// A legacy Rockchip ID block, whose first sector is scrambled with the RC4 key
@@ -215,7 +278,72 @@ impl Format {
             Format::AndroidSuper => "Android dynamic partitions".to_string(),
             Format::Dtbo => "a devicetree overlay table".to_string(),
             Format::DeviceTree => "a devicetree blob, such as a DTB or a FIT image".to_string(),
-            Format::UImage => "a U-Boot legacy image".to_string(),
+            Format::UImage { name, header } => {
+                let named = match name.text() {
+                    text if text.is_empty() => String::new(),
+                    text => format!(" named \"{text}\""),
+                };
+                let checksum = match header {
+                    Checksum::Intact => " (header checksum intact)",
+                    Checksum::Fails => ", whose header fails its checksum",
+                    Checksum::Unchecked => {
+                        ", longer than the bytes read, so its header checksum is unchecked"
+                    }
+                };
+                format!("a U-Boot legacy image{named}{checksum}")
+            }
+            Format::Uf2 { family, blocks } => {
+                let count = match blocks {
+                    1 => "1 block".to_string(),
+                    n => format!("{n} blocks"),
+                };
+                match family {
+                    Some(id) => match uf2::family_name(*id) {
+                        Some(name) => format!("a UF2 file of {count} for {name}"),
+                        None => format!("a UF2 file of {count} for family 0x{id:08x}"),
+                    },
+                    None => format!("a UF2 file of {count}"),
+                }
+            }
+            Format::EspApp {
+                chip,
+                project,
+                version,
+            } => {
+                let mut text = match esp_chip_name(*chip) {
+                    Some(name) => format!("an ESP-IDF application image for the {name}"),
+                    None => format!("an ESP-IDF application image for chip ID 0x{chip:04x}"),
+                };
+                for (what, label) in [("project", project), ("version", version)] {
+                    let value = label.text();
+                    if !value.is_empty() {
+                        text.push_str(&format!(", {what} \"{value}\""));
+                    }
+                }
+                text
+            }
+            Format::NxpSb2 {
+                minor,
+                product,
+                bytes,
+            } => {
+                let version = match product {
+                    Some([major, minor, revision]) => {
+                        format!("product version {major}.{minor}.{revision}, ")
+                    }
+                    None => String::new(),
+                };
+                format!(
+                    "an NXP Secure Binary 2.{minor} file ({version}{bytes} bytes long by its \
+                     header)"
+                )
+            }
+            Format::AmlogicPackage { version, items } => {
+                format!("an Amlogic upgrade package (format version {version}) of {items} files")
+            }
+            Format::AmlogicInfoSector { reserved } => {
+                format!("an Amlogic eMMC info sector, its reserved area from sector {reserved}")
+            }
             Format::RockchipIdBlock => "a Rockchip ID block (RKNS)".to_string(),
             Format::RockchipLegacyIdBlock => {
                 "a legacy Rockchip ID block (RC4-scrambled)".to_string()
@@ -238,6 +366,76 @@ impl Format {
             Format::Compressed(compression) => compression.describe().to_string(),
         }
     }
+}
+
+/// How long a [`Label`] is: the width of the name fields it is read from.
+pub const LABEL_LEN: usize = 32;
+
+/// Text from a fixed-width field of a header, such as a U-Boot image's name or an
+/// ESP-IDF project's.
+///
+/// It keeps the field's bytes. [`Label::text`] shows them as a person reads them:
+/// up to the first NUL, with every control character replaced. The bytes come
+/// from a file or a device. A control character printed to a terminal can move its
+/// cursor or change what it shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Label([u8; LABEL_LEN]);
+
+impl Label {
+    /// The field of [`LABEL_LEN`] bytes at `at`. Bytes past the end of `bytes` read
+    /// as NULs.
+    pub fn read(bytes: &[u8], at: usize) -> Label {
+        let mut field = [0u8; LABEL_LEN];
+        let available = bytes.get(at..).unwrap_or_default();
+        let length = available.len().min(LABEL_LEN);
+        field[..length].copy_from_slice(&available[..length]);
+        Label(field)
+    }
+
+    /// The text up to its first NUL, without the spaces that pad it. Each control
+    /// character, and each byte that is not UTF-8, is replaced by `U+FFFD`.
+    pub fn text(&self) -> String {
+        let end = self.0.iter().position(|&b| b == 0).unwrap_or(LABEL_LEN);
+        String::from_utf8_lossy(&self.0[..end])
+            .chars()
+            .map(|c| {
+                if c.is_control() {
+                    char::REPLACEMENT_CHARACTER
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .to_string()
+    }
+}
+
+impl fmt::Debug for Label {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Label({:?})", self.text())
+    }
+}
+
+/// The name ESP-IDF gives the chip `id` stands for, or `None` for an ID it does
+/// not list. **\[DOC\]** ESP-IDF's `esp_chip_id_t`.
+pub fn esp_chip_name(id: u16) -> Option<&'static str> {
+    Some(match id {
+        0x0000 => "ESP32",
+        0x0002 => "ESP32-S2",
+        0x0005 => "ESP32-C3",
+        0x0009 => "ESP32-S3",
+        0x000c => "ESP32-C2",
+        0x000d => "ESP32-C6",
+        0x0010 => "ESP32-H2",
+        0x0012 => "ESP32-P4",
+        0x0014 => "ESP32-C61",
+        0x0017 => "ESP32-C5",
+        0x0019 => "ESP32-H21",
+        0x001c => "ESP32-H4",
+        0x0020 => "ESP32-S31",
+        _ => return None,
+    })
 }
 
 /// What a boot image's own checksum says about it.
@@ -343,7 +541,6 @@ fn at_start(bytes: &[u8]) -> Option<Format> {
         (b"UBI#", Format::Ubi),
         (&[0xd7, 0xb7, 0xab, 0x1e], Format::Dtbo),
         (&[0xd0, 0x0d, 0xfe, 0xed], Format::DeviceTree),
-        (&[0x27, 0x05, 0x19, 0x56], Format::UImage),
         (&[0x1f, 0x8b, 0x08], Format::Compressed(Compression::Gzip)),
         (
             &[0xfd, b'7', b'z', b'X', b'Z', 0x00],
@@ -361,7 +558,14 @@ fn at_start(bytes: &[u8]) -> Option<Format> {
     if let Some((_, format)) = magic.iter().find(|(magic, _)| bytes.starts_with(magic)) {
         return Some(*format);
     }
-    if let Some(format) = boot_stage(bytes) {
+    if let Some(format) = uimage(bytes)
+        .or_else(|| uf2_file(bytes))
+        .or_else(|| esp_app(bytes))
+        .or_else(|| nxp_sb2(bytes))
+        .or_else(|| amlogic_package(bytes))
+        .or_else(|| boot_stage(bytes))
+        .or_else(|| amlogic_info_sector(bytes))
+    {
         return Some(format);
     }
 
@@ -387,6 +591,136 @@ fn at_start(bytes: &[u8]) -> Option<Format> {
         return Some(Format::Tar);
     }
     None
+}
+
+/// A U-Boot legacy image, its name, and what its header's CRC says, as
+/// [`uimage`] reads them.
+///
+/// A run that begins with the magic and is shorter than the header is still named,
+/// with its checksum unchecked.
+fn uimage(bytes: &[u8]) -> Option<Format> {
+    if !bytes.starts_with(&uimage::MAGIC) {
+        return None;
+    }
+    Some(match uimage::Header::parse(bytes) {
+        Some(header) => Format::UImage {
+            name: header.name,
+            header: if header.intact {
+                Checksum::Intact
+            } else {
+                Checksum::Fails
+            },
+        },
+        None => Format::UImage {
+            name: Label::read(bytes, 32),
+            header: Checksum::Unchecked,
+        },
+    })
+}
+
+/// A UF2 file, from the block that begins it.
+fn uf2_file(bytes: &[u8]) -> Option<Format> {
+    if !uf2::is_block(bytes) {
+        return None;
+    }
+    let flags = u32_le(bytes, 8)?;
+    Some(Format::Uf2 {
+        family: (flags & uf2::FLAG_FAMILY_ID != 0)
+            .then(|| u32_le(bytes, 28))
+            .flatten(),
+        blocks: u32_le(bytes, 24)?,
+    })
+}
+
+/// An ESP-IDF application image: the image header's `E9`, and the application
+/// description that begins its first segment, at byte 32.
+///
+/// The header names the chip at byte 12. The description records the version at
+/// byte 16 of itself and the project name at byte 48. **\[DOC\]** ESP-IDF's
+/// `esp_app_format.h` and `esp_app_desc.h`.
+fn esp_app(bytes: &[u8]) -> Option<Format> {
+    const DESCRIPTION: usize = 32;
+    if bytes.first() != Some(&0xe9) || u32_le(bytes, DESCRIPTION) != Some(0xabcd_5432) {
+        return None;
+    }
+    Some(Format::EspApp {
+        chip: u16_le(bytes, 12)?,
+        version: Label::read(bytes, DESCRIPTION + 16),
+        project: Label::read(bytes, DESCRIPTION + 48),
+    })
+}
+
+/// An NXP Secure Binary 2 file: `STMP` at byte 20, major version 2 at 24 with a
+/// minor of 0 or 1, and `sgtl` at 52.
+///
+/// The header records the file's length at byte 28 in 16-byte blocks, and the
+/// product version at byte 64 as three big-endian BCD numbers, each followed by
+/// two bytes of padding. **\[COMMUNITY\]** lpc55-host.
+fn nxp_sb2(bytes: &[u8]) -> Option<Format> {
+    if bytes.get(20..24)? != b"STMP" || *bytes.get(24)? != 2 || bytes.get(52..56)? != b"sgtl" {
+        return None;
+    }
+    let minor = *bytes.get(25)?;
+    if minor > 1 {
+        return None;
+    }
+    let bcd = |at: usize| -> Option<u16> {
+        let packed = u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?);
+        (0..4).rev().try_fold(0u16, |value, digit| {
+            let nibble = (packed >> (digit * 4)) & 0xf;
+            (nibble <= 9).then_some(value * 10 + nibble)
+        })
+    };
+    let product = match (bcd(64), bcd(68), bcd(72)) {
+        (Some(major), Some(minor), Some(revision)) => Some([major, minor, revision]),
+        _ => None,
+    };
+    Some(Format::NxpSb2 {
+        minor,
+        product,
+        bytes: u64::from(u32_le(bytes, 28)?) * 16,
+    })
+}
+
+/// An Amlogic upgrade package: `0x27B51956` little-endian at byte 8, and a format
+/// version of 1 or 2 at byte 4.
+///
+/// The item count is at byte 24. pyamlboot's reader takes versions 1 and 2, and
+/// refuses any other. **\[COMMUNITY\]** pyamlboot.
+fn amlogic_package(bytes: &[u8]) -> Option<Format> {
+    if u32_le(bytes, 8)? != 0x27b5_1956 {
+        return None;
+    }
+    let version = u32_le(bytes, 4)?;
+    if !matches!(version, 1 | 2) {
+        return None;
+    }
+    Some(Format::AmlogicPackage {
+        version,
+        items: u32_le(bytes, 24)?,
+    })
+}
+
+/// An Amlogic eMMC info sector, which carries no magic number.
+///
+/// It is recognized whole: version 1 at byte 0, a reserved area that begins past
+/// sector 0 at byte 4, zeros from byte 24 to byte 508, and at 508 the wrapping sum
+/// of the sector's first 127 little-endian words. A sector of zeros sums to zero,
+/// so the reserved area's start is what keeps a blank sector from matching.
+/// **\[COMMUNITY\]** flashthing, measured on one board.
+fn amlogic_info_sector(bytes: &[u8]) -> Option<Format> {
+    let sector = bytes.get(..512)?;
+    let reserved = u32_le(sector, 4)?;
+    if u32_le(sector, 0)? != 1 || reserved == 0 || sector[24..508].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let sum = sector[..508]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| u32::from_le_bytes(*word))
+        .fold(0u32, u32::wrapping_add);
+    (sum == u32_le(sector, 508)?).then_some(Format::AmlogicInfoSector { reserved })
 }
 
 /// The bootloader whose header begins `bytes`, or `None`.
@@ -624,7 +958,7 @@ fn size(len: usize) -> String {
 mod tests {
     use super::*;
     use crate::codec::sparse;
-    use crate::testing::allwinner_boot0;
+    use crate::testing::{allwinner_boot0, esp_app_image, sb21_header, uf2_block, uimage};
 
     /// A run of `len` zeros with `magic` written at `at`.
     fn with(len: usize, at: usize, magic: &[u8]) -> Vec<u8> {
@@ -653,7 +987,6 @@ mod tests {
             (b"UBI#", Format::Ubi),
             (&[0xd7, 0xb7, 0xab, 0x1e], Format::Dtbo),
             (&[0xd0, 0x0d, 0xfe, 0xed], Format::DeviceTree),
-            (&[0x27, 0x05, 0x19, 0x56], Format::UImage),
             (b"VNDRBOOT", Format::AndroidVendorBoot),
             (b"AVB0", Format::Vbmeta),
             (&sparse::MAGIC, Format::AndroidSparse),
@@ -976,6 +1309,225 @@ mod tests {
         assert_eq!(
             Contents::Format(Format::AmlogicBoot).describe(),
             "holds an Amlogic boot image (@AML)"
+        );
+    }
+
+    #[test]
+    fn a_uimage_names_itself_and_says_whether_its_header_checksum_holds() {
+        let image = uimage("Linux-6.12.1", &[0x5a; 448]);
+        let Some(Format::UImage { name, header }) = named(&image) else {
+            panic!("{:?}", identify(&image));
+        };
+        assert_eq!(name.text(), "Linux-6.12.1");
+        assert_eq!(header, Checksum::Intact);
+        assert_eq!(
+            identify(&image).describe(),
+            "holds a U-Boot legacy image named \"Linux-6.12.1\" (header checksum intact)"
+        );
+
+        // A changed byte inside the header breaks its checksum. One past it does not.
+        let mut damaged = image.clone();
+        damaged[16] ^= 0x01;
+        assert!(
+            matches!(
+                named(&damaged),
+                Some(Format::UImage {
+                    header: Checksum::Fails,
+                    ..
+                })
+            ),
+            "{:?}",
+            identify(&damaged)
+        );
+        assert_eq!(
+            identify(&damaged).describe(),
+            "holds a U-Boot legacy image named \"Linux-6.12.1\", whose header fails its checksum"
+        );
+        let mut data = image.clone();
+        data[64] ^= 0x01;
+        assert!(matches!(
+            named(&data),
+            Some(Format::UImage {
+                header: Checksum::Intact,
+                ..
+            })
+        ));
+
+        // The magic alone is still a uImage, read short of its header.
+        assert_eq!(
+            named(&[0x27, 0x05, 0x19, 0x56]),
+            Some(Format::UImage {
+                name: Label::read(&[], 0),
+                header: Checksum::Unchecked
+            })
+        );
+    }
+
+    #[test]
+    fn a_uf2_file_is_named_by_its_first_block() {
+        let rp2040 = uf2_block(
+            uf2::FLAG_FAMILY_ID,
+            0x1000_0000,
+            &[1; 256],
+            0,
+            1024,
+            0xe48b_ff56,
+        );
+        assert_eq!(
+            named(&rp2040),
+            Some(Format::Uf2 {
+                family: Some(0xe48b_ff56),
+                blocks: 1024
+            })
+        );
+        assert_eq!(
+            identify(&rp2040).describe(),
+            "holds a UF2 file of 1024 blocks for the Raspberry Pi RP2040"
+        );
+
+        let unlisted = uf2_block(uf2::FLAG_FAMILY_ID, 0, &[1; 256], 0, 1, 0x1234_5678);
+        assert_eq!(
+            identify(&unlisted).describe(),
+            "holds a UF2 file of 1 block for family 0x12345678"
+        );
+        let bare = uf2_block(0, 0x2000, &[1; 256], 0, 8, 0);
+        assert_eq!(identify(&bare).describe(), "holds a UF2 file of 8 blocks");
+
+        // The final magic is at byte 508, so a run cut short of it is not a UF2.
+        assert_eq!(named(&rp2040[..508]), None);
+    }
+
+    #[test]
+    fn an_esp_idf_application_names_its_chip_project_and_version() {
+        let image = esp_app_image(0x0009, "hello_world", "v5.3.1");
+        assert_eq!(
+            identify(&image).describe(),
+            "holds an ESP-IDF application image for the ESP32-S3, project \"hello_world\", \
+             version \"v5.3.1\""
+        );
+        let unlisted = esp_app_image(0x0042, "", "");
+        assert_eq!(
+            identify(&unlisted).describe(),
+            "holds an ESP-IDF application image for chip ID 0x0042"
+        );
+
+        // `E9` alone is not an application image: a bootloader begins the same way,
+        // and so does a FAT boot sector's x86 jump.
+        let mut bootloader = image.clone();
+        bootloader[32..36].copy_from_slice(&[0x50, 0, 0, 0]);
+        assert_eq!(named(&bootloader), None);
+    }
+
+    #[test]
+    fn an_nxp_sb2_file_names_its_version_and_length() {
+        let mut file = sb21_header(0x2_0000, [2, 964, 0]);
+        file.resize(512, 0);
+        assert_eq!(
+            named(&file),
+            Some(Format::NxpSb2 {
+                minor: 1,
+                product: Some([2, 964, 0]),
+                bytes: 0x20_0000
+            })
+        );
+        assert_eq!(
+            identify(&file).describe(),
+            "holds an NXP Secure Binary 2.1 file (product version 2.964.0, 2097152 bytes \
+             long by its header)"
+        );
+
+        // A product version that is not BCD is left out, and the file is still named.
+        let mut odd = file.clone();
+        odd[0x40] = 0x0a;
+        assert!(matches!(
+            named(&odd),
+            Some(Format::NxpSb2 { product: None, .. })
+        ));
+
+        // Version 1 is another format, and so is a minor version past 1.
+        for (at, value) in [(0x18, 1), (0x19, 2)] {
+            let mut other = file.clone();
+            other[at] = value;
+            assert_eq!(named(&other), None, "byte {at:#x} = {value}");
+        }
+        let mut unsigned = file.clone();
+        unsigned[0x34..0x38].copy_from_slice(b"\0\0\0\0");
+        assert_eq!(named(&unsigned), None);
+    }
+
+    #[test]
+    fn an_amlogic_package_needs_a_version_its_reader_accepts() {
+        let package = |version: u32| {
+            let mut header = vec![0u8; 512];
+            header[4..8].copy_from_slice(&version.to_le_bytes());
+            header[8..12].copy_from_slice(&0x27b5_1956u32.to_le_bytes());
+            header[24..28].copy_from_slice(&9u32.to_le_bytes());
+            header
+        };
+        assert_eq!(
+            named(&package(1)),
+            Some(Format::AmlogicPackage {
+                version: 1,
+                items: 9
+            })
+        );
+        assert_eq!(
+            identify(&package(2)).describe(),
+            "holds an Amlogic upgrade package (format version 2) of 9 files"
+        );
+        assert_eq!(named(&package(0)), None);
+        assert_eq!(named(&package(3)), None);
+    }
+
+    /// The sector flashthing writes ahead of a Car Thing's bootloader.
+    fn amlogic_info_sector_bytes() -> Vec<u8> {
+        let mut sector = vec![0u8; 512];
+        for (at, value) in [(0, 1u32), (4, 0x12000), (16, 0x4000), (20, 4)] {
+            sector[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        sector[508..512].copy_from_slice(&0x16005u32.to_le_bytes());
+        sector
+    }
+
+    #[test]
+    fn an_amlogic_info_sector_is_recognized_whole() {
+        let mut device = amlogic_info_sector_bytes();
+        device.resize(4096, 0x33); // the bootloader in the sectors after it
+        assert_eq!(
+            named(&device),
+            Some(Format::AmlogicInfoSector { reserved: 0x12000 })
+        );
+        assert_eq!(
+            identify(&device).describe(),
+            "holds an Amlogic eMMC info sector, its reserved area from sector 73728"
+        );
+
+        let sector = amlogic_info_sector_bytes();
+        let mut checksum = sector.clone();
+        checksum[508] ^= 0x01;
+        assert_eq!(named(&checksum), None);
+        let mut stray = sector.clone();
+        stray[100] = 1;
+        stray[508..512].copy_from_slice(&0x16006u32.to_le_bytes());
+        assert_eq!(named(&stray), None, "a byte past 24 that is not zero");
+
+        // A blank sector sums to zero too, and is not an info sector.
+        let mut blank = vec![0u8; 512];
+        blank[0] = 1;
+        blank[508] = 1;
+        assert_eq!(named(&blank), None);
+    }
+
+    #[test]
+    fn a_label_reads_as_text_a_terminal_cannot_act_on() {
+        let mut field = vec![0u8; 40];
+        field[..11].copy_from_slice(b"name\x1b[2Jx  ");
+        assert_eq!(Label::read(&field, 0).text(), "name\u{fffd}[2Jx");
+        assert_eq!(Label::read(b"abc", 0).text(), "abc");
+        assert_eq!(Label::read(b"abc", 10).text(), "");
+        assert_eq!(
+            format!("{:?}", Label::read(b"OpenWrt\0junk", 0)),
+            "Label(\"OpenWrt\")"
         );
     }
 }
