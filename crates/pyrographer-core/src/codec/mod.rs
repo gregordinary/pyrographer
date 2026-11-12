@@ -29,6 +29,10 @@
 //! start. A write plan reads it for each partition the write lands in. A raw write
 //! reads it to refuse an image that is compressed or archived.
 //!
+//! [`fat`] reads a FAT volume's boot sector, and finds a name in a FAT12 or FAT16
+//! root directory. [`contents`] names a FAT volume through it, and the Block
+//! backend reads a UF2 bootloader's drive with it.
+//!
 //! [`uf2`] is the file a UF2 bootloader unpacks as it is copied to the bootloader's
 //! drive. It is a list of blocks, each naming the flash address it goes to.
 //! [`contents`] names one by its first block. [`uimage`] is the header U-Boot's
@@ -122,6 +126,7 @@ pub mod crc;
 pub mod dfu;
 pub mod dfu_alt;
 pub mod fastboot;
+pub mod fat;
 pub mod gpt;
 pub mod idb;
 pub mod ingenic_boot;

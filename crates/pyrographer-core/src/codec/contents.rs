@@ -78,7 +78,7 @@
 use std::fmt;
 
 use super::rc4::{MASKROM_RC4_KEY, rc4};
-use super::{android_image, idb, rkfw, uf2, uimage};
+use super::{android_image, fat, idb, rkfw, uf2, uimage};
 
 /// How many bytes from the start of a run [`identify`] reads, at most.
 ///
@@ -819,60 +819,16 @@ fn is_jffs2(bytes: &[u8]) -> bool {
 }
 
 /// The formats that begin with a boot sector: exFAT, NTFS and FAT.
+///
+/// A FAT volume's width comes from its cluster count, as [`fat::BootSector`]
+/// reads it.
 fn boot_sector(bytes: &[u8]) -> Option<Format> {
     match bytes.get(3..11)? {
         b"EXFAT   " => return Some(Format::ExFat),
         b"NTFS    " => return Some(Format::Ntfs),
         _ => {}
     }
-    fat(bytes)
-}
-
-/// A FAT boot sector, and the width of its table entries.
-///
-/// The width comes from the cluster count, as Microsoft's specification defines
-/// it, and not from the `FAT32` text in the boot sector. The specification calls
-/// that text informational only. Every field the count uses is checked first, so
-/// that a sector that merely ends in `55 AA` is not taken for FAT.
-fn fat(bytes: &[u8]) -> Option<Format> {
-    if bytes.get(510..512)? != [0x55, 0xaa] {
-        return None;
-    }
-    let jumps = bytes[0] == 0xe9 || (bytes[0] == 0xeb && bytes[2] == 0x90);
-    let bytes_per_sector = u32::from(u16_le(bytes, 11)?);
-    let sectors_per_cluster = u32::from(bytes[13]);
-    let reserved = u32::from(u16_le(bytes, 14)?);
-    let fats = u32::from(bytes[16]);
-    let root_entries = u32::from(u16_le(bytes, 17)?);
-    let fat_sectors = match u16_le(bytes, 22)? {
-        0 => u32_le(bytes, 36)?,
-        n => u32::from(n),
-    };
-    let total_sectors = match u16_le(bytes, 19)? {
-        0 => u32_le(bytes, 32)?,
-        n => u32::from(n),
-    };
-    let plausible = jumps
-        && matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096)
-        && sectors_per_cluster.is_power_of_two()
-        && sectors_per_cluster <= 128
-        && reserved > 0
-        && fats > 0
-        && fat_sectors > 0;
-    if !plausible {
-        return None;
-    }
-
-    let root_sectors = (root_entries * 32).div_ceil(bytes_per_sector);
-    let overhead = reserved
-        .checked_add(fats.checked_mul(fat_sectors)?)?
-        .checked_add(root_sectors)?;
-    let clusters = total_sectors.checked_sub(overhead)? / sectors_per_cluster;
-    Some(Format::Fat(match clusters {
-        0..4085 => 12,
-        4085..65525 => 16,
-        _ => 32,
-    }))
+    fat::BootSector::parse(bytes).map(|sector| Format::Fat(sector.bits()))
 }
 
 /// The formats whose superblock begins 1 KiB in: F2FS, EROFS and ext.

@@ -165,6 +165,19 @@ impl Access {
 /// [`write_refusal`], so it is not open on a disk the running system rests on. An
 /// agent opened for [`Access::Read`] has not asked them, because there is no write
 /// to refuse. Its [`write_refusal`](BlockAgent::write_refusal) says so.
+///
+/// # A UF2 bootloader's drive
+///
+/// A UF2 bootloader presents a drive the size of a disk, and builds its FAT volume
+/// as each sector is read. It takes a UF2 file written to that volume, unpacks
+/// it, and writes the blocks to the flash. Any other sector written there reaches
+/// no flash. A raw write is then not read back as written, and it fails after the
+/// bootloader has already taken blocks.
+///
+/// So an open for writing reads a root
+/// directory once. The volume is at sector 0, or in the first MBR partition that
+/// holds a FAT12 or FAT16 volume. A drive whose root directory lists
+/// `INFO_UF2.TXT` is refused as a write target. **\[DOC\]** Microsoft's UF2 specification.
 pub struct BlockAgent {
     /// The open device. `O_EXCL` so nothing else holds it, `O_DIRECT` so a
     /// read-back is answered by the device.
@@ -182,6 +195,9 @@ pub struct BlockAgent {
     /// no write permission at all. A write through it would fail with the operating
     /// system's error, not with the sentence that says why.
     access: Access,
+    /// Whether the device is a UF2 bootloader's drive, as an open for writing
+    /// found it. A read opens with this unset, because nothing is refused there.
+    uf2_drive: bool,
 }
 
 impl BlockAgent {
@@ -202,14 +218,27 @@ impl BlockAgent {
     /// front-end then grays the write out with the sentence [`write_refusal`]
     /// produced, and still offers the device's reads.
     ///
-    /// `None` means the agent was opened for writing. Every refusal in
-    /// [`write_refusal`] was then already asked and passed, and the kernel granted
-    /// the device exclusively. It does not promise that the write lands.
+    /// An agent opened for writing refuses a UF2 bootloader's drive here, as the
+    /// type's documentation describes. The open found it, and the refusal says to
+    /// copy a UF2 file to the drive instead.
+    ///
+    /// `None` means the agent was opened for writing on a device that is not a UF2
+    /// bootloader's drive. Every refusal in [`write_refusal`] was then already
+    /// asked and passed, and the kernel granted the device exclusively. It does not
+    /// promise that the write lands.
     ///
     /// [`verbs::write_refusal`]: crate::verbs::write_refusal
     pub fn write_refusal(&self) -> Option<String> {
         if self.access.writes() {
-            return None;
+            return self.uf2_drive.then(|| {
+                format!(
+                    "`{}` is the drive a UF2 bootloader presents: its root directory lists \
+                     INFO_UF2.TXT. The bootloader builds that drive's FAT volume itself and \
+                     unpacks only UF2 files written to it, so a raw write reaches no flash \
+                     and cannot be read back. Copy a UF2 file to the mounted drive instead",
+                    self.device.name
+                )
+            });
         }
         Some(write_refusal(&self.device).unwrap_or_else(|| {
             format!(
@@ -503,6 +532,7 @@ impl BlockAgent {
 mod linux {
     use super::sysfs::{self, Bus, Topology};
     use super::{Access, AlignedBuf, BlockAgent, BlockDevice, DEFAULT_WINDOW};
+    use crate::codec::{fat, mbr};
     use crate::{Error, Result};
     use std::collections::BTreeMap;
     use std::fs::OpenOptions;
@@ -896,13 +926,67 @@ mod linux {
             .open(&device.node)
             .map_err(|e| open_error(device, e))?;
 
-        Ok(BlockAgent {
+        let mut agent = BlockAgent {
             file,
             bounce: AlignedBuf::new(DEFAULT_WINDOW, block),
             device: device.clone(),
             desynchronized: false,
             access,
-        })
+            uf2_drive: false,
+        };
+        agent.uf2_drive = access.writes() && is_uf2_drive(&mut agent)?;
+        Ok(agent)
+    }
+
+    /// The most root-directory sectors [`is_uf2_drive`] reads: 1024 entries.
+    ///
+    /// A UF2 bootloader lists `INFO_UF2.TXT` among its first few entries. The
+    /// RP2040's boot ROM makes room for 512.
+    const ROOT_SCAN_SECTORS: u64 = 64;
+
+    /// Whether the device is a UF2 bootloader's drive: a FAT12 or FAT16 volume,
+    /// from sector 0 or in the first MBR partition that holds one, whose root
+    /// directory lists `INFO_UF2.TXT`.
+    ///
+    /// A volume whose sectors are not the device's, a damaged table, and a root
+    /// directory that runs past the device are each not a UF2 drive. A read that
+    /// fails is an error, and the open fails with it.
+    fn is_uf2_drive(agent: &mut BlockAgent) -> Result<bool> {
+        let block = agent.device.logical_block as usize;
+        let sectors = agent.device.bytes / block.max(1) as u64;
+        let mut first = vec![0u8; block];
+        agent.read_at(0, &mut first)?;
+
+        let mut volume = None;
+        if let Some(boot) = fat::BootSector::parse(&first) {
+            volume = Some((0, boot));
+        } else if let Ok(mbr::Probe::Table(table)) = mbr::parse(&first, sectors) {
+            for primary in &table.primaries {
+                let mut sector = vec![0u8; block];
+                agent.read_at(primary.entry.first_lba, &mut sector)?;
+                if let Some(boot) = fat::BootSector::parse(&sector) {
+                    volume = Some((primary.entry.first_lba, boot));
+                    break;
+                }
+            }
+        }
+        let Some((start, boot)) = volume else {
+            return Ok(false);
+        };
+        let Some(root) = boot.root_directory() else {
+            return Ok(false);
+        };
+        let count = (root.end - root.start).min(ROOT_SCAN_SECTORS);
+        let first_lba = start + root.start;
+        if boot.bytes_per_sector as usize != block
+            || count == 0
+            || first_lba.checked_add(count).is_none_or(|end| end > sectors)
+        {
+            return Ok(false);
+        }
+        let mut directory = vec![0u8; count as usize * block];
+        agent.read_at(first_lba, &mut directory)?;
+        Ok(fat::lists(&directory, fat::INFO_UF2))
     }
 
     /// A [`BlockAgent`] over an ordinary file, for tests with no block device and
@@ -957,13 +1041,16 @@ mod linux {
             mounts: Vec::new(),
             carries_running_system: false,
         };
-        Ok(BlockAgent {
+        let mut agent = BlockAgent {
             file,
             bounce: AlignedBuf::new(DEFAULT_WINDOW, logical_block.max(1) as usize),
             device,
             desynchronized: false,
             access,
-        })
+            uf2_drive: false,
+        };
+        agent.uf2_drive = access.writes() && is_uf2_drive(&mut agent)?;
+        Ok(agent)
     }
 
     /// Say which of the three things went wrong, in the kernel's own terms.
@@ -1174,5 +1261,67 @@ mod tests {
             mounts: Vec::new(),
             carries_running_system: false,
         }
+    }
+
+    /// A scratch file holding `bytes`, opened as a device for `access`.
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    fn a_drive(what: &str, bytes: &[u8], access: Access) -> (std::path::PathBuf, BlockAgent) {
+        let path =
+            std::env::temp_dir().join(format!("pyrographer-{what}-{}.img", std::process::id()));
+        std::fs::write(&path, bytes).expect("a scratch file");
+        let agent = agent_over_file(&path, bytes.len() as u64, 512, access).expect("an agent");
+        (path, agent)
+    }
+
+    /// The root directory a UF2 bootloader lists: its volume label, the info file
+    /// and a page.
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    fn uf2_listing() -> Vec<[u8; 32]> {
+        use crate::testing::fat_entry;
+        vec![
+            fat_entry(b"RPI-RP2    ", 0x08),
+            fat_entry(b"INFO_UF2TXT", 0x01),
+            fat_entry(b"INDEX   HTM", 0x01),
+        ]
+    }
+
+    /// Both shapes a UF2 bootloader gives its drive are refused as a write target,
+    /// and the refusal stops a raw write before it reaches the file.
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_uf2_bootloaders_drive_is_refused_as_a_write_target() {
+        for (what, partitioned) in [("uf2-mbr", true), ("uf2-bare", false)] {
+            let drive = crate::testing::uf2_drive(partitioned, &uf2_listing());
+            let (path, mut agent) = a_drive(what, &drive, Access::Write);
+            let why = agent.write_refusal().expect("a UF2 drive is refused");
+            assert!(
+                why.contains("drive a UF2 bootloader presents") && why.contains("Copy a UF2 file"),
+                "{what}: {why}"
+            );
+            let refused = agent
+                .write_at(0, &[0u8; 512])
+                .expect_err("the write is refused");
+            assert!(format!("{refused}").contains("UF2"), "{what}: {refused}");
+            assert_eq!(std::fs::read(&path).expect("the file"), drive, "{what}");
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    /// A FAT16 card that lists no info file takes a write, and a UF2 drive opened
+    /// for reading is not probed, because nothing is refused there.
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    #[test]
+    fn only_a_listed_info_file_makes_a_uf2_drive() {
+        let card =
+            crate::testing::uf2_drive(true, &[crate::testing::fat_entry(b"KERNEL  IMG", 0x20)]);
+        let (path, agent) = a_drive("fat16-card", &card, Access::Write);
+        assert_eq!(agent.write_refusal(), None);
+        std::fs::remove_file(&path).ok();
+
+        let drive = crate::testing::uf2_drive(true, &uf2_listing());
+        let (path, agent) = a_drive("uf2-read", &drive, Access::Read);
+        let why = agent.write_refusal().expect("a read agent refuses a write");
+        assert!(why.contains("opened for reading only"), "{why}");
+        std::fs::remove_file(&path).ok();
     }
 }

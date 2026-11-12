@@ -3882,6 +3882,30 @@ mod tests {
         (0..bytes).map(|i| (i % 251) as u8).collect()
     }
 
+    /// A UF2 bootloader's drive opened for writing is refused at the question a
+    /// front-end asks before it plans, in the block agent's sentence.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_uf2_drive_is_refused_before_a_write_is_planned() {
+        use crate::testing::{fat_entry, uf2_drive};
+        let drive = uf2_drive(true, &[fat_entry(b"INFO_UF2TXT", 0x01)]);
+        let path =
+            std::env::temp_dir().join(format!("pyrographer-uf2-verbs-{}.img", std::process::id()));
+        std::fs::write(&path, &drive).expect("a scratch file");
+        let agent = crate::block::agent_over_file(
+            &path,
+            drive.len() as u64,
+            512,
+            crate::block::Access::Write,
+        )
+        .expect("an agent");
+        let agent: FlashAgent<crate::transport::testing::ScriptedTransport> =
+            FlashAgent::Block(agent);
+        let why = write_refusal(&agent, None).expect("the drive is refused");
+        assert!(why.contains("INFO_UF2.TXT"), "{why}");
+        std::fs::remove_file(&path).ok();
+    }
+
     /// A disk opened for reading reads, and refuses a write with the reason.
     ///
     /// A card with its lock switch on is the safest thing there is to image, and a

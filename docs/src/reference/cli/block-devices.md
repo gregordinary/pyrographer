@@ -116,6 +116,21 @@ Wrote head.img
 error: invalid request: `sdc` is marked read-only by the kernel, so it cannot be written
 ```
 
+## A UF2 bootloader's drive
+
+A microcontroller in its UF2 bootloader appears as a small USB drive, such as `RPI-RP2` for an
+RP2040. The bootloader builds that drive's FAT volume itself. It unpacks a UF2 file copied to the
+drive and writes each block to its flash. Any other sector written there reaches no flash, so a raw
+write cannot be read back.
+
+A write open reads the drive's root directory, at sector 0 or in the first MBR partition that
+holds a FAT12 or FAT16 volume. A drive whose root directory lists `INFO_UF2.TXT` is refused as a
+write target. The read verbs still work on it:
+
+```text
+error: invalid request: `sdc` is the drive a UF2 bootloader presents: its root directory lists INFO_UF2.TXT. The bootloader builds that drive's FAT volume itself and unpacks only UF2 files written to it, so a raw write reaches no flash and cannot be read back. Copy a UF2 file to the mounted drive instead
+```
+
 ## The block-device plan
 
 A block device runs no loader, so the [wrong-loader gate](flash.md#the-wrong-loader-gate) has

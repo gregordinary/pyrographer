@@ -675,6 +675,63 @@ pub fn uimage(name: &str, data: &[u8]) -> Vec<u8> {
     image
 }
 
+/// A FAT directory entry for the 8.3 name `name`, with `attributes`.
+pub fn fat_entry(name: &[u8; 11], attributes: u8) -> [u8; 32] {
+    let mut entry = [0u8; 32];
+    entry[..11].copy_from_slice(name);
+    entry[11] = attributes;
+    entry[26..28].copy_from_slice(&2u16.to_le_bytes()); // first cluster
+    entry[28..32].copy_from_slice(&64u32.to_le_bytes()); // size
+    entry
+}
+
+/// A FAT16 volume whose root directory lists `entries`, up to the end of its root
+/// directory and eight data sectors after it.
+///
+/// It has one reserved sector, two tables of 32 sectors, and room for 512 root
+/// entries, so its root directory is sectors 65 to 96. Its boot sector counts
+/// 65535 sectors, four to a cluster, which makes it FAT16.
+pub fn fat16_volume(entries: &[[u8; 32]]) -> Vec<u8> {
+    const ROOT: usize = 65 * 512;
+    let mut volume = vec![0u8; (97 + 8) * 512];
+    volume[0..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
+    volume[3..11].copy_from_slice(b"MSWIN4.1");
+    volume[11..13].copy_from_slice(&512u16.to_le_bytes());
+    volume[13] = 4; // sectors a cluster
+    volume[14..16].copy_from_slice(&1u16.to_le_bytes()); // reserved
+    volume[16] = 2; // tables
+    volume[17..19].copy_from_slice(&512u16.to_le_bytes()); // root entries
+    volume[19..21].copy_from_slice(&65535u16.to_le_bytes()); // sectors
+    volume[21] = 0xf8; // a fixed disk
+    volume[22..24].copy_from_slice(&32u16.to_le_bytes()); // sectors a table
+    volume[510..512].copy_from_slice(&[0x55, 0xaa]);
+    for (index, entry) in entries.iter().enumerate() {
+        volume[ROOT + index * 32..ROOT + index * 32 + 32].copy_from_slice(entry);
+    }
+    volume
+}
+
+/// A drive as a UF2 bootloader presents it, its root directory listing `entries`.
+///
+/// `partitioned` puts an MBR in sector 0, and the FAT16 volume in its one partition
+/// from sector 1. The RP2040's boot ROM presents its drive that way. Without
+/// it, the volume begins at sector 0, as Microsoft's UF2 bootloader for the SAMD21
+/// presents its drive.
+pub fn uf2_drive(partitioned: bool, entries: &[[u8; 32]]) -> Vec<u8> {
+    let volume = fat16_volume(entries);
+    if !partitioned {
+        return volume;
+    }
+    let mut drive = vec![0u8; 512];
+    let sectors = (volume.len() / 512) as u32;
+    drive[446 + 4] = 0x0e; // FAT16, addressed by LBA
+    drive[446 + 8..446 + 12].copy_from_slice(&1u32.to_le_bytes());
+    drive[446 + 12..446 + 16].copy_from_slice(&sectors.to_le_bytes());
+    drive[510..512].copy_from_slice(&[0x55, 0xaa]);
+    drive.extend_from_slice(&volume);
+    drive
+}
+
 /// A UF2 block carrying `payload` for `address`, numbered `number` of `count`.
 ///
 /// `word28` is the family ID or file size the flags say the block carries.
