@@ -288,7 +288,7 @@ pub async fn read(
 
     reader.skip_to(archive_range.offset).await?;
     let archive_header = reader.read_vec(rkfw::ARCHIVE_HEADER_LEN as u64).await?;
-    let archive = rkfw::parse_archive_header(&archive_header)?;
+    let archive = rkfw::parse_archive_header(&archive_header, archive_range.len)?;
     if archive.length + rkfw::ARCHIVE_CRC_LEN as u64 > archive_range.len {
         return Err(refused(format!(
             "the RKAF header gives the archive {} bytes and its checksum four more, past the {} \

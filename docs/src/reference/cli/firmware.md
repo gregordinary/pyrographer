@@ -61,6 +61,12 @@ The trailer is reported and not checked, because what its MD5 covers is unmeasur
 field is reported and not compared, for the same reason. The loader's own container names its
 SoC, and that claim is the one the write judges.
 
+A package past 4 GiB is read at its true sizes. Its headers hold 32-bit lengths, so such a
+package records the high half of each length that passes 4 GiB in a second place. Both headers
+record the archive's length, and a package whose two records disagree is refused with both
+values named. The layout comes from one published package's header `[COMMUNITY]`, and no package
+that large has been read whole yet `[UNVERIFIED]`.
+
 ## Writing a firmware package
 
 `flash-firmware` writes a whole package as one plan:

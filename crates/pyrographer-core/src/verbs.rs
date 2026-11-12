@@ -7520,6 +7520,47 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A package past 4 GiB plans every run at its true offset. An image that
+    /// begins past 4 GiB into the file streams from there, and an image larger than
+    /// 4 GiB is planned whole. The device is a small file standing in for 16 GiB,
+    /// because a plan reads none of it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_package_past_four_gib_plans_at_its_true_offsets() {
+        let path = std::env::temp_dir().join(format!(
+            "pyrographer-firmware-past-4gib-{}.img",
+            std::process::id()
+        ));
+        std::fs::write(&path, [0u8; 512]).expect("a scratch file");
+        let agent =
+            crate::block::agent_over_file(&path, 16 << 30, 512, crate::block::Access::Write)
+                .expect("an agent");
+        let mut agent = FlashAgent::<crate::transport::testing::ScriptedTransport>::Block(agent);
+        let mut package = crate::firmware::tests::read_package(&a_small_package()).expect("intact");
+        let (offset, bytes) = (0x1_4010_e000, 0x1_4000_da00);
+        package.images.push(crate::firmware::PartitionImage {
+            name: "rootfs".to_string(),
+            path: "Image/rootfs.img".to_string(),
+            offset,
+            bytes,
+        });
+
+        let plan = pollster::block_on(plan_firmware(&mut agent, &package, None))
+            .expect("a package past 4 GiB plans");
+        let rootfs = plan
+            .runs
+            .iter()
+            .find(|run| run.what.contains("'rootfs'"))
+            .expect("a run for rootfs");
+        assert_eq!(rootfs.source, RunSource::Package { offset });
+        assert_eq!(
+            (rootfs.lba, rootfs.bytes, rootfs.sectors),
+            (0x1000, bytes, bytes.div_ceil(512))
+        );
+        drop(agent);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// A plan that streams images needs the package again at the write, and one
     /// given none is refused before anything is written.
     #[cfg(target_os = "linux")]
