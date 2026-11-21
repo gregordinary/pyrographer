@@ -89,6 +89,9 @@ The Block backend is built for Linux. Every build draws the **Disks** section. O
 platform, the section names the platform the backend is built for, rather than showing an empty
 list.
 
+Each row names the disk's bus. A device on an SD/MMC host controller is named by its card's own
+type: `emmc` for an eMMC and `sd` for an SD card.
+
 The window reads the disk list as the section opens and on *Rescan*. The list changes only then, so
 the rows stay in place while you choose one. A device with no medium, such as an empty card reader
 or an unbound loop device, gets no row of its own. Such devices are counted and named on one line,

@@ -37,8 +37,15 @@ pub enum Bus {
     Ata,
     /// SCSI, including most USB bridges' inner layer.
     Scsi,
-    /// An SD or eMMC host controller.
+    /// An SD or eMMC host controller, where the card did not say which it is.
     Mmc,
+    /// An eMMC on an SD/MMC host controller: a card whose `device/type` reads
+    /// `MMC`. A board running Linux from an SD card or USB drive sees its own eMMC
+    /// this way.
+    Emmc,
+    /// An SD card in an SD/MMC host controller: a card whose `device/type` reads
+    /// `SD`.
+    Sd,
     /// A virtio device, as a virtual machine sees its disks.
     Virtio,
     /// No hardware behind it: a loop device, a device-mapper target, zram.
@@ -56,6 +63,8 @@ impl Bus {
             Bus::Ata => "ata",
             Bus::Scsi => "scsi",
             Bus::Mmc => "mmc",
+            Bus::Emmc => "emmc",
+            Bus::Sd => "sd",
             Bus::Virtio => "virtio",
             Bus::Virtual => "virtual",
             Bus::Unknown => "unknown",
@@ -86,6 +95,20 @@ pub fn bus_from_path(path: &str) -> Bus {
         return Bus::Virtual;
     }
     Bus::Unknown
+}
+
+/// An SD/MMC device's bus, from its card's `device/type` attribute.
+///
+/// The kernel's MMC core names an eMMC `MMC` and an SD card `SD`, and a card
+/// with an I/O function `SDIO` or `SDcombo` **\[DOC\]**. `bus_from_path` sees
+/// only the host controller, which an eMMC and an SD card share, so the card's own
+/// word decides. Anything else, or no attribute, leaves [`Mmc`](Bus::Mmc).
+pub fn mmc_bus(card_type: Option<&str>) -> Bus {
+    match card_type.map(str::trim) {
+        Some("MMC") => Bus::Emmc,
+        Some("SD") => Bus::Sd,
+        _ => Bus::Mmc,
+    }
 }
 
 /// The unit `/sys/block/<disk>/size` counts in, which is always 512 bytes,
@@ -866,6 +889,18 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
         ] {
             assert_eq!(bus_from_path(path), expected, "{path}");
         }
+    }
+
+    /// An SD/MMC card's own type names it an eMMC or an SD card, and anything
+    /// else stays on the host controller's name.
+    #[test]
+    fn an_mmc_card_is_named_by_its_type() {
+        assert_eq!(mmc_bus(Some("MMC\n")), Bus::Emmc);
+        assert_eq!(mmc_bus(Some("SD\n")), Bus::Sd);
+        assert_eq!(mmc_bus(Some("SDIO\n")), Bus::Mmc);
+        assert_eq!(mmc_bus(None), Bus::Mmc);
+        assert_eq!(Bus::Emmc.name(), "emmc");
+        assert_eq!(Bus::Sd.name(), "sd");
     }
 
     /// A USB disk's path runs through both `/usb` and `/scsi`, because the

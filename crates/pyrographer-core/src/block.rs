@@ -781,10 +781,14 @@ mod linux {
         found
     }
 
-    /// The bus, from the device's resolved position in the sysfs tree.
+    /// The bus, from the device's resolved position in the sysfs tree, and for an
+    /// SD/MMC device the card's own type, which tells an eMMC from an SD card.
     fn bus_of(base: &Path) -> Bus {
         match std::fs::canonicalize(base) {
-            Ok(real) => sysfs::bus_from_path(&real.to_string_lossy()),
+            Ok(real) => match sysfs::bus_from_path(&real.to_string_lossy()) {
+                Bus::Mmc => sysfs::mmc_bus(attr(&base.join("device"), "type").as_deref()),
+                bus => bus,
+            },
             Err(_) => Bus::Unknown,
         }
     }

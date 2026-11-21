@@ -28,6 +28,11 @@ A block device is acted on only when it is named: --device <node>.
 `[read-only: no write]` and `[no write]` still dump, verify and list partitions.
 ```
 
+The third column is the bus. A device on an SD/MMC host controller is named by its card's own
+type, which the kernel reports without privilege. An eMMC reads `emmc` and an SD card reads `sd`.
+A card that reports neither reads `mmc`. On a board running Linux from an SD card, the board's
+own eMMC is therefore the `emmc` row.
+
 pyrographer chooses a single connected board by default, but never a disk. On a machine with
 one disk, that disk is the one the system runs from. Name the disk with `--device`:
 
