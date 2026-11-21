@@ -276,8 +276,9 @@ rootfs    0x40000    -        linux
 pyrographer author-gpt --soc rk3576 --layout rk3576.layout
 ```
 
-`author-gpt` writes a protective MBR, a primary, and a backup in the device's last sectors. A
-partition's type comes from its type token:
+`author-gpt` writes the backup GPT in the device's last sectors first, then a protective MBR
+and the primary. A write cut short between the two leaves the primary the board boots from as
+it was, as the UEFI specification intends `[DOC]`. A partition's type comes from its type token:
 
 - `linux` or `data`, for Linux data
 - `esp` or `efi`, for an EFI system partition

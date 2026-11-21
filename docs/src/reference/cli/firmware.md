@@ -88,10 +88,10 @@ RK3576 by rockchip, version 1.0.0.
                LBA 40960 through 43008 (2049 sectors), 1.00 MiB
                partition 'rootfs' from Image/rootfs.img
                LBA 434176 through 446463 (12288 sectors), 6.00 MiB
-               the primary GPT (protective MBR, header, and entry array from sector 0)
-               LBA 0 through 33 (34 sectors), 17.00 KiB
                the backup GPT in the device's last sectors
                LBA 122142687 through 122142719 (33 sectors), 16.50 KiB
+               the primary GPT (protective MBR, header, and entry array from sector 0)
+               LBA 0 through 33 (34 sectors), 17.00 KiB
                the ID block, 3 images laid out by its RKNS header
                LBA 64 through 767 (704 sectors), 352.00 KiB
   ID block     laid out by the FlashHead header, every hash checked
@@ -121,7 +121,7 @@ the write, and writes the runs in the order the plan lists them:
 
 1. Every partition image, in the order the file holds them. The file is read forward once more,
    and each image streams from it into its partition.
-2. The primary GPT and the backup.
+2. The backup GPT, then the primary, as the UEFI specification orders them `[DOC]`.
 3. The ID block, at sector 64, last.
 
 Each run is written and read back window by window, as `flash` reads back a single image. The

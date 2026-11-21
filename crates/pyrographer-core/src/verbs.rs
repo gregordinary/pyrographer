@@ -3082,6 +3082,10 @@ pub fn author_gpt(
 /// header, and entry array) goes from sector 0, and the backup at the end of the
 /// device. It sends nothing that changes the device.
 ///
+/// The backup is written first, as the UEFI specification requires **\[DOC\]**. A
+/// write that stops between the two leaves the primary the board boots from as it
+/// was.
+///
 /// The plan is a [`SegmentedPlan`] with [`TableAction::Author`]. It is gated,
 /// confirmed and written through [`write_table`], the one path every table write
 /// takes. An authored GPT is therefore read back window by window, as every table
@@ -3145,7 +3149,11 @@ pub async fn plan_author_gpt<T: Transport>(
         chip_version,
         soc,
         read_back,
-        segments: vec![primary, backup],
+        // The backup first, as the UEFI specification requires (2.10, section
+        // 5.3.2): a write cut short between the two leaves the primary the board
+        // boots from as it was, and the copy that changed is the one the
+        // specification has a reader recover from.
+        segments: vec![backup, primary],
         boot_fixup,
     })
 }
@@ -3502,8 +3510,9 @@ impl ConfirmedFirmwareWrite {
 /// 1. Every partition image, aimed at the partition the parameter names for it, in
 ///    the order the file holds them. The write streams them from the file, which
 ///    reads forward and never seeks, so the order is the file's.
-/// 2. The primary GPT and the backup, authored from the parameter by
-///    [`Package::layout`] and [`author_gpt`].
+/// 2. The backup GPT and then the primary, authored from the parameter by
+///    [`Package::layout`] and [`author_gpt`]. The backup goes first, as the UEFI
+///    specification requires **\[DOC\]**.
 /// 3. The ID block, at sector 64, last.
 ///
 /// Each of these is refused here, before anything is confirmed:
@@ -3562,20 +3571,22 @@ pub async fn plan_firmware<T: Transport>(
             ceiling,
         )?);
     }
-    runs.push(run(
-        "the primary GPT (protective MBR, header, and entry array from sector 0)".to_string(),
-        authored.primary.lba,
-        authored.primary.bytes.len() as u64,
-        RunSource::Held(authored.primary.bytes),
-        &flash,
-        &table,
-        ceiling,
-    )?);
+    // The backup before the primary, as the UEFI specification requires (2.10,
+    // section 5.3.2), and both before the ID block.
     runs.push(run(
         "the backup GPT in the device's last sectors".to_string(),
         authored.backup.lba,
         authored.backup.bytes.len() as u64,
         RunSource::Held(authored.backup.bytes),
+        &flash,
+        &table,
+        ceiling,
+    )?);
+    runs.push(run(
+        "the primary GPT (protective MBR, header, and entry array from sector 0)".to_string(),
+        authored.primary.lba,
+        authored.primary.bytes.len() as u64,
+        RunSource::Held(authored.primary.bytes),
         &flash,
         &table,
         ceiling,
@@ -7352,17 +7363,18 @@ mod tests {
         steps.extend(scan);
         steps.extend(scripted_read(tag, 0, vec![0u8; 1024])); // the disk's front: no fix-up
         steps.extend(scripted_chip_version(tag + 1)); // reverify on the confirmed write
+        // The backup first, then the primary, each read back before the next.
         let (writes, tag) =
-            scripted_transfer(tag + 2, authored.primary.lba, &authored.primary.bytes, true);
+            scripted_transfer(tag + 2, authored.backup.lba, &authored.backup.bytes, true);
         steps.extend(writes);
         let (reads, tag) =
-            scripted_transfer(tag, authored.primary.lba, &authored.primary.bytes, false);
+            scripted_transfer(tag, authored.backup.lba, &authored.backup.bytes, false);
         steps.extend(reads);
         let (writes, tag) =
-            scripted_transfer(tag, authored.backup.lba, &authored.backup.bytes, true);
+            scripted_transfer(tag, authored.primary.lba, &authored.primary.bytes, true);
         steps.extend(writes);
         let (reads, _tag) =
-            scripted_transfer(tag, authored.backup.lba, &authored.backup.bytes, false);
+            scripted_transfer(tag, authored.primary.lba, &authored.primary.bytes, false);
         steps.extend(reads);
 
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
@@ -7373,10 +7385,14 @@ mod tests {
 
         assert_eq!(plan.format, TableFormat::Gpt);
         assert!(matches!(plan.action, TableAction::Author));
-        assert_eq!(plan.segments.len(), 2, "a primary and a backup");
+        assert_eq!(plan.segments.len(), 2, "a backup and a primary");
         assert_eq!(
-            plan.segments[0].lba, 0,
-            "the primary carries the protective MBR from sector 0"
+            plan.segments[0].lba, authored.backup.lba,
+            "the backup goes first, as the UEFI specification requires"
+        );
+        assert_eq!(
+            plan.segments[1].lba, 0,
+            "the primary carries the protective MBR from sector 0, and goes last"
         );
         assert_eq!(plan.partitions.len(), 2);
         assert_eq!(plan.boot_fixup, None, "the disk carries no fix-up to keep");
@@ -7788,11 +7804,12 @@ mod tests {
             [
                 (0x800, true),
                 (0xc00, true),
-                (0, false),
                 (FIRMWARE_DISK_SECTORS - 33, false),
+                (0, false),
                 (64, false),
             ],
-            "the images in file order, then both GPT copies, then the ID block last"
+            "the images in file order, then the backup GPT and the primary, then the ID \
+             block last"
         );
         assert_eq!(plan.skipped.len(), 1, "the packing tool's list");
 

@@ -2800,8 +2800,8 @@ fn planning_a_firmware_package_leaves_one_plan_waiting() {
     let runs: Vec<u64> = plan.runs.iter().map(|run| run.lba).collect();
     assert_eq!(
         runs,
-        [0x4000, 0x6000, 0, FLASH_SECTORS - 33, 64],
-        "the images, both GPT copies, and the ID block last"
+        [0x4000, 0x6000, FLASH_SECTORS - 33, 0, 64],
+        "the images, the backup GPT and then the primary, and the ID block last"
     );
 
     if let Confirmation::Typed { expected, typed } = &mut pending.confirmation {

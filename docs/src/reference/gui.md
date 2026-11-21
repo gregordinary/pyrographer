@@ -458,7 +458,7 @@ read and checked before the board is asked anything, so a large package shows pr
 The plan then lists every run in the order it is written:
 
 1. Each partition image, into the partition the package's parameter names
-2. The primary GPT and the backup
+2. The backup GPT, then the primary
 3. The ID block, at sector 64, last
 
 The plan also names the ID block's images, the partitions the board holds afterward, and the
