@@ -6148,7 +6148,10 @@ fn write_plan(app: &App, plan: &WritePlan, ui: &mut egui::Ui) {
             ui.end_row();
 
             ui.label("touches");
-            touches(&plan.touches, plan.unpartitioned.as_ref(), ui);
+            ui.vertical(|ui| {
+                touches(&plan.touches, plan.unpartitioned.as_ref(), ui);
+                fit_sentences(plan, ui);
+            });
             ui.end_row();
 
             ui.label("flash");
@@ -6204,7 +6207,10 @@ fn clone_plan(app: &App, plan: &ClonePlan, ui: &mut egui::Ui) {
             ui.end_row();
 
             ui.label("touches");
-            touches(&write.touches, write.unpartitioned.as_ref(), ui);
+            ui.vertical(|ui| {
+                touches(&write.touches, write.unpartitioned.as_ref(), ui);
+                fit_sentences(write, ui);
+            });
             ui.end_row();
 
             ui.label("destination flash");
@@ -6610,6 +6616,15 @@ fn loader_rows(chip_version: &[u8], soc: &Option<Soc>, ui: &mut egui::Ui) {
                 "none: the write is refused until one is named on the form",
             );
         }
+    }
+}
+
+/// What the write does to a FIT it covers, as [`WritePlan::describe_fit`] says
+/// it: the FIT's images, and whether the write reaches the image edk2-rk3576 keeps
+/// a board's saved settings in.
+fn fit_sentences(plan: &WritePlan, ui: &mut egui::Ui) {
+    for sentence in plan.describe_fit().unwrap_or_default() {
+        prose(ui, sentence);
     }
 }
 
@@ -8233,7 +8248,7 @@ mod tests {
                     first_lba: 16384,
                     covered: 8192,
                     total: 8192,
-                    holds: Some(Contents::Format(Format::DeviceTree)),
+                    holds: Some(Contents::Format(Format::Fit { images: 3 })),
                 },
                 Overlap {
                     name: "trust".to_string(),
@@ -8248,6 +8263,7 @@ mod tests {
             ]),
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
+            fit: None,
         }
     }
 
@@ -8417,7 +8433,7 @@ mod tests {
             "and how far into it: {words}"
         );
         assert!(
-            words.contains("now holds a devicetree blob, such as a DTB or a FIT image"),
+            words.contains("now holds a FIT image holding 3 images"),
             "what the write destroys: {words}"
         );
         assert!(

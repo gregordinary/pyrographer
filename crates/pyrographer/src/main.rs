@@ -1606,6 +1606,19 @@ fn render_touches(touches: &Touches, unpartitioned: Option<&Unpartitioned>) -> S
         .collect()
 }
 
+/// [`render_touches`] for a write's plan, followed by what the write does to a FIT
+/// it covers, as [`WritePlan::describe_fit`] says it.
+///
+/// `render_touches` always prints at least one line, so the FIT's sentences follow
+/// as continuation lines under the same label.
+fn render_write_touches(plan: &WritePlan) -> String {
+    let mut rendered = render_touches(&plan.touches, plan.unpartitioned.as_ref());
+    for sentence in plan.describe_fit().unwrap_or_default() {
+        rendered.push_str(&format!("               {sentence}\n"));
+    }
+    rendered
+}
+
 /// Render a [`WritePlan`] for a person about to decide whether to allow it.
 ///
 /// It shows what a person needs to see that this is not the write they meant,
@@ -1658,7 +1671,7 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
         human_bytes(plan.image_bytes),
         plan.lba,
         plan.sectors,
-        render_touches(&plan.touches, plan.unpartitioned.as_ref()),
+        render_write_touches(plan),
         device.medium_word(),
         human_bytes(plan.flash.size_bytes),
         plan.flash.size_bytes / sector_size,
@@ -2081,7 +2094,7 @@ fn render_clone_plan(source: &Chosen, destination: &Chosen, plan: &ClonePlan) ->
         // and a clone overwrites all of it, so this is every partition the
         // device has. That is a long list on an Android layout, and it is the
         // right list: it is what the clone destroys.
-        render_touches(&write.touches, write.unpartitioned.as_ref()),
+        render_write_touches(write),
         // The destination's gate too, for the same reason.
         destination.render_gate(&write.soc, &write.chip_version),
         // And the destination's read-back, in the backend's own words, because
@@ -6222,6 +6235,66 @@ mod tests {
         );
     }
 
+    /// A FIT the write covers is described under the partitions, in core's words,
+    /// as continuation lines of the same row.
+    #[test]
+    fn a_fit_the_write_covers_follows_the_partitions() {
+        use pyrographer_core::codec::fit::{Extent, Fit, Image};
+        use pyrographer_core::verbs::FitInRange;
+        let plan = WritePlan {
+            lba: 64,
+            image_bytes: (43648 - 64) * 512,
+            padding_bytes: 0,
+            sectors: 43648 - 64,
+            flash: FlashInfo {
+                size_bytes: 122_142_720 * 512,
+                sector_size: 512,
+                chip_id: None,
+            },
+            medium: MediumAnswer::NotAsked,
+            chip_version: Vec::new(),
+            soc: None,
+            touches: Touches::Partitions(vec![Overlap {
+                name: "firmware".to_string(),
+                first_lba: 64,
+                covered: 43648 - 64,
+                total: 131008,
+                holds: None,
+            }]),
+            read_back: ReadBack::PerWindow,
+            unpartitioned: None,
+            fit: Some(FitInRange {
+                lba: 16384,
+                fit: Fit {
+                    total_size: 1024,
+                    images: vec![Image {
+                        name: "nvdata".to_string(),
+                        data: Some(Extent {
+                            offset: (43648 - 16384) * 512,
+                            size: Some(192 * 1024),
+                        }),
+                    }],
+                    complete: true,
+                },
+            }),
+        };
+
+        let rendered = render_write_touches(&plan);
+        let partition = rendered.find("firmware").expect("the partition");
+        let fit = rendered
+            .find("Sector 16384 holds a FIT image")
+            .expect("the FIT");
+        assert!(partition < fit, "{rendered}");
+        assert!(rendered.contains("The settings stay."), "{rendered}");
+        assert!(
+            rendered
+                .lines()
+                .skip(1)
+                .all(|line| line.starts_with("               ")),
+            "{rendered}"
+        );
+    }
+
     /// The clone plan names both boards and says which one is about to be
     /// overwritten. A swapped source and destination is the costliest mistake, so
     /// the rendering must make clear which is which.
@@ -6262,6 +6335,7 @@ mod tests {
                 }]),
                 read_back: ReadBack::PerWindow,
                 unpartitioned: None,
+                fit: None,
             },
         };
 
@@ -6526,6 +6600,7 @@ mod tests {
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
+            fit: None,
         };
 
         let rendered = render_plan(&Chosen::Block(a_card()), "boot.img", &plan);
@@ -6578,6 +6653,7 @@ mod tests {
                 touches: Touches::NoTable,
                 read_back: ReadBack::PerWindow,
                 unpartitioned: None,
+                fit: None,
             },
         };
 
@@ -6705,6 +6781,7 @@ mod tests {
             }]),
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
+            fit: None,
         };
 
         let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
@@ -6766,6 +6843,7 @@ mod tests {
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
+            fit: None,
         };
         let per_window = render_plan(&a_chosen_board(), "boot.img", &plan);
         assert!(
@@ -6805,6 +6883,7 @@ mod tests {
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
+            fit: None,
         };
         let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
         assert!(
@@ -6838,6 +6917,7 @@ mod tests {
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
+            fit: None,
         };
 
         let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
@@ -7068,7 +7148,7 @@ mod tests {
                 first_lba: 16384,
                 covered: 8192,
                 total: 8192,
-                holds: Some(Contents::Format(Format::DeviceTree)),
+                holds: Some(Contents::Format(Format::Fit { images: 3 })),
             },
             Overlap {
                 name: "trust".to_string(),
@@ -7081,7 +7161,7 @@ mod tests {
 
         let rendered = render_touches(&touches, None);
         assert!(
-            rendered.contains("now holds a devicetree blob, such as a DTB or a FIT image"),
+            rendered.contains("now holds a FIT image holding 3 images"),
             "what the write destroys, under the partition it is in: {rendered}"
         );
         assert_eq!(

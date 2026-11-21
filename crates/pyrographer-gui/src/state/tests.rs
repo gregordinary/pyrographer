@@ -750,6 +750,7 @@ fn a_plan_awaiting_a_coordinate(destination: &DeviceInfo) -> Pending {
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
+            fit: None,
         }),
         confirmation: Confirmation::asked_of(
             ConfirmBy::Coordinate,

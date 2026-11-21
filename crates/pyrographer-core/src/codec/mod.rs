@@ -33,6 +33,10 @@
 //! root directory. [`contents`] names a FAT volume through it, and the Block
 //! backend reads a UF2 bootloader's drive with it.
 //!
+//! [`fit`] lists the images in a FIT, U-Boot's Flattened Image Tree, and where
+//! each image's bytes lie. A write plan reads it where a Rockchip board keeps
+//! U-Boot, to name the images a write covers.
+//!
 //! [`uf2`] is the file a UF2 bootloader unpacks as it is copied to the bootloader's
 //! drive. It is a list of blocks, each naming the flash address it goes to.
 //! [`contents`] names one by its first block. [`uimage`] is the header U-Boot's
@@ -127,6 +131,7 @@ pub mod dfu;
 pub mod dfu_alt;
 pub mod fastboot;
 pub mod fat;
+pub mod fit;
 pub mod gpt;
 pub mod idb;
 pub mod ingenic_boot;

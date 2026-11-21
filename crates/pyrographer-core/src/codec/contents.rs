@@ -35,7 +35,8 @@
 //! | Android boot, vendor boot, vbmeta, sparse | 0 | As [`android_image`] reads them | **\[DOC\]** AOSP |
 //! | Android dynamic partitions | 4096 | `0x616C4467`, little-endian | **\[DOC\]** AOSP `liblp` |
 //! | Devicetree overlay table | 0 | `D7 B7 AB 1E` | **\[DOC\]** AOSP `dt_table.h` |
-//! | Devicetree blob, FIT image | 0 | `D0 0D FE ED` | **\[DOC\]** the Devicetree Specification |
+//! | FIT image | 0 | `D0 0D FE ED`, and an `/images` node | As [`fit`] reads it |
+//! | Devicetree blob | 0 | `D0 0D FE ED` | **\[DOC\]** the Devicetree Specification |
 //! | U-Boot legacy image | 0 | `27 05 19 56`, its header's CRC-32 at 4 | As [`uimage`] reads it |
 //! | UF2 | 0 | `UF2` and a line feed, with magics at 4 and 508 | As [`uf2`] reads it |
 //! | ESP-IDF application image | 0 | `E9`, then `0xABCD5432` little-endian at 32 | **\[DOC\]** ESP-IDF's `esp_app_format.h` and `esp_app_desc.h` |
@@ -78,7 +79,7 @@
 use std::fmt;
 
 use super::rc4::{MASKROM_RC4_KEY, rc4};
-use super::{android_image, fat, idb, rkfw, uf2, uimage};
+use super::{android_image, fat, fit, idb, rkfw, uf2, uimage};
 
 /// How many bytes from the start of a run [`identify`] reads, at most.
 ///
@@ -177,8 +178,14 @@ pub enum Format {
     AndroidSuper,
     /// A devicetree overlay table, as a `dtbo` partition holds it.
     Dtbo,
-    /// A devicetree blob, such as a DTB, an overlay or a FIT image.
+    /// A devicetree blob, such as a DTB or an overlay.
     DeviceTree,
+    /// A FIT, U-Boot's Flattened Image Tree, with the number of images its tree
+    /// lists in the bytes read. [`fit::read`] lists them by name.
+    Fit {
+        /// How many images the tree lists.
+        images: u16,
+    },
     /// A U-Boot legacy image (`uImage`), with its name and what its header's
     /// checksum says.
     UImage {
@@ -277,7 +284,9 @@ impl Format {
             Format::AndroidSparse => "an Android sparse image".to_string(),
             Format::AndroidSuper => "Android dynamic partitions".to_string(),
             Format::Dtbo => "a devicetree overlay table".to_string(),
-            Format::DeviceTree => "a devicetree blob, such as a DTB or a FIT image".to_string(),
+            Format::DeviceTree => "a devicetree blob, such as a DTB".to_string(),
+            Format::Fit { images: 1 } => "a FIT image holding 1 image".to_string(),
+            Format::Fit { images } => format!("a FIT image holding {images} images"),
             Format::UImage { name, header } => {
                 let named = match name.text() {
                     text if text.is_empty() => String::new(),
@@ -532,6 +541,11 @@ fn at_start(bytes: &[u8]) -> Option<Format> {
     }
     if let Some(container) = rkfw::identify(bytes) {
         return Some(Format::Rockchip(container));
+    }
+    if let Some(fit) = fit::read(bytes) {
+        return Some(Format::Fit {
+            images: u16::try_from(fit.images.len()).unwrap_or(u16::MAX),
+        });
     }
 
     let magic: &[(&[u8], Format)] = &[
@@ -986,6 +1000,32 @@ mod tests {
         // A value no header version has had is not reported as one.
         image[40..44].copy_from_slice(&0x0010_0000u32.to_le_bytes());
         assert_eq!(named(&image), Some(Format::AndroidBoot(None)));
+    }
+
+    /// A devicetree with an `/images` node is a FIT, named with how many images it
+    /// lists. One without is a plain devicetree.
+    #[test]
+    fn a_fit_is_told_from_a_plain_devicetree() {
+        use crate::codec::fit::testing::{External, fit};
+        let blob = fit(&[
+            External {
+                name: "uboot",
+                offset: 0,
+                size: 16,
+            },
+            External {
+                name: "fdt",
+                offset: 16,
+                size: 16,
+            },
+        ]);
+        let format = named(&blob).expect("named");
+        assert_eq!(format, Format::Fit { images: 2 });
+        assert_eq!(format.describe(), "a FIT image holding 2 images");
+        assert_eq!(
+            named(&[0xd0, 0x0d, 0xfe, 0xed, 0, 0, 0, 0]),
+            Some(Format::DeviceTree)
+        );
     }
 
     #[test]

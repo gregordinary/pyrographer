@@ -189,6 +189,12 @@ write reaches in its first 68 KiB. It names the first one it finds, by the secto
 write runs on into a partition, the partition follows on the next line. Where the sectors hold
 data in no format pyrographer recognizes, the plan names nothing there.
 
+Where one partition holds a Rockchip board's whole boot chain, the plan reads further. The
+partition has to begin with a Rockchip ID block, and the write has to cover sector 16384. The
+plan then reads the FIT image U-Boot keeps there, and lists its images. It also says whether the write reaches the
+`nvdata` image edk2-rk3576 keeps saved UEFI settings in, as
+[edk2-rk3576 firmware](../../boards/rk3576.md#edk2-rk3576-firmware) describes.
+
 On a board with no partition table, the plan says so:
 
 ```text

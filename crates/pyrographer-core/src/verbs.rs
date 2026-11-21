@@ -75,6 +75,7 @@ use crate::bootstrap;
 use crate::bootstrap::ingenic::IngenicLoader;
 use crate::codec::contents::{self, Contents, Format};
 use crate::codec::crc::crc32;
+use crate::codec::fit;
 use crate::codec::gpt;
 use crate::codec::idb::{self, IdbImage};
 use crate::codec::ingenic_boot::BootRomIdentity;
@@ -520,6 +521,53 @@ async fn read_holdings<T: Transport>(
     Ok(())
 }
 
+/// Read the FIT a planned write covers at [`ROCKCHIP_UBOOT_SECTOR`], where the
+/// partition holding that sector begins with a Rockchip ID block.
+///
+/// That partition holds a board's whole boot chain, as edk2-rk3576 lays its
+/// firmware out, and its first sectors name only the ID block. The FIT is read
+/// for at most [`contents::PROBE_LEN`] bytes, stopping short at the partition's
+/// end, the flash's end and the backend's address ceiling. It returns `None` when
+/// the write does not cover the sector, the device's sectors are not 512 bytes,
+/// no such partition holds it, or what is there is no FIT. Only read commands are
+/// sent.
+async fn read_fit<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    plan: &WritePlan,
+    ceiling: AddressCeiling,
+) -> Result<Option<FitInRange>> {
+    let at = ROCKCHIP_UBOOT_SECTOR;
+    let end = plan.lba.saturating_add(plan.sectors);
+    if plan.flash.sector_size != 512 || !(plan.lba <= at && at < end) {
+        return Ok(None);
+    }
+    let Touches::Partitions(overlaps) = &plan.touches else {
+        return Ok(None);
+    };
+    let Some(holder) = overlaps.iter().find(|overlap| {
+        overlap.first_lba < at
+            && at < overlap.first_lba.saturating_add(overlap.total)
+            && matches!(
+                overlap.holds,
+                Some(Contents::Format(
+                    Format::RockchipIdBlock | Format::RockchipLegacyIdBlock
+                ))
+            )
+    }) else {
+        return Ok(None);
+    };
+    let readable = (plan.flash.size_bytes / 512).min(ceiling.past_last);
+    let sectors = (contents::PROBE_LEN as u64 / 512)
+        .min(holder.first_lba + holder.total - at)
+        .min(readable.saturating_sub(at));
+    if sectors == 0 {
+        return Ok(None);
+    }
+    let mut head = vec![0u8; (sectors * 512) as usize];
+    agent.read(at, &mut head).await?;
+    Ok(fit::read(&head).map(|fit| FitInRange { lba: at, fit }))
+}
+
 /// Read what a planned write lands on where it begins outside every partition.
 ///
 /// It reads from the write's first sector to the next partition, for at most
@@ -723,7 +771,33 @@ pub struct WritePlan {
     /// partition 1. A write there lands outside every partition, and this field
     /// names the boot0 it destroys. [`plan_write`] describes the reading.
     pub unpartitioned: Option<Unpartitioned>,
+    /// The FIT the write covers at [`ROCKCHIP_UBOOT_SECTOR`], inside a partition
+    /// that begins with a Rockchip ID block, or `None`.
+    ///
+    /// The firmware edk2-rk3576 builds is laid out that way. One partition from
+    /// sector 64 holds the SPL, and from sector 16384 a FIT. The FIT's last image
+    /// keeps the board's saved UEFI settings. The partition's first sectors name
+    /// only the ID block, so the plan reads the FIT too.
+    /// [`describe_fit`](Self::describe_fit) says which of its images the write
+    /// covers.
+    pub fit: Option<FitInRange>,
 }
+
+/// A FIT a write covers, and the images its tree lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FitInRange {
+    /// The sector the FIT begins at.
+    pub lba: u64,
+    /// The FIT's image list, as [`fit::read`] gives it.
+    pub fit: fit::Fit,
+}
+
+/// The sector Rockchip's default storage map puts U-Boot at, where its SPL loads
+/// U-Boot's FIT from. **\[DOC\]**
+///
+/// It is the map's convention and not a BootROM fact. The BootROM reads only the
+/// ID block at sector 64, and the ID block's SPL decides where U-Boot is.
+pub const ROCKCHIP_UBOOT_SECTOR: u64 = 16384;
 
 /// The stretch of a planned write that lies outside every partition, from the
 /// write's first sector, and the format its first sectors hold.
@@ -809,6 +883,62 @@ impl MediumAnswer {
 }
 
 impl WritePlan {
+    /// What the write does to the FIT in [`fit`](Self::fit), as sentences for a
+    /// plan, or `None` when the plan read no FIT.
+    ///
+    /// The first names the FIT and its images. A second follows where the FIT
+    /// lists an `nvdata` image, and says whether the write reaches it. The firmware
+    /// edk2-rk3576 builds keeps a board's saved UEFI settings there
+    /// **\[COMMUNITY\]**.
+    pub fn describe_fit(&self) -> Option<Vec<String>> {
+        let found = self.fit.as_ref()?;
+        let names: Vec<String> = found
+            .fit
+            .images
+            .iter()
+            .map(|image| format!("`{}`", image.name))
+            .collect();
+        let more = if found.fit.complete {
+            ""
+        } else {
+            ", and more the plan did not read"
+        };
+        let mut said = vec![format!(
+            "Sector {} holds a FIT image, which a Rockchip SPL loads U-Boot from. Its images \
+             are {}{more}.",
+            found.lba,
+            if names.is_empty() {
+                "none".to_string()
+            } else {
+                names.join(", ")
+            }
+        )];
+
+        let sector = u64::from(self.flash.sector_size.max(1));
+        if let Some(extent) = found.fit.image(fit::NVDATA).and_then(|image| image.data) {
+            let first = found.lba + extent.offset / sector;
+            let last =
+                found.lba + (extent.offset + extent.size.unwrap_or(1).max(1)).div_ceil(sector) - 1;
+            let end = self.lba.saturating_add(self.sectors);
+            if end <= first {
+                said.push(format!(
+                    "This write ends at sector {}, before the FIT's `nvdata` image at sectors \
+                     {first}-{last}, where edk2-rk3576 keeps the board's saved UEFI settings. \
+                     The settings stay.",
+                    end - 1
+                ));
+            } else if self.lba <= last {
+                said.push(format!(
+                    "This write covers the FIT's `nvdata` image at sectors {first}-{last}, where \
+                     edk2-rk3576 keeps the board's saved UEFI settings. They are replaced by \
+                     what the image holds at those sectors, and edk2-rk3576's own images hold \
+                     the slot erased."
+                ));
+            }
+        }
+        Some(said)
+    }
+
     /// Confirm this plan.
     ///
     /// It consumes the plan, so one confirmation permits one write and cannot be
@@ -893,6 +1023,7 @@ pub async fn plan_write<T: Transport>(
     planned.medium = medium;
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
     planned.unpartitioned = read_unpartitioned(agent, &planned, &table, ceiling).await?;
+    planned.fit = read_fit(agent, &planned, ceiling).await?;
     Ok(planned)
 }
 
@@ -934,6 +1065,7 @@ pub async fn plan_write_partition<T: Transport>(
     // A partition's first sector lies inside it, so this reads nothing. It is asked
     // all the same, so both ways of aiming a write build the same plan.
     planned.unpartitioned = read_unpartitioned(agent, &planned, &table, ceiling).await?;
+    planned.fit = read_fit(agent, &planned, ceiling).await?;
     Ok(planned)
 }
 
@@ -1072,6 +1204,7 @@ fn plan(
         medium: MediumAnswer::NotAsked,
         // Read by the caller once the plan has a range, as the holdings are.
         unpartitioned: None,
+        fit: None,
     })
 }
 
@@ -5112,6 +5245,7 @@ mod tests {
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
+            fit: None,
         }
     }
 
@@ -6758,6 +6892,101 @@ mod tests {
             unreachable!("the test built a Rockusb agent")
         };
         agent.transport().assert_drained();
+    }
+
+    // ---- A FIT inside a Rockchip boot partition ----
+
+    /// The sector edk2-rk3576 keeps the board's saved UEFI settings at.
+    const NVDATA_LBA: u64 = 43648;
+
+    /// A FIT whose `nvdata` image begins at [`NVDATA_LBA`] when the FIT sits at
+    /// sector 16384, as edk2-rk3576 lays it out, padded to a probe's length.
+    fn an_edk2_fit() -> Vec<u8> {
+        use crate::codec::fit::testing::{External, fit};
+        let images = |nvdata: u32| {
+            fit(&[
+                External {
+                    name: "uboot",
+                    offset: 0,
+                    size: 0x10_0000,
+                },
+                External {
+                    name: "nvdata",
+                    offset: nvdata,
+                    size: 192 * 1024,
+                },
+            ])
+        };
+        // The offset counts from the end of the tree, and the tree's length does
+        // not depend on the offset's value, so the first build gives the base.
+        let base = (images(0).len() as u64 + 3) & !3;
+        let nvdata = (NVDATA_LBA - ROCKCHIP_UBOOT_SECTOR) * 512 - base;
+        let mut bytes = images(nvdata as u32);
+        bytes.resize(contents::PROBE_LEN, 0);
+        bytes
+    }
+
+    /// The plan reads of an edk2-rk3576 eMMC: one `firmware` partition from sector
+    /// 64 holding the ID block, and the FIT at 16384 inside it.
+    fn scripted_edk2_plan() -> Vec<Step> {
+        let mut steps = scripted_plan_with_gpt(
+            1,
+            &[
+                gpt_entry(64, 131071, "firmware"),
+                gpt_entry(131072, 1_000_000, "data"),
+            ],
+        );
+        let (head, tag) = scripted_holdings(7, 64, &partition_head(b"RKNS"));
+        steps.extend(head);
+        let (fit, _) = scripted_holdings(tag, ROCKCHIP_UBOOT_SECTOR, &an_edk2_fit());
+        steps.extend(fit);
+        steps
+    }
+
+    /// A firmware write that stops where `nvdata` begins says the settings stay,
+    /// and names the FIT's images.
+    #[test]
+    fn a_write_that_stops_before_nvdata_says_the_settings_stay() {
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
+            scripted_edk2_plan(),
+        )));
+        let soc = Soc::parse("rk3576").expect("pinned");
+
+        let plan = pollster::block_on(plan_write(
+            &mut agent,
+            64,
+            (NVDATA_LBA - 64) * 512,
+            Some(soc),
+        ))
+        .expect("a plan");
+        let found = plan.fit.as_ref().expect("the FIT at 16384 was read");
+        assert_eq!(found.lba, ROCKCHIP_UBOOT_SECTOR);
+
+        let said = plan.describe_fit().expect("sentences").join(" ");
+        assert!(said.contains("Its images are `uboot`, `nvdata`."), "{said}");
+        assert!(said.contains("ends at sector 43647"), "{said}");
+        assert!(said.contains("sectors 43648-44031"), "{said}");
+        assert!(said.contains("The settings stay."), "{said}");
+
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// A write over the whole firmware partition covers `nvdata`, and the plan
+    /// says the settings are replaced.
+    #[test]
+    fn a_write_over_nvdata_says_the_settings_are_replaced() {
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
+            scripted_edk2_plan(),
+        )));
+
+        let plan = pollster::block_on(plan_write(&mut agent, 64, (131072 - 64) * 512, None))
+            .expect("a plan");
+        let said = plan.describe_fit().expect("sentences").join(" ");
+        assert!(said.contains("covers the FIT's `nvdata` image"), "{said}");
+        assert!(said.contains("replaced"), "{said}");
     }
 
     // ---- Multi-segment table writes: parameter repair and authoring ----
