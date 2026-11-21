@@ -8012,6 +8012,7 @@ mod tests {
             source_medium: MediumAnswer::Answered(
                 pyrographer_core::codec::rockusb::StorageMedium::SpiNor,
             ),
+            source_chip_version: Vec::new(),
             destination,
         };
         let words = drawn(|ui| clone_plan(&app, &clone, ui));
@@ -8523,6 +8524,7 @@ mod tests {
                     chip_id: None,
                 },
                 source_medium: MediumAnswer::NotAsked,
+                source_chip_version: Vec::new(),
                 destination: a_plan(),
             }),
             confirmation: Confirmation::asked_of(ConfirmBy::Coordinate, &Chosen::Usb(a_device(14))),
@@ -9549,6 +9551,7 @@ mod tests {
                 chip_id: None,
             },
             source_medium: MediumAnswer::NotAsked,
+            source_chip_version: Vec::new(),
             destination: a_plan(),
         };
         let words = drawn(|ui| clone_plan(&app, &clone, ui));

@@ -21,9 +21,10 @@ use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
 use pyrographer_core::image::{SyncReader, SyncWriter};
 use pyrographer_core::partition::TableFormat;
 use pyrographer_core::testing::{
-    CHIP_VERSION, FLASH_SECTORS, a_boards_partitions, cbw, cbw_with_subcode, gpt_copy, gpt_table,
-    partition_head, scripted_chip_version, scripted_gpt, scripted_holdings, scripted_info,
-    scripted_plan, scripted_plan_with_gpt, scripted_read, scripted_storage_medium, sector,
+    CHIP_VERSION, FLASH_SECTORS, RK3588_CHIP_VERSION, a_boards_partitions, cbw, cbw_with_subcode,
+    gpt_copy, gpt_table, partition_head, scripted_chip_version, scripted_chip_version_of,
+    scripted_gpt, scripted_holdings, scripted_info, scripted_info_of, scripted_plan,
+    scripted_plan_with_gpt, scripted_read, scripted_storage_medium, sector,
 };
 use pyrographer_core::transport::testing::{ScriptedSerial, ScriptedTransport, SerialStep, Step};
 use pyrographer_core::uboot::{Gadget, GadgetDevice, INTERRUPT};
@@ -673,10 +674,11 @@ fn authoring_a_gpt_parses_the_layout_and_leaves_a_plan_waiting() {
     // the geometry and the loader's two answers: info is two commands, chip_version
     // and the medium one each. It
     // reads the sectors its primary covers for a bootloader, and then the disk's
-    // first two sectors for the JH7110 boot ROM's fix-up.
+    // first two sectors for the JH7110 boot ROM's fix-up. The board is an RK3588,
+    // whose loader serves reads at the end of the disk, where the backup goes.
     let mut steps = scripted_info(1); // execute's info: tags 1, 2
     steps.extend(scripted_info(3)); // the verb's info: tags 3, 4
-    steps.extend(scripted_chip_version(5)); // the loader: tag 5
+    steps.extend(scripted_chip_version_of(5, &RK3588_CHIP_VERSION)); // the loader: tag 5
     steps.extend(scripted_storage_medium(6)); // the medium
     let (scan, tag) = pyrographer_core::testing::scripted_holdings(
         7,
@@ -687,7 +689,7 @@ fn authoring_a_gpt_parses_the_layout_and_leaves_a_plan_waiting() {
     steps.extend(scripted_read(tag, 0, vec![0u8; 1024])); // the disk's front
 
     let mut session = a_session(steps);
-    let soc = Soc::parse("rk3576").expect("pinned");
+    let soc = Soc::parse("rk3588").expect("pinned");
     let source = LayoutSource::Native("data 2048 -\n".to_string());
 
     run(
@@ -978,8 +980,8 @@ fn a_busy_board_cannot_be_re_pointed_and_its_agent_comes_home_to_it() {
 fn a_clone_plan_borrows_both_boards_and_hands_both_back() {
     // The target (destination) answers a full survey and the reads of each
     // partition's start, then the read of its front, where the clone begins
-    // outside every partition. The source answers its geometry and its medium,
-    // which is all `plan_clone` asks of the board being copied.
+    // outside every partition. The source answers its geometry, its loader and its
+    // medium, which is all `plan_clone` asks of the board being copied.
     let mut steps = scripted_plan_with_gpt(1, &a_boards_partitions());
     let mut tag = 7;
     for lba in [16384, 24576, 32768, 0] {
@@ -990,7 +992,12 @@ fn a_clone_plan_borrows_both_boards_and_hands_both_back() {
     let mut session = a_session(steps);
     session.select_source(a_device("003", 14), a_device("003", 14));
     session.source.opened(an_agent(
-        [scripted_info(1), scripted_storage_medium(3)].concat(),
+        [
+            scripted_info(1),
+            scripted_chip_version(3),
+            scripted_storage_medium(4),
+        ]
+        .concat(),
     ));
 
     let work = session
@@ -2775,12 +2782,14 @@ fn scripted_capability(tag: u32, reply: [u8; 8]) -> Vec<Step> {
 /// `Confirmed::Firmware`.
 #[test]
 fn planning_a_firmware_package_leaves_one_plan_waiting() {
-    let mut steps = scripted_info(1);
+    // An RK3576 of exactly 65536 sectors, so the backup GPT in its last sectors
+    // lies inside the reach of its loader's reads.
+    let mut steps = scripted_info_of(1, 65536);
     steps.extend(scripted_chip_version(3));
     steps.extend(scripted_storage_medium(4)); // the medium
     steps.extend(scripted_capability(5, [0, 0x01, 0, 0, 0, 0, 0, 0]));
     let mut session = a_session(steps);
-    let package = pyrographer_core::testing::firmware_package_for_a_board();
+    let package = pyrographer_core::testing::firmware_package_for_a_small_disk();
     let soc = Soc::parse("rk3576").expect("pinned");
 
     run(
@@ -2800,7 +2809,7 @@ fn planning_a_firmware_package_leaves_one_plan_waiting() {
     let runs: Vec<u64> = plan.runs.iter().map(|run| run.lba).collect();
     assert_eq!(
         runs,
-        [0x4000, 0x6000, FLASH_SECTORS - 33, 0, 64],
+        [0x800, 0xc00, 65536 - 33, 0, 64],
         "the images, the backup GPT and then the primary, and the ID block last"
     );
 
@@ -2814,12 +2823,14 @@ fn planning_a_firmware_package_leaves_one_plan_waiting() {
 /// confirmation can unlock it.
 #[test]
 fn a_firmware_plan_through_a_loader_without_new_idb_is_refused_on_its_screen() {
-    let mut steps = scripted_info(1);
+    // 65536 sectors, so the plan's runs lie inside the reach of the RK3576
+    // loader's reads, and the refusal shown is the capability's.
+    let mut steps = scripted_info_of(1, 65536);
     steps.extend(scripted_chip_version(3));
     steps.extend(scripted_storage_medium(4)); // the medium
     steps.extend(scripted_capability(5, [0; 8]));
     let mut session = a_session(steps);
-    let package = pyrographer_core::testing::firmware_package_for_a_board();
+    let package = pyrographer_core::testing::firmware_package_for_a_small_disk();
 
     run(
         &mut session,

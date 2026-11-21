@@ -46,8 +46,10 @@ refused. The RK3588S write followed
 confirmed what the command does to a range.
 
 Through rkbin's SPL loader, the H96 Max M9 answers every read past its first 32 MiB with constant
-fill. [The 32 MiB read wall](../boards/rk3576.md#the-32-mib-read-wall) says how to read the rest.
-The NanoPi R6S reads to the last sector of its eMMC.
+fill. A ROCK 4D's SD card does the same through that loader, and its writes there land
+`[COMMUNITY]`. On an RK3576, a write plan therefore refuses a range that reaches sector 65536.
+[The 32 MiB read wall](../boards/rk3576.md#the-32-mib-read-wall) says how to read and write the
+rest. The NanoPi R6S reads to the last sector of its eMMC.
 
 ## Android
 

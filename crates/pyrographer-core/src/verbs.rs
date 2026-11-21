@@ -1255,7 +1255,7 @@ pub async fn flash<T: Transport>(
     progress: ProgressSink<'_>,
     cancel: &Cancel,
 ) -> Result<()> {
-    loader_match(agent, write.plan())?;
+    plan_match(agent, write.plan())?;
     let plan = write.plan();
 
     // The image's first bytes, judged before anything is written. A file a tool
@@ -1603,11 +1603,59 @@ fn table_without_raw_lba<T: Transport>(agent: &FlashAgent<T>) -> Result<()> {
 /// The USB descriptors cannot answer this question. A product ID names a family,
 /// the family list is not exhaustive, and the bcdUSB flag can misreport the mode.
 ///
+/// Once the loader matches, it asks whether the range reaches the sector where
+/// that SoC's rockusb reads stop being served. [`Soc::read_limit`] gives that
+/// sector, and [`Error::ReadLimit`] answers. A write there would land, and its
+/// read-back could not confirm it.
+///
 /// [`flash`] and [`clone`] enforce this answer through the same function. The
 /// refusal a front-end shows a person and the refusal the write makes therefore
 /// cannot differ. `None` means the write would go ahead.
 pub fn plan_refusal<T: Transport>(agent: &FlashAgent<T>, plan: &WritePlan) -> Option<Error> {
-    loader_refusal(agent, plan.soc, &plan.chip_version)
+    loader_refusal(agent, plan.soc, &plan.chip_version).or_else(|| {
+        read_limit_refusal(
+            &plan.chip_version,
+            "this write",
+            plan.lba,
+            plan.sectors,
+            false,
+        )
+    })
+}
+
+/// Why a range reaches the sector where the answering loader's reads stop being
+/// served, or `None`.
+///
+/// `chip_version` is the loader's own answer to which SoC it runs on. Where it
+/// matches a pinned SoC with a [`read_limit`](Soc::read_limit), and the range
+/// from `lba` reaches that sector, the answer is [`Error::ReadLimit`]. Every
+/// rockusb loader measured on an RK3576 answers a read at or past sector 65536
+/// with constant fill and a success status. A write there lands, and the
+/// mandatory read-back cannot confirm it. A clone's source read there returns the
+/// fill, and the clone would write it onto the destination. `read` says which of
+/// the two the range is.
+///
+/// It is keyed on the loader's answer rather than on a SoC a person named,
+/// because the limit belongs to the loader serving the reads. A block device and
+/// a DFU board answer with bytes no Rockchip entry matches, so it asks nothing of
+/// them.
+fn read_limit_refusal(
+    chip_version: &[u8],
+    what: &str,
+    lba: u64,
+    sectors: u64,
+    read: bool,
+) -> Option<Error> {
+    let soc = crate::soc::by_reply(chip_version)?;
+    let limit = soc.read_limit()?;
+    let end = lba.saturating_add(sectors);
+    (sectors > 0 && end > limit).then(|| Error::ReadLimit {
+        what: what.to_string(),
+        soc: soc.name(),
+        limit,
+        last: end - 1,
+        read,
+    })
 }
 
 /// The wrong-loader gate as a question, over the two fields it compares.
@@ -1646,20 +1694,10 @@ fn loader_refusal<T: Transport>(
     }
 }
 
-/// The wrong-loader gate as the write path enforces it: the [`plan_refusal`]
-/// check, returned as a `Result`.
-fn loader_match<T: Transport>(agent: &FlashAgent<T>, plan: &WritePlan) -> Result<()> {
-    loader_match_fields(agent, plan.soc, &plan.chip_version)
-}
-
-/// [`loader_match`] over the gate fields, so a multi-segment write enforces the
-/// same gate as a plain write, through the same code.
-fn loader_match_fields<T: Transport>(
-    agent: &FlashAgent<T>,
-    soc: Option<Soc>,
-    chip_version: &[u8],
-) -> Result<()> {
-    match loader_refusal(agent, soc, chip_version) {
+/// The write's gate as the write path enforces it: the [`plan_refusal`] check,
+/// returned as a `Result`.
+fn plan_match<T: Transport>(agent: &FlashAgent<T>, plan: &WritePlan) -> Result<()> {
+    match plan_refusal(agent, plan) {
         Some(refusal) => Err(refusal),
         None => Ok(()),
     }
@@ -2088,11 +2126,13 @@ async fn write_windows_inner<T: Transport, S: Transport>(
                 let back = &mut readback[..out.len()];
                 agent.read(at, back).await?;
                 if let Some(offset) = back.iter().zip(out.iter()).position(|(a, b)| a != b) {
-                    return Err(Error::VerifyMismatch {
-                        offset: done_bytes + offset as u64,
-                        found: back[offset],
-                        expected: out[offset],
-                    });
+                    return Err(mismatch(
+                        done_bytes,
+                        offset,
+                        back,
+                        out,
+                        sector_size as usize,
+                    ));
                 }
             }
             // Nothing is on the flash to read yet, so what is kept is a digest of
@@ -2136,6 +2176,41 @@ async fn write_windows_inner<T: Transport, S: Transport>(
     }
 
     Ok(source.into_report())
+}
+
+/// The error for a window that read back different from what was expected.
+///
+/// `offset` is the first difference, within the window that starts `done_bytes`
+/// into the range. Where everything read back from the sector holding that
+/// difference to the end of the window is one byte, and the byte is neither
+/// `0x00` nor `0xff`, the read has the shape of a silent read failure, and the
+/// error is [`Error::ConstantReadBack`]. A loader that cannot serve a read
+/// answers this way, and saying only that the flash differs would blame the
+/// flash for what the read did. `0x00` and `0xff` are what erased or zeroed flash
+/// looks like, as [`FillRun::is_blank`](crate::fill::FillRun::is_blank) draws the
+/// line, so a window of either is a plain [`Error::VerifyMismatch`].
+fn mismatch(
+    done_bytes: u64,
+    offset: usize,
+    back: &[u8],
+    expected: &[u8],
+    sector_size: usize,
+) -> Error {
+    let start = offset - offset % sector_size.max(1);
+    let run = &back[start..];
+    let byte = run[0];
+    if byte != 0x00 && byte != 0xff && run.iter().all(|&b| b == byte) {
+        return Error::ConstantReadBack {
+            offset: done_bytes + start as u64,
+            byte,
+            bytes: run.len() as u64,
+        };
+    }
+    Error::VerifyMismatch {
+        offset: done_bytes + offset as u64,
+        found: back[offset],
+        expected: expected[offset],
+    }
 }
 
 /// Read the flash back from `lba` and compare it against `image`.
@@ -2209,11 +2284,13 @@ pub async fn verify<T: Transport>(
         // final part-sector out of the comparison: it is flash we never claimed
         // anything about.
         if let Some(offset) = read.iter().zip(expected.iter()).position(|(a, b)| a != b) {
-            return Err(Error::VerifyMismatch {
-                offset: done_bytes + offset as u64,
-                found: read[offset],
-                expected: expected[offset],
-            });
+            return Err(mismatch(
+                done_bytes,
+                offset,
+                read,
+                expected,
+                sector_size as usize,
+            ));
         }
 
         at += sectors;
@@ -2252,6 +2329,15 @@ pub struct ClonePlan {
     /// medium each end is on, so a person sees it before the clone runs. The
     /// destination's is [`WritePlan::medium`].
     pub source_medium: MediumAnswer,
+    /// The source loader's raw answer to which SoC it is on.
+    ///
+    /// Nothing gates the source on it, because reading a board cannot hurt it. It
+    /// says whether the source's reads can be trusted across the whole range. A
+    /// source whose answer matches a SoC with a [`read_limit`](Soc::read_limit) is
+    /// refused by [`clone_refusal`] when the clone would reach that limit. The
+    /// clone would otherwise copy the limit's fill onto the destination. A block
+    /// device answers with no bytes.
+    pub source_chip_version: Vec<u8>,
     /// The write the destination would take: where the bytes land, how many
     /// there are, and which loader is answering for them.
     pub destination: WritePlan,
@@ -2323,13 +2409,39 @@ pub async fn plan_clone<S: Transport, D: Transport>(
     }
 
     let source = src.info().await?;
+    let source_chip_version = src.chip_version().await?;
     let source_medium = ask_medium(src).await?;
     let destination = plan_write(dst, 0, source.size_bytes, soc).await?;
 
     Ok(ClonePlan {
         source,
         source_medium,
+        source_chip_version,
         destination,
+    })
+}
+
+/// Why this planned clone would be refused, plan in hand, or `None`.
+///
+/// It asks the destination's gate, [`plan_refusal`], because the destination is
+/// what gets written. Then it asks whether the source's reads can be trusted
+/// across the range the clone copies. A source loader whose answer matches a SoC
+/// with a [`read_limit`](Soc::read_limit) returns constant fill past it. The clone
+/// would write that fill onto the destination, and read it back as a match.
+/// Such a clone is refused with [`Error::ReadLimit`], as [`Soc::read_limit`]
+/// describes.
+///
+/// [`clone`] enforces this answer through this function.
+pub fn clone_refusal<T: Transport>(dst: &FlashAgent<T>, plan: &ClonePlan) -> Option<Error> {
+    plan_refusal(dst, &plan.destination).or_else(|| {
+        let sectors = plan.source.size_bytes / u64::from(plan.source.sector_size.max(1));
+        read_limit_refusal(
+            &plan.source_chip_version,
+            "the clone's source",
+            0,
+            sectors,
+            true,
+        )
     })
 }
 
@@ -2362,7 +2474,8 @@ pub async fn plan_clone<S: Transport, D: Transport>(
 ///
 /// A clone writes, so it is gated exactly as [`flash`] is. The gate checks the
 /// *destination's* loader, because the destination is what gets written. The SoC
-/// named to [`plan_clone`] names the destination.
+/// named to [`plan_clone`] names the destination. [`clone_refusal`] asks that gate,
+/// and also refuses a source whose reads stop being served inside the range.
 pub async fn clone<S: Transport, D: Transport>(
     src: &mut FlashAgent<S>,
     dst: &mut FlashAgent<D>,
@@ -2377,7 +2490,9 @@ pub async fn clone<S: Transport, D: Transport>(
     // against the plan's recorded answer, then against the destination loader in
     // hand -- so a plan made against one board and confirmed through another (a
     // swapped `src`/`dst`, say) cannot pass on the wrong loader's answer.
-    loader_match(dst, &plan.destination)?;
+    if let Some(refusal) = clone_refusal(dst, plan) {
+        return Err(refusal);
+    }
     reverify_loader(dst, &plan.destination).await?;
 
     let dest = &plan.destination;
@@ -2654,13 +2769,26 @@ impl ConfirmedSegmentedWrite {
 /// It is the wrong-loader gate over a [`SegmentedPlan`]: the multi-segment
 /// counterpart of [`plan_refusal`], making the same comparison through the same
 /// code. A loader that would lay a GPT or a parameter block at the wrong offsets is
-/// refused. So is one that would write a boot image there. `None` means the write
-/// would go ahead. [`write_table`] enforces this answer.
+/// refused. So is one that would write a boot image there. A segment that reaches
+/// the sector where the loader's reads stop being served is refused too, as
+/// [`plan_refusal`] refuses a plain write there. `None` means the write would go
+/// ahead. [`write_table`] enforces this answer.
 pub fn segmented_refusal<T: Transport>(
     agent: &FlashAgent<T>,
     plan: &SegmentedPlan,
 ) -> Option<Error> {
-    loader_refusal(agent, plan.soc, &plan.chip_version)
+    loader_refusal(agent, plan.soc, &plan.chip_version).or_else(|| {
+        let sector_size = u64::from(plan.flash.sector_size.max(1));
+        plan.segments.iter().find_map(|segment| {
+            read_limit_refusal(
+                &plan.chip_version,
+                &segment.what,
+                segment.lba,
+                (segment.bytes.len() as u64).div_ceil(sector_size),
+                false,
+            )
+        })
+    })
 }
 
 /// Plan a repair of the device's Rockchip parameter table: the dry run.
@@ -3340,7 +3468,9 @@ pub async fn write_table<T: Transport>(
     // The same gate `flash` runs, against the recorded answer and then the loader
     // in hand -- a table write puts bytes on the flash, and the wrong loader puts
     // them at the wrong offsets as readily for a table as for anything else.
-    loader_match_fields(agent, plan.soc, &plan.chip_version)?;
+    if let Some(refusal) = segmented_refusal(agent, plan) {
+        return Err(refusal);
+    }
     reverify_loader_soc(agent, plan.soc).await?;
 
     write_segments(agent, &plan.segments, progress, cancel).await
@@ -3664,7 +3794,9 @@ pub async fn plan_write_id_block<T: Transport>(
 ///
 /// It asks, in order:
 ///
-/// 1. The wrong-loader gate, as [`plan_refusal`] asks it of a [`WritePlan`].
+/// 1. The wrong-loader gate, as [`plan_refusal`] asks it of a [`WritePlan`], and
+///    whether any run reaches the sector where the loader's reads stop being
+///    served.
 /// 2. Whether the loader container claims the SoC the caller named, as
 ///    [`loader_blob_refusal`] asks it before an upload. The ID block is built from
 ///    that container, and the wrong one writes another SoC's first stage.
@@ -3676,6 +3808,11 @@ pub async fn plan_write_id_block<T: Transport>(
 /// person is shown and the refusal the write makes cannot differ.
 pub fn firmware_refusal<T: Transport>(agent: &FlashAgent<T>, plan: &FirmwarePlan) -> Option<Error> {
     if let Some(refusal) = loader_refusal(agent, plan.soc, &plan.chip_version) {
+        return Some(refusal);
+    }
+    if let Some(refusal) = plan.runs.iter().find_map(|run| {
+        read_limit_refusal(&plan.chip_version, &run.what, run.lba, run.sectors, false)
+    }) {
         return Some(refusal);
     }
     if let Some(refusal) = container_claim_refusal(plan.soc, plan.loader_chip) {
@@ -3958,10 +4095,11 @@ mod tests {
     use crate::agent::RockusbAgent;
     use crate::image::{SyncReader, SyncWriter};
     use crate::testing::{
-        CHIP_VERSION, FLASH_SECTORS, a_boards_partitions, gpt_entry, param_block, partition_head,
-        scripted_chip_version, scripted_chip_version_of, scripted_gpt, scripted_holdings,
-        scripted_info, scripted_info_of, scripted_no_table, scripted_plan, scripted_plan_with_gpt,
-        scripted_read, scripted_storage_medium, scripted_transfer, scripted_write, sector,
+        CHIP_VERSION, FLASH_SECTORS, RK3588_CHIP_VERSION, a_boards_partitions, gpt_entry,
+        param_block, partition_head, scripted_chip_version, scripted_chip_version_of, scripted_gpt,
+        scripted_holdings, scripted_info, scripted_info_of, scripted_no_table, scripted_plan,
+        scripted_plan_with_gpt, scripted_read, scripted_storage_medium, scripted_transfer,
+        scripted_write, sector,
     };
     use crate::transport::testing::{ScriptedTransport, Step};
 
@@ -4473,12 +4611,16 @@ mod tests {
     /// telling those two apart.
     #[test]
     fn verify_reports_a_difference_as_a_mismatch_and_names_the_byte() {
+        // Varied bytes on the flash: a read of one repeated byte has the shape of a
+        // silent read failure, which `verify_names_a_constant_read_as_fill` pins.
+        let flash: Vec<u8> = (0..32 * 512).map(|i| (i % 251) as u8).collect();
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            scripted_chunk(1, 0, 0xaa),
+            scripted_read(1, 0, flash.clone()),
         )));
 
-        let mut image = vec![0xaa; 32 * 512];
+        let mut image = flash.clone();
         image[1234] = 0xff;
+        let found = flash[1234];
 
         let error = pollster::block_on(verify(
             &mut agent,
@@ -4495,12 +4637,45 @@ mod tests {
                 error,
                 Error::VerifyMismatch {
                     offset: 1234,
-                    found: 0xaa,
+                    found: f,
                     expected: 0xff,
+                } if f == found
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A verify whose read comes back as one repeated byte, where the image holds
+    /// other bytes, says so rather than saying the flash differs.
+    #[test]
+    fn verify_names_a_constant_read_as_fill() {
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
+            scripted_chunk(1, 0, 0xcc),
+        )));
+        let image: Vec<u8> = (0..32 * 512).map(|i| (i % 251) as u8).collect();
+
+        let error = pollster::block_on(verify(
+            &mut agent,
+            0,
+            &mut SyncReader::new(image.as_slice()),
+            image.len() as u64,
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("the image does not match what came back");
+
+        assert!(
+            matches!(
+                error,
+                Error::ConstantReadBack {
+                    offset: 0,
+                    byte: 0xcc,
+                    bytes: 16384,
                 }
             ),
             "{error:?}"
         );
+        assert!(error.hint().is_some(), "it says where to read instead");
     }
 
     /// Two windows are compared one at a time, never both in memory, with progress
@@ -5724,8 +5899,9 @@ mod tests {
         let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
             [
                 scripted_info_of(1, 8),
+                scripted_chip_version(3),
                 // Bit 4: SPI NOR.
-                crate::testing::scripted_storage_medium_of(3, &[0x10, 0, 0, 0]),
+                crate::testing::scripted_storage_medium_of(4, &[0x10, 0, 0, 0]),
             ]
             .concat(),
         )));
@@ -5782,7 +5958,12 @@ mod tests {
     fn a_clone_plan_reports_the_source_it_reads_and_the_write_it_would_make() {
         // A small source: eight sectors, which is 4 KiB.
         let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            [scripted_info_of(1, 8), scripted_storage_medium(3)].concat(),
+            [
+                scripted_info_of(1, 8),
+                scripted_chip_version(3),
+                scripted_storage_medium(4),
+            ]
+            .concat(),
         )));
         let mut dst =
             FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(scripted_plan(1))));
@@ -5819,7 +6000,8 @@ mod tests {
         let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
             [
                 scripted_info_of(1, FLASH_SECTORS as u32 + 1),
-                scripted_storage_medium(3),
+                scripted_chip_version(3),
+                scripted_storage_medium(4),
             ]
             .concat(),
         )));
@@ -6029,7 +6211,12 @@ mod tests {
     #[test]
     fn a_clone_that_named_no_soc_refuses_having_touched_neither_board() {
         let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
-            [scripted_info_of(1, 8), scripted_storage_medium(3)].concat(),
+            [
+                scripted_info_of(1, 8),
+                scripted_chip_version(3),
+                scripted_storage_medium(4),
+            ]
+            .concat(),
         )));
         let mut dst =
             FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(scripted_plan(1))));
@@ -6454,7 +6641,8 @@ mod tests {
         let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(
             [
                 scripted_info_of(1, FLASH_SECTORS as u32),
-                scripted_storage_medium(3),
+                scripted_chip_version(3),
+                scripted_storage_medium(4),
             ]
             .concat(),
         )));
@@ -6803,17 +6991,21 @@ mod tests {
         // Plan reads: info (1,2), loader (3), healthy primary (4,5), absent backup
         // (6). Then repair_table re-asks the loader (7) and writes (8) + reads back
         // (9) at the backup's own sector.
+        //
+        // The board is an RK3588, whose loader serves reads at the end of the
+        // disk. An RK3576's would not, and its plan is refused, as
+        // `an_rk3576_table_write_past_the_read_limit_is_refused` pins.
         let mut steps = scripted_info(1);
-        steps.extend(scripted_chip_version(3));
+        steps.extend(scripted_chip_version_of(3, &RK3588_CHIP_VERSION));
         steps.extend(scripted_storage_medium(4)); // the medium
         steps.extend(scripted_gpt(5, &entries));
         steps.extend(scripted_read(7, backup_lba, vec![0u8; 512])); // backup absent
-        steps.extend(scripted_chip_version(8));
+        steps.extend(scripted_chip_version_of(8, &RK3588_CHIP_VERSION));
         steps.extend(scripted_write(9, backup_array_lba, rebuilt.clone()));
         steps.extend(scripted_read(10, backup_array_lba, rebuilt.clone()));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
-        let soc = Soc::parse("rk3576").expect("pinned");
+        let soc = Soc::parse("rk3588").expect("pinned");
         let plan = pollster::block_on(plan_repair_table(&mut agent, Some(soc))).expect("a plan");
         assert_eq!(
             plan.segments[0].lba, backup_array_lba,
@@ -6998,6 +7190,306 @@ mod tests {
         let said = plan.describe_fit().expect("sentences").join(" ");
         assert!(said.contains("covers the FIT's `nvdata` image"), "{said}");
         assert!(said.contains("replaced"), "{said}");
+    }
+
+    // ---- The read limit, and a read-back of constant fill ----
+
+    /// An RK3576 plan whose range reaches sector 65536 is refused by the gate, and
+    /// one whose last sector is 65535 is not.
+    ///
+    /// Every RK3576 loader measured answers a read at or past sector 65536 with
+    /// constant fill, so nothing written there could be read back.
+    #[test]
+    fn an_rk3576_write_reaching_sector_65536_is_refused_at_the_plan() {
+        let agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(Vec::new())));
+        let soc = Some(Soc::parse("rk3576").expect("pinned"));
+
+        let mut below = plan_at(65536 - 2048, 1 << 20);
+        below.soc = soc;
+        assert!(
+            plan_refusal(&agent, &below).is_none(),
+            "the last sector is 65535"
+        );
+
+        let mut reaching = plan_at(65536 - 2048, (1 << 20) + 1);
+        reaching.soc = soc;
+        let refused = plan_refusal(&agent, &reaching).expect("one sector past the limit");
+        assert!(
+            matches!(
+                refused,
+                Error::ReadLimit {
+                    soc: "rk3576",
+                    limit: 65536,
+                    last: 65536,
+                    read: false,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        let said = refused.to_string();
+        assert!(said.contains("this write runs to sector 65536"), "{said}");
+        assert!(said.contains("mass-storage gadget"), "{said}");
+        assert!(
+            refused
+                .hint()
+                .is_some_and(|hint| hint.contains("below sector 65536"))
+        );
+    }
+
+    /// The limit is the loader's, so an RK3588 loader, which serves reads across
+    /// the whole medium, is not refused at the same range.
+    #[test]
+    fn an_rk3588_write_past_sector_65536_is_not_refused() {
+        let agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(Vec::new())));
+        let mut plan = plan_at(1 << 20, 1 << 20);
+        plan.chip_version = RK3588_CHIP_VERSION.to_vec();
+        plan.soc = Some(Soc::parse("rk3588").expect("pinned"));
+        assert!(plan_refusal(&agent, &plan).is_none());
+    }
+
+    /// `flash` enforces the refusal, through the same function, before it reads the
+    /// image or sends a command.
+    #[test]
+    fn flash_refuses_an_rk3576_write_past_the_read_limit_with_nothing_sent() {
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(Vec::new())));
+        let mut plan = plan_at(65536, 512);
+        plan.soc = Some(Soc::parse("rk3576").expect("pinned"));
+        let image = vec![0x5a; 512];
+
+        let error = pollster::block_on(flash(
+            &mut agent,
+            plan.confirm(),
+            &mut SyncReader::new(image.as_slice()),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("past the read limit");
+        assert!(matches!(error, Error::ReadLimit { .. }), "{error:?}");
+
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// An authored GPT on a large RK3576 disk puts its backup past the limit. The
+    /// plan is made, and the gate refuses it naming the backup, before a byte is
+    /// written.
+    #[test]
+    fn an_rk3576_table_write_past_the_read_limit_is_refused() {
+        let layout = Layout::parse_native(
+            "uboot 0x8000 0x2000 linux\nrootfs 0xa000 0x40000 linux\n",
+            FLASH_SECTORS,
+        )
+        .unwrap();
+        let mut steps = scripted_info(1);
+        steps.extend(scripted_chip_version(3));
+        steps.extend(scripted_storage_medium(4));
+        let (scan, tag) = crate::testing::scripted_holdings(5, 0, &vec![0u8; contents::PROBE_LEN]);
+        steps.extend(scan);
+        steps.extend(scripted_read(tag, 0, vec![0u8; 1024]));
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+        let soc = Soc::parse("rk3576").expect("pinned");
+
+        let plan = pollster::block_on(plan_author_gpt(&mut agent, &layout, Some(soc)))
+            .expect("the plan is made; the refusal is the gate's");
+        let refused = segmented_refusal(&agent, &plan).expect("the backup is past 65536");
+        let Error::ReadLimit { what, last, .. } = &refused else {
+            panic!("{refused:?}");
+        };
+        assert!(what.contains("backup"), "{what}");
+        assert_eq!(*last, FLASH_SECTORS - 1);
+
+        let error = pollster::block_on(write_table(
+            &mut agent,
+            plan.confirm(),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("refused before the loader is asked again");
+        assert!(matches!(error, Error::ReadLimit { .. }), "{error:?}");
+
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// A clone whose source answers as an RK3576 loader, and is larger than the
+    /// limit, would copy the fill onto the destination. It is refused, whatever the
+    /// destination is. A source that ends at the limit is not.
+    #[test]
+    fn a_clone_from_an_rk3576_source_past_the_read_limit_is_refused() {
+        let rk3588 = |tag| {
+            let mut steps = scripted_info(tag);
+            steps.extend(scripted_chip_version_of(tag + 2, &RK3588_CHIP_VERSION));
+            steps.extend(scripted_storage_medium(tag + 3));
+            steps.extend(scripted_no_table(tag + 4));
+            steps
+        };
+        let source = |sectors| {
+            [
+                scripted_info_of(1, sectors),
+                scripted_chip_version(3),
+                scripted_storage_medium(4),
+            ]
+            .concat()
+        };
+        let soc = Soc::parse("rk3588").expect("pinned");
+
+        let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(source(65536))));
+        let mut dst = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(rk3588(1))));
+        let plan = pollster::block_on(plan_clone(&mut src, &mut dst, Some(soc))).expect("a plan");
+        assert_eq!(plan.source_chip_version, CHIP_VERSION);
+        assert!(
+            clone_refusal(&dst, &plan).is_none(),
+            "65536 sectors end at 65535"
+        );
+
+        let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(source(65537))));
+        let mut dst = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(rk3588(1))));
+        let plan = pollster::block_on(plan_clone(&mut src, &mut dst, Some(soc))).expect("a plan");
+        let refused = clone_refusal(&dst, &plan).expect("the source reaches sector 65536");
+        assert!(
+            matches!(
+                refused,
+                Error::ReadLimit {
+                    read: true,
+                    last: 65536,
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        assert!(refused.to_string().contains("onto the destination"));
+
+        let error = pollster::block_on(clone(
+            &mut src,
+            &mut dst,
+            plan.confirm(),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("refused before either board is touched again");
+        assert!(matches!(error, Error::ReadLimit { read: true, .. }));
+        for agent in [&src, &dst] {
+            let FlashAgent::Rockusb(agent) = agent else {
+                unreachable!("the test built Rockusb agents")
+            };
+            agent.transport().assert_drained();
+        }
+    }
+
+    /// A firmware run past the limit is refused by `firmware_refusal`, the gate
+    /// both the front-ends and the write ask.
+    #[test]
+    fn an_rk3576_firmware_run_past_the_read_limit_is_refused() {
+        let agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(Vec::new())));
+        let mut plan = FirmwarePlan {
+            what: FirmwareWrite::IdBlock,
+            runs: vec![Run {
+                what: "partition 'rootfs' from Image/rootfs.img".to_string(),
+                lba: 0x10000,
+                bytes: 512,
+                sectors: 1,
+                source: RunSource::Held(vec![0; 512]),
+                touches: Touches::NoTable,
+            }],
+            partitions: Vec::new(),
+            skipped: Vec::new(),
+            id_block_header: String::new(),
+            id_block_images: Vec::new(),
+            loader_chip: None,
+            capability: LoaderCapability::NoLoader,
+            flash: FlashInfo {
+                size_bytes: FLASH_SECTORS * 512,
+                sector_size: 512,
+                chip_id: None,
+            },
+            medium: MediumAnswer::NotAsked,
+            chip_version: CHIP_VERSION.to_vec(),
+            soc: Some(Soc::parse("rk3576").expect("pinned")),
+            read_back: ReadBack::PerWindow,
+        };
+        let refused = firmware_refusal(&agent, &plan).expect("the run starts at 65536");
+        assert!(
+            matches!(&refused, Error::ReadLimit { what, .. } if what.contains("rootfs")),
+            "{refused:?}"
+        );
+        plan.runs[0].lba = 64;
+        assert!(firmware_refusal(&agent, &plan).is_none());
+    }
+
+    /// A window whose read-back is one repeated byte, where the image differs, is
+    /// named as fill, from the start of the sector that first differs.
+    ///
+    /// The first sector here reads back as written, and the rest as `0xcc`: the
+    /// shape a loader that flips to fill partway through a read gives.
+    #[test]
+    fn a_window_that_reads_back_as_constant_fill_is_named_as_fill() {
+        let image: Vec<u8> = (0..32 * 512).map(|i| (i % 251) as u8).collect();
+        let mut back = vec![0xcc; 32 * 512];
+        back[..512].copy_from_slice(&image[..512]);
+        let steps = [
+            scripted_write(1, 64, image.clone()),
+            scripted_read(2, 64, back),
+        ]
+        .concat();
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+
+        let error = pollster::block_on(write_verified_from_plan(
+            &mut agent,
+            &plan_at(64, image.len() as u64),
+            local(&mut SyncReader::new(image.as_slice())),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("the read-back is fill");
+        assert!(
+            matches!(
+                error,
+                Error::ConstantReadBack {
+                    offset: 512,
+                    byte: 0xcc,
+                    bytes: 15872,
+                }
+            ),
+            "{error:?}"
+        );
+    }
+
+    /// A read-back of `0xff` is what erased flash looks like, so it is a plain
+    /// mismatch: the write did not land, as far as the flash says.
+    #[test]
+    fn a_window_that_reads_back_erased_is_a_plain_mismatch() {
+        let image: Vec<u8> = (0..32 * 512).map(|i| (i % 251) as u8).collect();
+        let steps = [
+            scripted_write(1, 64, image.clone()),
+            scripted_read(2, 64, vec![0xff; 32 * 512]),
+        ]
+        .concat();
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+
+        let error = pollster::block_on(write_verified_from_plan(
+            &mut agent,
+            &plan_at(64, image.len() as u64),
+            local(&mut SyncReader::new(image.as_slice())),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("the flash reads back erased");
+        assert!(
+            matches!(
+                error,
+                Error::VerifyMismatch {
+                    offset: 0,
+                    found: 0xff,
+                    expected: 0x00,
+                }
+            ),
+            "{error:?}"
+        );
     }
 
     // ---- Multi-segment table writes: parameter repair and authoring ----
@@ -7354,15 +7846,18 @@ mod tests {
         // Reproduce the authoring the plan will do, to script its exact bytes.
         let authored = author_gpt(&layout, FLASH_SECTORS, 512).expect("a well-formed layout");
 
+        // An RK3588, whose loader serves reads at the end of the disk, where the
+        // backup goes.
         let mut steps = scripted_info(1);
-        steps.extend(scripted_chip_version(3));
+        steps.extend(scripted_chip_version_of(3, &RK3588_CHIP_VERSION));
         steps.extend(scripted_storage_medium(4)); // the medium
         // The sectors the primary covers, read for a bootloader before the table is
         // planned: blank, so nothing is there.
         let (scan, tag) = crate::testing::scripted_holdings(5, 0, &vec![0u8; contents::PROBE_LEN]);
         steps.extend(scan);
         steps.extend(scripted_read(tag, 0, vec![0u8; 1024])); // the disk's front: no fix-up
-        steps.extend(scripted_chip_version(tag + 1)); // reverify on the confirmed write
+        // Reverify on the confirmed write.
+        steps.extend(scripted_chip_version_of(tag + 1, &RK3588_CHIP_VERSION));
         // The backup first, then the primary, each read back before the next.
         let (writes, tag) =
             scripted_transfer(tag + 2, authored.backup.lba, &authored.backup.bytes, true);
@@ -7378,7 +7873,7 @@ mod tests {
         steps.extend(reads);
 
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
-        let soc = Soc::parse("rk3576").expect("pinned");
+        let soc = Soc::parse("rk3588").expect("pinned");
 
         let plan =
             pollster::block_on(plan_author_gpt(&mut agent, &layout, Some(soc))).expect("a plan");

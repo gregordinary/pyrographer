@@ -2008,9 +2008,10 @@ fn cmd_clone(mut args: pico_args::Arguments) -> Run {
             return Ok(());
         }
 
-        // The destination's gate, because the destination is what gets written.
-        // Asked before anybody is asked to confirm, for the reason `flash` asks.
-        if let Some(refused) = verbs::plan_refusal(&dst, &plan.destination) {
+        // The destination's gate, because the destination is what gets written, and
+        // whether the source's reads can be trusted across the whole copy. Asked
+        // before anybody is asked to confirm, for the reason `flash` asks.
+        if let Some(refused) = verbs::clone_refusal(&dst, &plan) {
             return Err(refused.into());
         }
 
@@ -3362,6 +3363,12 @@ const RUN_DB: &str = "Run `pyrographer db --loader <file>` to upload a loader.";
 /// to read one.
 const RUN_CHIPVER: &str = "Run `pyrographer chipver` to read a loader's chip version.";
 
+/// The route to a medium past a loader's read limit, named where core's words
+/// point at U-Boot's mass-storage gadget.
+const RUN_UMS: &str = "Upload a U-Boot that RAM-boots with `pyrographer db`, start its \
+     mass-storage gadget with `pyrographer uboot --gadget ums`, and aim `--device` at the disk \
+     that appears. The maskrom U-Boot guide in the book walks through it.";
+
 /// What to run after `reset`, for the one mode whose outcome is an action to take.
 fn reset_next_step(mode: ResetMode) -> Option<&'static str> {
     match mode {
@@ -3382,6 +3389,7 @@ fn error_next_step(err: &Error) -> Option<&'static str> {
             found: "maskrom", ..
         } => Some(RUN_DB),
         Error::LoaderMismatch { .. } => Some(RUN_CHIPVER),
+        Error::ReadLimit { .. } | Error::ConstantReadBack { .. } => Some(RUN_UMS),
         Error::CorruptTable { format, .. } if *format == TableFormat::Gpt.name() => Some(
             "Run `pyrographer repair-table` to repair the GPT, or `pyrographer author-gpt` to \
              author a fresh one.",
@@ -6313,6 +6321,7 @@ mod tests {
                 chip_id: None,
             },
             source_medium: MediumAnswer::Answered(StorageMedium::SpiNor),
+            source_chip_version: Vec::new(),
             destination: WritePlan {
                 lba: 0,
                 image_bytes: 8 * 512,
@@ -6637,6 +6646,7 @@ mod tests {
                 chip_id: None,
             },
             source_medium: MediumAnswer::NotAsked,
+            source_chip_version: Vec::new(),
             destination: WritePlan {
                 lba: 0,
                 image_bytes: 8 * 512,
@@ -7906,6 +7916,21 @@ mod tests {
         assert!(
             step.contains("pyrographer repair-param") && step.contains("pyrographer author-param"),
             "{step}"
+        );
+
+        // Past a loader's read limit, the route is U-Boot's mass-storage gadget.
+        let limit = Error::ReadLimit {
+            what: "this write".to_string(),
+            soc: "rk3576",
+            limit: 65536,
+            last: 70000,
+            read: false,
+        };
+        assert!(limit.hint().is_some(), "core offers the action");
+        assert_eq!(error_next_step(&limit), Some(RUN_UMS));
+        assert!(
+            RUN_UMS.contains("pyrographer uboot --gadget ums"),
+            "{RUN_UMS}"
         );
 
         // A loader-mode refusal of a mass-storage board names no upload: the

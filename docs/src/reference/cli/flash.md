@@ -233,6 +233,20 @@ pyrographer neither retries nor rolls back. A retry that succeeds can make a fai
 healthy. The windows already written stay written, and the data they replaced is gone. You
 decide whether the difference is a bad block, the wrong image, or a failing board.
 
+A read-back that comes back as one repeated byte is reported differently. Here every byte from
+the sector of the first difference to the end of the window is the same, and is not `0x00` or
+`0xff`. A loader that cannot serve a read answers this way, so the error does not say the flash
+differs:
+
+```text
+error: reading the flash back from byte 33554432 returned 1048576 bytes of constant 0xcc, where
+the image holds other bytes. A device that cannot serve a read can answer this way with a
+success status, so whether the flash holds the image there is unknown. Nothing has confirmed it
+```
+
+The write stops there as it does for any difference. The windows before it were read back and
+matched.
+
 ### Read-back on a DFU board
 
 The per-window read-back applies to a rockusb board and to a block device. On a DFU board,
@@ -308,6 +322,35 @@ The first and third refusals come after the plan and before the question. The pl
 in full, and its `named SoC` line carries the gate's verdict. pyrographer does not ask you to
 confirm a write it will refuse.
 
+### After the loader matches
+
+Once the loader matches, the plan meets one more refusal, at the same point. It refuses a range
+that reaches the sector where the loader's reads stop being served. Every RK3576 loader
+measured answers reads at and past sector 65536 with fill, so nothing written there can be read
+back:
+
+```sh
+pyrographer flash --soc rk3576 0 openwrt.img
+```
+
+```text
+error: this write runs to sector 344063, and every rockusb loader measured on an rk3576 answers
+a read at or past sector 65536 with constant fill and a success status. A write there lands, and
+its read-back cannot confirm it, so the plan is refused before anything is written. U-Boot's USB
+mass-storage gadget reads the whole medium, and a write through it is read back in full
+
+hint: keep the write below sector 65536, or write the medium through U-Boot instead. A U-Boot
+that RAM-boots over maskrom can start its USB mass-storage gadget, and the host then writes the
+medium as a disk, reading back every window.
+Upload a U-Boot that RAM-boots with `pyrographer db`, start its mass-storage gadget with
+`pyrographer uboot --gadget ums`, and aim `--device` at the disk that appears. The maskrom
+U-Boot guide in the book walks through it.
+```
+
+The limit is keyed on the loader's reply, and only RK3576 loaders carry one, as
+[The 32 MiB read wall](../../boards/rk3576.md#the-32-mib-read-wall) records. The table writes
+and `flash-firmware` refuse a run that reaches it the same way, naming the run.
+
 ## Verifying flash against an image
 
 `verify` reads flash and compares it with a file, a window at a time:
@@ -334,6 +377,9 @@ pyrographer verify 0 other.img
 ```text
 error: flash differs from the image at byte 1234: read 0xaa, expected 0xff
 ```
+
+A read that comes back as one repeated byte, other than `0x00` or `0xff`, is named as fill. It is
+not reported as a difference, as in a write's [read-back](#read-back).
 
 An image that ends partway through a sector is compared only over the bytes it has. The device
 still reads that last sector in full.
@@ -420,3 +466,7 @@ Warning: 84.00 MiB from sector 65536 (32.00 MiB in) read back as constant 0xcc.
 
 Like `flash`, `clone` is gated on the [loader match](#the-wrong-loader-gate). `--soc` names the
 destination's SoC, because the destination is the board that is written.
+
+The plan also asks the source which SoC its loader runs on. A source that answers as an RK3576
+loader is refused when the clone would read past sector 65536. Its reads there return fill, and
+the clone would write the fill onto the destination and read it back as a match.

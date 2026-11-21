@@ -507,8 +507,8 @@ async fn read_gpt_backup<T: Transport>(
     // and the finding is the primary's damage.
     if !gpt::has_signature(&backup) {
         return Err(corrupt(format!(
-            "the primary GPT is damaged ({primary_detail}), and the backup GPT header expected in \
-             the last sector (LBA {backup_lba}) is absent"
+            "the primary GPT is damaged ({primary_detail}), and {}",
+            missing_backup(&backup, backup_lba)
         )));
     }
 
@@ -533,6 +533,30 @@ async fn read_gpt_backup<T: Transport>(
              sector ({backup_detail})"
         ))),
         Err(other) => Err(other),
+    }
+}
+
+/// What a last sector with no GPT signature says about the backup, as a clause
+/// for a finding.
+///
+/// Mostly the backup is absent. A sector that reads back as one repeated byte,
+/// other than the `0x00` and `0xff` of blank flash, is the shape of a silent read
+/// failure instead, as the [`fill`](crate::fill) module describes. Every rockusb
+/// loader measured on an RK3576 answers a read past its first 32 MiB that way, and
+/// a backup there is out of its reach. Calling that sector absent would claim
+/// something the read could not show, so the clause says what came back.
+fn missing_backup(sector: &[u8], backup_lba: u64) -> String {
+    match sector.first() {
+        Some(&byte) if byte != 0x00 && byte != 0xff && sector.iter().all(|&b| b == byte) => {
+            format!(
+                "the last sector (LBA {backup_lba}), where the backup GPT header belongs, reads \
+                 back as constant {byte:#04x}. A device that cannot serve a read answers this \
+                 way, so whether a backup is there is unknown"
+            )
+        }
+        _ => format!(
+            "the backup GPT header expected in the last sector (LBA {backup_lba}) is absent"
+        ),
     }
 }
 
@@ -732,9 +756,7 @@ async fn repair_primary_from_backup<T: Transport>(
     let mut backup_header = vec![0u8; sector_size];
     agent.read(backup_lba, &mut backup_header).await?;
     if !gpt::has_signature(&backup_header) {
-        return Ok(unrepairable(format!(
-            "the backup GPT header expected in the last sector (LBA {backup_lba}) is absent"
-        )));
+        return Ok(unrepairable(missing_backup(&backup_header, backup_lba)));
     }
 
     let (backup_array, partitions) =
@@ -1945,6 +1967,28 @@ mod tests {
             matches!(outcome, GptRepair::Unrepairable { .. }),
             "{outcome:?}"
         );
+    }
+
+    /// A last sector that reads back as constant fill is not called absent. The
+    /// finding says what came back, because a loader that cannot serve the read
+    /// answers that way.
+    #[test]
+    fn a_backup_sector_of_constant_fill_is_named_rather_than_called_absent() {
+        let entries = [gpt_entry(16384, 24575, "uboot")];
+        let (mut primary, _) = crate::testing::gpt_table(&entries);
+        primary[0x28] ^= 0xff;
+
+        let backup_lba = a_flash().size_bytes / 512 - 1;
+        let mut steps = scripted_read(1, gpt::HEADER_LBA, primary);
+        steps.extend(scripted_read(2, backup_lba, vec![0xcc; 512]));
+
+        let outcome = repair_source_from(steps).expect("answered");
+        let GptRepair::Unrepairable { detail } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(detail.contains("constant 0xcc"), "{detail}");
+        assert!(detail.contains("unknown"), "{detail}");
+        assert!(!detail.contains("absent"), "{detail}");
     }
 
     /// A damaged primary with a damaged backup cannot be repaired from the device's

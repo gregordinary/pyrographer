@@ -695,7 +695,7 @@ impl Plan {
     fn refusal<T: Transport>(&self, agent: &FlashAgent<T>) -> Option<Error> {
         match self {
             Plan::Write(plan) => verbs::plan_refusal(agent, plan),
-            Plan::Clone(plan) => verbs::plan_refusal(agent, &plan.destination),
+            Plan::Clone(plan) => verbs::clone_refusal(agent, plan),
             Plan::Table(plan) => verbs::segmented_refusal(agent, plan),
             Plan::Firmware(plan) => verbs::firmware_refusal(agent, plan),
         }

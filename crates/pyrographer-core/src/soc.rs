@@ -19,6 +19,12 @@
 //! Adding a SoC is one entry here. Run `pyrographer chipver` against a board
 //! whose part is known, across more than one boot, and pin the bytes that stayed
 //! the same.
+//!
+//! An entry also records the sector where rockusb reads stop being served on
+//! that SoC, where boards have shown one. Every RK3576 loader measured answers a
+//! read at or past sector 65536 with constant fill and a success status. A write
+//! there lands, and its read-back cannot confirm it, so the write plans refuse a
+//! range that reaches the limit, as [`Soc::read_limit`] describes.
 
 use crate::{Error, Result};
 
@@ -50,6 +56,9 @@ pub struct Soc {
     /// cannot be judged before an upload, which is a different answer from judging
     /// it and finding a mismatch.
     container_chip: Option<&'static [u8]>,
+    /// The first sector at which every rockusb loader measured on this SoC
+    /// returns constant fill for a read, or `None` where no board has shown one.
+    read_limit: Option<u64>,
 }
 
 /// Every pinned reply: one entry per SoC a real board has answered for.
@@ -71,6 +80,14 @@ const PINNED: &[Soc] = &[
         // the fifth parses, passes this gate and lays out an ID block whose hashes
         // all check.
         container_chip: Some(b"6753"),
+        // Sector 65536, 32 MiB in. On the H96 Max M9 (eMMC), rkbin's SPL loader and
+        // the factory U-Boot's rockusb gadget both answer every read from there on
+        // with constant 0xcc and a success status, and U-Boot's mass-storage
+        // gadget reads real data at the same sectors (2026-07-16 to 2026-07-18).
+        // On a ROCK 4D, a write to its SD card through rkbin's loader read back as
+        // 0xcc from 32 MiB on, and the card booted (Roxora Imager, 2026-11-15)
+        // [COMMUNITY]. The writes land; the reads do not report them.
+        read_limit: Some(65536),
     },
     // NanoPi R6S, an RK3588S, through the usbplug loader in the
     // `MiniLoaderAll.bin` on FriendlyELEC's RK3588 eflasher card (2025-12-22):
@@ -86,6 +103,9 @@ const PINNED: &[Soc] = &[
         // Measured at offset 21 of one container: the same `MiniLoaderAll.bin`,
         // whose loader gave the reply above.
         container_chip: Some(b"8853"),
+        // A 168 MiB image was written to the R6S's eMMC with every window read
+        // back, so its usbplug loader serves reads well past 32 MiB.
+        read_limit: None,
     },
 ];
 
@@ -162,6 +182,25 @@ impl Soc {
         self.container_chip.map(|pinned| pinned == chip)
     }
 
+    /// The first sector at which a rockusb read on this SoC returns constant fill,
+    /// where boards have shown one, or `None`.
+    ///
+    /// Every RK3576 loader measured has one at sector 65536, 32 MiB in. Two
+    /// loaders on one board show it: rkbin's SPL loader and a factory U-Boot's
+    /// rockusb gadget. A second board shows it through rkbin's loader on an SD
+    /// card **\[COMMUNITY\]**. Each answers every read from that sector on with
+    /// constant `0xcc` and a success status, while U-Boot's mass-storage gadget
+    /// reads real data there. A write past the limit lands, and its read-back
+    /// returns fill, so nothing confirms it.
+    ///
+    /// The write plans refuse a range that reaches the limit, because a write that
+    /// cannot be read back is refused rather than reported as unverified. A write
+    /// through U-Boot's mass-storage gadget is read back in full, and reaches the
+    /// rest of the medium.
+    pub fn read_limit(&self) -> Option<u64> {
+        self.read_limit
+    }
+
     /// Whether the loader's answer matches this SoC's pinned bytes.
     ///
     /// A match is a reply of the pinned length that starts with the pinned bytes.
@@ -186,6 +225,16 @@ pub fn by_container_chip(chip: &[u8]) -> Option<Soc> {
         .iter()
         .copied()
         .find(|soc| soc.container_chip == Some(chip))
+}
+
+/// The pinned SoC a loader's chip-version reply matches, or `None`.
+///
+/// It is the reverse lookup of [`Soc::matches`], for a loader nobody named a SoC
+/// for. A clone's source is one. The gate names the destination, and the source is
+/// only read. The source's own answer then says whether its reads can be trusted.
+/// `None` means no pinned SoC matches the reply.
+pub fn by_reply(answered: &[u8]) -> Option<Soc> {
+    PINNED.iter().copied().find(|soc| soc.matches(answered))
 }
 
 /// The pinned names, comma-separated, for a message that lists them.
@@ -260,6 +309,37 @@ mod tests {
                  nothing computes one from the other"
             );
         }
+    }
+
+    /// The RK3576 carries the read limit its boards showed, and the RK3588, whose
+    /// usbplug read back a 168 MiB write, carries none.
+    #[test]
+    fn the_read_limit_is_the_measured_one_and_only_where_measured() {
+        assert_eq!(
+            Soc::parse("rk3576").expect("pinned").read_limit(),
+            Some(65536)
+        );
+        assert_eq!(Soc::parse("rk3588").expect("pinned").read_limit(), None);
+    }
+
+    /// A reply is matched against every entry, exactly as the gate matches it.
+    #[test]
+    fn a_reply_names_the_pinned_soc_it_matches_or_nothing() {
+        let rk3576 = [0x36, 0x37, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(by_reply(&rk3576).map(|soc| soc.name()), Some("rk3576"));
+        let mut rk3588 = vec![0x38, 0x38, 0x35, 0x33];
+        rk3588.extend([0xff; 12]);
+        assert_eq!(by_reply(&rk3588).map(|soc| soc.name()), Some("rk3588"));
+        assert_eq!(
+            by_reply(&[]).map(|soc| soc.name()),
+            None,
+            "a disk's empty reply"
+        );
+        assert_eq!(
+            by_reply(&rk3576[..4]).map(|soc| soc.name()),
+            None,
+            "the right digits at a length nobody measured"
+        );
     }
 
     /// A SoC nobody has measured cannot be named. The refusal lists the pinned

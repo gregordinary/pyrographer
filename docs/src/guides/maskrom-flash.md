@@ -15,6 +15,11 @@ The steps and output in this guide are measured on a NanoPi R6S, an RK3588S boar
 steps apply to a board whose SoC is pinned, `rk3576` or `rk3588`. On any other board, each step
 is `[UNVERIFIED]`.
 
+On an RK3576, the plan refuses a write that reaches sector 65536, because every RK3576 loader
+measured answers reads there with fill. A disk image runs past that sector, so on an RK3576 the
+route is U-Boot's mass-storage gadget instead, as
+[Writing past it](../boards/rk3576.md#writing-past-it) describes.
+
 ## Requirements
 
 Have these before you start:

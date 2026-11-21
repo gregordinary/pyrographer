@@ -134,6 +134,50 @@ pub enum Error {
         window_bytes: u64,
     },
 
+    /// Reading the flash back returned one repeated byte where the image differs.
+    ///
+    /// It is [`VerifyMismatch`](Error::VerifyMismatch) with the shape of a silent
+    /// read failure. Every byte read back is the same, from the sector holding the
+    /// first difference to the end of the window. That byte is neither `0x00` nor
+    /// `0xff`. A device that cannot serve a read can answer this way
+    /// with a success status, as the [`fill`](crate::fill) module describes. The
+    /// flash can hold the image there, or not. Nothing has confirmed either, and
+    /// the write or comparison stops at that window.
+    ConstantReadBack {
+        /// Where the constant run starts, in bytes from the start of the range
+        /// that was compared. It is the start of the sector holding the first
+        /// difference.
+        offset: u64,
+        /// The byte every position of the run read back as.
+        byte: u8,
+        /// How many bytes the run covers, to the end of the window.
+        bytes: u64,
+    },
+
+    /// A range reaches the sector where the SoC's rockusb loaders stop serving
+    /// reads, so nothing written or read there can be trusted.
+    ///
+    /// Every rockusb loader measured on the SoC answers a read at or past
+    /// [`limit`](Error::ReadLimit::limit) with constant fill and a success status,
+    /// as [`Soc::read_limit`](crate::soc::Soc::read_limit) describes. A write there
+    /// lands, and its mandatory read-back cannot confirm it. A clone reading its
+    /// source there would copy the fill onto the destination. The plan is refused
+    /// before anything is written.
+    ReadLimit {
+        /// What reaches the limit, in words for a person: "this write", or a
+        /// run such as "the backup GPT in the device's last sectors".
+        what: String,
+        /// The SoC whose loaders show the limit, canonical: `"rk3576"`.
+        soc: &'static str,
+        /// The first sector a read stops being served from.
+        limit: u64,
+        /// The last sector the range covers.
+        last: u64,
+        /// Whether the range is read from, as a clone's source is, rather than
+        /// written.
+        read: bool,
+    },
+
     /// The wrong-loader gate's refusal: asked `K_FW_GET_CHIP_VER`, the loader
     /// answered as something other than the SoC the write was planned for.
     ///
@@ -389,6 +433,26 @@ impl Error {
                      {fix}"
                 ))
             }
+            Error::ReadLimit { limit, read, .. } => Some(if *read {
+                format!(
+                    "copy a range that ends before sector {limit}, or read the source through \
+                     U-Boot instead. A U-Boot that RAM-boots over maskrom can start its USB \
+                     mass-storage gadget, and the host then reads the whole medium as a disk."
+                )
+            } else {
+                format!(
+                    "keep the write below sector {limit}, or write the medium through U-Boot \
+                     instead. A U-Boot that RAM-boots over maskrom can start its USB \
+                     mass-storage gadget, and the host then writes the medium as a disk, reading \
+                     back every window."
+                )
+            }),
+            Error::ConstantReadBack { .. } => Some(
+                "every window before this one read back and matched. To learn what the flash \
+                 holds here, read it through a path that does not share this loader's read \
+                 handler, such as U-Boot's USB mass-storage gadget."
+                    .to_string(),
+            ),
             Error::LoaderBlobMismatch { named, .. } => Some(format!(
                 "check which loader file was chosen. A {named} board needs a {named} loader, and \
                  this file names a different SoC. If the file is the right one, its container was \
@@ -556,6 +620,45 @@ impl fmt::Display for Error {
                  byte {offset}. This backend can be read back only after a write is committed, so \
                  the difference was found after the region was written. The region does not hold \
                  the image and must be written again"
+            ),
+            Error::ConstantReadBack {
+                offset,
+                byte,
+                bytes,
+            } => write!(
+                f,
+                "reading the flash back from byte {offset} returned {bytes} bytes of constant \
+                 {byte:#04x}, where the image holds other bytes. A device that cannot serve a \
+                 read can answer this way with a success status, so whether the flash holds the \
+                 image there is unknown. Nothing has confirmed it"
+            ),
+            Error::ReadLimit {
+                what,
+                soc,
+                limit,
+                last,
+                read: false,
+            } => write!(
+                f,
+                "{what} runs to sector {last}, and every rockusb loader measured on an {soc} \
+                 answers a read at or past sector {limit} with constant fill and a success \
+                 status. A write there lands, and its read-back cannot confirm it, so the plan \
+                 is refused before anything is written. U-Boot's USB mass-storage gadget reads \
+                 the whole medium, and a write through it is read back in full"
+            ),
+            Error::ReadLimit {
+                what,
+                soc,
+                limit,
+                last,
+                read: true,
+            } => write!(
+                f,
+                "{what} is read to sector {last}, and it answers as an {soc} loader. Every \
+                 rockusb loader measured on an {soc} answers a read at or past sector {limit} \
+                 with constant fill and a success status, so the copy would write that fill onto \
+                 the destination. The plan is refused before anything is written. U-Boot's USB \
+                 mass-storage gadget reads the whole medium"
             ),
             Error::LoaderMismatch {
                 named,

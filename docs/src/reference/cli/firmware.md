@@ -155,6 +155,10 @@ A firmware write is refused before anything is confirmed in each of these cases:
 - An image entry names no partition in the parameter, or is larger than its partition.
 - Two runs overlap, or the ID block lands inside a partition.
 - The device's sectors are not 512 bytes. Every offset in a package counts 512-byte sectors.
+- A run reaches the sector where the loader's reads stop being served. On an RK3576 that is
+  sector 65536. The backup GPT lies in the device's last sectors, so a package written through
+  an RK3576 loader is refused, as [Writing past it](../../boards/rk3576.md#writing-past-it)
+  describes.
 
 On a block device, such as an SD card in a reader, no loader is asked, and `--soc` is refused as
 it is for `flash`.

@@ -241,7 +241,9 @@ mass storage instead.
 ## Writing the eMMC
 
 Over mass storage, the eMMC is a block device. `flash` writes it through the same plan,
-confirmation and window-by-window read-back as any disk. The write permanently replaces the
+confirmation and window-by-window read-back as any disk. On an RK3576, this is the route for a
+write that reaches sector 65536. Through rockusb, such a write is refused at the plan, as
+[Writing past it](../boards/rk3576.md#writing-past-it) describes. The write permanently replaces the
 existing data on the sectors it covers. A write through the RAM-booted U-Boot is
 `[UNVERIFIED]` on the RK3576.
 

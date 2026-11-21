@@ -477,6 +477,16 @@ pub const CHIP_VERSION: [u8; 16] = [
     0x36, 0x37, 0x35, 0x33, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// An RK3588's answer to which SoC it is on, as a NanoPi R6S's usbplug loader
+/// gave it on 2026-10-05: "8853" and twelve bytes of `0xff`.
+///
+/// An RK3588 loader serves reads across the whole medium, so a test whose
+/// subject is a write past sector 65536 scripts this board. Through an RK3576
+/// loader the same write is refused, as `Soc::read_limit` describes.
+pub const RK3588_CHIP_VERSION: [u8; 16] = [
+    0x38, 0x38, 0x35, 0x33, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+];
+
 /// The two commands `info` issues, answering with a 64 GB-class eMMC.
 pub fn scripted_info(tag: u32) -> Vec<Step> {
     scripted_info_of(tag, FLASH_SECTORS as u32)
