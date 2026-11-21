@@ -17,21 +17,33 @@ window at a time, so no image has to fit in memory.
 `dump` reads a range of sectors into a file:
 
 ```sh
-pyrographer dump 0 2048 boot.img
+pyrographer dump 0 2048 blank.img
 ```
 
 ```text
 Reading 1.00 MiB...
   100.0%  1.00 MiB of 1.00 MiB  4.21 MiB/s
 Read 1.00 MiB in 0.2s.
-Wrote boot.img
+Wrote blank.img
+SHA-256:      30e14955ebf1352266dc2ff8067e68104607e750abb9d3b36582b8af909fcb58
 ```
 
 The arguments are the starting LBA, the number of sectors, and the output file.
-`--partition <name>` replaces the first two.
+`--partition <name>` replaces the first two. The SHA-256 is of the bytes written to the file, in
+the form `sha256sum` prints, so the image can be checked later without the board.
 
-`dump` refuses an output file that already exists. To overwrite it, pass `--force`. If a dump
-fails partway, `dump` warns that the file holds only a partial image.
+`dump` refuses an output file that already exists. To overwrite it, pass `--force`. The read goes
+to `<file>.partial` beside the output file, and becomes the output file only once the whole range
+has been read. A dump that fails or is stopped leaves the output file as it was, even with
+`--force`, and keeps what it read:
+
+```text
+Warning: the dump did not finish. What was read is in blank.img.partial, and blank.img was left as it was.
+```
+
+From a failing medium, the sectors that came back can be the only copy there is, so the partial
+file is kept rather than deleted. `dump` refuses to start over an existing `.partial` file
+without `--force`.
 
 ### Constant-fill warnings
 

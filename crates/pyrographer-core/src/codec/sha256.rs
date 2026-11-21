@@ -11,8 +11,9 @@
 //! arithmetic: it performs no I/O, and it does not interpret the bytes it is given.
 //! The published test vectors pin it, and so do vectors at every padding boundary.
 //!
-//! It takes a whole buffer. The images it hashes are a loader's flash stages, under
-//! a megabyte in total and already in memory.
+//! [`sha256`] takes a whole buffer, as an ID block's images are under a megabyte
+//! and already in memory. [`Sha256`] takes a stream a piece at a time, so a dump
+//! larger than memory is hashed as it is written.
 
 /// The length of a SHA-256 digest, in bytes.
 pub const DIGEST_LEN: usize = 32;
@@ -111,34 +112,93 @@ const ROUND: [u32; 64] = [
 /// message length in bits follows, as a big-endian `u64`. The padded message is
 /// compressed a block at a time.
 pub fn sha256(bytes: &[u8]) -> [u8; DIGEST_LEN] {
-    let mut state = INITIAL;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finish()
+}
 
-    let (blocks, tail) = bytes.as_chunks::<BLOCK_LEN>();
-    for block in blocks {
-        compress(&mut state, block);
+/// A SHA-256 computed over a stream, a piece at a time.
+///
+/// It holds the running state, the bytes of a block not yet full, and the length
+/// so far. [`finish`](Self::finish) pads and compresses the end, as [`sha256`]
+/// describes. Feeding a message in any split gives the digest [`sha256`] gives the
+/// whole.
+#[derive(Debug, Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    pending: [u8; BLOCK_LEN],
+    pending_len: usize,
+    length: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    /// A hasher over the empty message.
+    pub fn new() -> Self {
+        Sha256 {
+            state: INITIAL,
+            pending: [0; BLOCK_LEN],
+            pending_len: 0,
+            length: 0,
+        }
     }
 
-    // The tail, the padding bit, and the length. They fill one block, or two when
-    // the tail leaves no room for the eight length bytes after the padding bit.
-    let mut last = [0u8; 2 * BLOCK_LEN];
-    last[..tail.len()].copy_from_slice(tail);
-    last[tail.len()] = 0x80;
-    let padded = if tail.len() < BLOCK_LEN - 8 {
-        BLOCK_LEN
-    } else {
-        2 * BLOCK_LEN
-    };
-    let bits = (bytes.len() as u64).wrapping_mul(8);
-    last[padded - 8..padded].copy_from_slice(&bits.to_be_bytes());
-    for block in last[..padded].as_chunks::<BLOCK_LEN>().0 {
-        compress(&mut state, block);
+    /// Add `bytes` to the message.
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        self.length = self.length.wrapping_add(bytes.len() as u64);
+        if self.pending_len > 0 {
+            let take = (BLOCK_LEN - self.pending_len).min(bytes.len());
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
+            self.pending_len += take;
+            bytes = &bytes[take..];
+            if self.pending_len < BLOCK_LEN {
+                return;
+            }
+            let block = self.pending;
+            compress(&mut self.state, &block);
+            self.pending_len = 0;
+        }
+        let (blocks, tail) = bytes.as_chunks::<BLOCK_LEN>();
+        for block in blocks {
+            compress(&mut self.state, block);
+        }
+        self.pending[..tail.len()].copy_from_slice(tail);
+        self.pending_len = tail.len();
     }
 
-    let mut digest = [0u8; DIGEST_LEN];
-    for (out, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        *out = word.to_be_bytes();
+    /// The digest of everything added, padded as [`sha256`] describes.
+    pub fn finish(self) -> [u8; DIGEST_LEN] {
+        let mut state = self.state;
+        let tail = &self.pending[..self.pending_len];
+
+        // The tail, the padding bit, and the length. They fill one block, or two
+        // when the tail leaves no room for the eight length bytes after the
+        // padding bit.
+        let mut last = [0u8; 2 * BLOCK_LEN];
+        last[..tail.len()].copy_from_slice(tail);
+        last[tail.len()] = 0x80;
+        let padded = if tail.len() < BLOCK_LEN - 8 {
+            BLOCK_LEN
+        } else {
+            2 * BLOCK_LEN
+        };
+        let bits = self.length.wrapping_mul(8);
+        last[padded - 8..padded].copy_from_slice(&bits.to_be_bytes());
+        for block in last[..padded].as_chunks::<BLOCK_LEN>().0 {
+            compress(&mut state, block);
+        }
+
+        let mut digest = [0u8; DIGEST_LEN];
+        for (out, word) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
+            *out = word.to_be_bytes();
+        }
+        digest
     }
-    digest
 }
 
 /// Compress one block into the running state (FIPS 180-4, section 6.2.2).
@@ -227,6 +287,24 @@ mod tests {
             hex(sha256(&vec![b'a'; 1_000_000])),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    /// A message fed in pieces of every size up to two blocks, across every
+    /// boundary, gives the digest of the whole.
+    #[test]
+    fn a_message_fed_in_pieces_hashes_as_the_whole() {
+        let message: Vec<u8> = (0..300u32).map(|i| (i * 7 + 3) as u8).collect();
+        let whole = sha256(&message);
+        for piece in 1..=2 * BLOCK_LEN {
+            let mut hasher = Sha256::new();
+            for chunk in message.chunks(piece) {
+                hasher.update(chunk);
+            }
+            assert_eq!(hasher.finish(), whole, "pieces of {piece}");
+        }
+        let mut empty = Sha256::new();
+        empty.update(&[]);
+        assert_eq!(empty.finish(), sha256(&[]));
     }
 
     /// Every length where the padding changes shape: the length bytes just fitting

@@ -23,6 +23,7 @@ use pyrographer_core::codec::ingenic_boot::BootRomIdentity;
 use pyrographer_core::codec::rkboot;
 use pyrographer_core::codec::rkfw;
 use pyrographer_core::codec::rockusb::{ResetMode, StorageMedium};
+use pyrographer_core::codec::sha256::{self, Sha256};
 use pyrographer_core::codec::splhdr::Origin;
 use pyrographer_core::codec::wire::{self, Wire};
 use pyrographer_core::console::{self, Seen};
@@ -1154,12 +1155,20 @@ fn cmd_dump(mut args: pico_args::Arguments) -> Run {
     // dump that cannot find its board, or that names a partition the board does
     // not have, would otherwise have destroyed yesterday's image before it ever
     // touched the device. The host's files are guarded as carefully as the board's
-    // flash: an existing file is refused up front unless `--force` says overwrite,
-    // and the file itself is created only once the read is about to run.
-    if !force && std::path::Path::new(&path).exists() {
-        return Err(CliError::Usage(format!(
-            "{path} already exists. Pass --force to overwrite it"
-        )));
+    // flash: an existing file is refused up front unless `--force` says overwrite.
+    //
+    // **Nor is it written to.** The read goes to `<file>.partial` beside it, which
+    // is renamed over `<file>` only once the whole read has landed. A dump that
+    // fails or is stopped leaves `<file>` as it was, even with `--force`, and keeps
+    // what it read under the `.partial` name: from a failing eMMC, the sectors that
+    // did come back can be the only copy there is.
+    let partial = format!("{path}.partial");
+    for existing in [&path, &partial] {
+        if !force && std::path::Path::new(existing).exists() {
+            return Err(CliError::Usage(format!(
+                "{existing} already exists. Pass --force to overwrite it"
+            )));
+        }
     }
 
     let device = choose_target(selector.as_ref())?;
@@ -1209,12 +1218,13 @@ fn cmd_dump(mut args: pico_args::Arguments) -> Run {
         };
 
         // The device answered and the range is resolved, so the read is going to
-        // run: now the file is created. The image seam is async, because the
-        // browser's file APIs are; core ships the adapter that presents a blocking
-        // writer across it, so the CLI hands over a `File` and nothing else changes.
-        let file =
-            File::create(&path).map_err(|e| Error::Io(format!("cannot create {path}: {e}")))?;
-        let mut out = SyncWriter::new(BufWriter::new(file));
+        // run: now the partial file is created. The image seam is async, because
+        // the browser's file APIs are; core ships the adapter that presents a
+        // blocking writer across it, so the CLI hands over a `File` and nothing
+        // else changes. The bytes are hashed on their way to it.
+        let file = File::create(&partial)
+            .map_err(|e| Error::Io(format!("cannot create {partial}: {e}")))?;
+        let mut out = SyncWriter::new(Hashing::new(BufWriter::new(file)));
 
         let outcome = verbs::dump(
             &mut agent,
@@ -1226,20 +1236,72 @@ fn cmd_dump(mut args: pico_args::Arguments) -> Run {
         )
         .await;
 
-        if outcome.is_err() {
-            // The file was created, so a mid-dump failure has left a partial image
-            // on disk. Name it, rather than let a person trust a truncated dump.
-            eprintln!("Warning: {path} holds only a partial dump.");
+        match outcome {
+            // No flush here: `dump` commits the sink before it returns, because a
+            // browser's writable stream holds bytes until it is told not to and a
+            // dump that returned before they landed would report a file that is
+            // not there.
+            Ok(fill) => Ok((fill, out.into_inner().finish())),
+            Err(error) => {
+                // What was read stays under the partial name, and the chosen
+                // name is untouched. Said, so a truncated read is never mistaken
+                // for the dump.
+                eprintln!(
+                    "Warning: the dump did not finish. What was read is in {partial}, and \
+                     {path} was left as it was."
+                );
+                Err(error)
+            }
         }
-        outcome
     })?;
+    let (fill, digest) = fill;
 
-    // No flush here: `dump` commits the sink before it returns, because a
-    // browser's writable stream holds bytes until it is told not to and a dump
-    // that returned before they landed would report a file that is not there.
+    std::fs::rename(&partial, &path)
+        .map_err(|e| Error::Io(format!("cannot rename {partial} to {path}: {e}")))?;
     println!("Wrote {path}");
+    println!("SHA-256:      {}", hex_lower(&digest));
     report_fill(&fill);
     Ok(())
+}
+
+/// A writer that hashes what passes through it with SHA-256.
+///
+/// It lets a dump print the digest of exactly the bytes that landed in its file,
+/// without reading the file back.
+struct Hashing<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W: std::io::Write> Hashing<W> {
+    fn new(inner: W) -> Self {
+        Hashing {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    /// The digest of everything written.
+    fn finish(self) -> [u8; sha256::DIGEST_LEN] {
+        self.hasher.finish()
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for Hashing<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Bytes as lowercase hex with no separator, as `sha256sum` prints a digest.
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What `flash` reads off the command line.
@@ -6140,6 +6202,23 @@ mod tests {
         assert!(
             message.contains("cannot be cloned onto itself"),
             "{message}"
+        );
+    }
+
+    /// The writer a dump goes through hashes exactly the bytes it passes on, and
+    /// prints the digest as `sha256sum` does.
+    #[test]
+    fn a_dump_is_hashed_as_it_is_written() {
+        use std::io::Write as _;
+        let mut out = Hashing::new(Vec::new());
+        out.write_all(b"ab").unwrap();
+        out.write_all(b"c").unwrap();
+        out.flush().unwrap();
+        let digest = out.finish();
+        assert_eq!(
+            hex_lower(&digest),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "FIPS 180-2's one-block vector, 'abc'"
         );
     }
 
