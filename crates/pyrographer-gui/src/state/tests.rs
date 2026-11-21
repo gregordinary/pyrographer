@@ -1185,6 +1185,45 @@ fn the_chosen_reset_mode_reaches_the_wire() {
     }
 }
 
+/// The medium a person chose is the subcode the board is sent, the switch is
+/// confirmed by asking again, and the board stays open with the old medium's
+/// geometry and table dropped.
+#[test]
+fn a_storage_switch_reaches_the_wire_and_drops_the_old_mediums_facts() {
+    let mut session = a_session(
+        [
+            pyrographer_core::testing::scripted_switch_storage(1, 2),
+            pyrographer_core::testing::scripted_storage_medium_of(2, &[0x04, 0, 0, 0]),
+        ]
+        .concat(),
+    );
+    session.target.flash = Some(FlashInfo {
+        size_bytes: 1024,
+        sector_size: 512,
+        chip_id: None,
+    });
+    session.target.table = Table::Absent;
+
+    run(
+        &mut session,
+        Task::SwitchStorage {
+            medium: rockusb::StorageMedium::Sd0,
+        },
+    );
+
+    assert!(
+        matches!(
+            session.last,
+            Some(Ok(Report::StorageSwitched(rockusb::StorageMedium::Sd0)))
+        ),
+        "{:?}",
+        session.last.as_ref().map(|outcome| outcome.as_ref().err())
+    );
+    assert!(session.target.connection.is_idle(), "the board stays open");
+    assert!(session.target.flash.is_none());
+    assert!(matches!(session.target.table, Table::Unknown));
+}
+
 /// A board that is rebooting has gone, and everything it reported describes a board
 /// that is no longer there.
 #[test]

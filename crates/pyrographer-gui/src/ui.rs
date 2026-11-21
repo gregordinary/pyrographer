@@ -20,7 +20,7 @@ use pyrographer_core::agent::FlashInfo;
 use pyrographer_core::block::BlockDevice;
 use pyrographer_core::codec::console as console_codec;
 use pyrographer_core::codec::rkfw;
-use pyrographer_core::codec::rockusb::ResetMode;
+use pyrographer_core::codec::rockusb::{ResetMode, StorageMedium};
 use pyrographer_core::discovery::{DeviceInfo, Mode};
 use pyrographer_core::fill::FillReport;
 use pyrographer_core::partition::{Partition, PartitionTable, TableFormat};
@@ -2733,8 +2733,8 @@ fn verbs_panel(app: &mut App, ui: &mut egui::Ui) {
                 .add_enabled(vendor, egui::Button::new("Storage medium"))
                 .explain_disabled(VENDOR_VERB_ON_A_DISK)
                 .explain(
-                    "The medium that the sector numbers on this screen are offsets into. \
-                     pyrographer reports which medium is active and never switches it.",
+                    "The medium that the sector numbers on this screen are offsets into. The \
+                     Device section below switches it.",
                 )
                 .clicked()
             {
@@ -2796,7 +2796,50 @@ fn verbs_panel(app: &mut App, ui: &mut egui::Ui) {
 /// and the erase no backend can yet be trusted with.
 fn device_controls(app: &mut App, ui: &mut egui::Ui, vendor: bool, can_erase: bool, now: f64) {
     heading(ui, "Device", Level::Part);
-    let column = Column::fit(ui, &["Reset mode"]);
+    let column = Column::fit(ui, &["Reset mode", "Storage"]);
+
+    // A switch writes no flash, and changes what every sector number on this
+    // screen means. The medium is chosen beside the button rather than inside it,
+    // for the reason the reset mode is, and the button names where it points.
+    let target = app.form.switch_to;
+    let mut switch = false;
+    column.field(ui, "Storage", |ui| {
+        let choice = ui
+            .add_enabled_ui(vendor, |ui| {
+                egui::ComboBox::from_id_salt("storage medium")
+                    .selected_text(target.name())
+                    .show_ui(ui, |ui| {
+                        for candidate in StorageMedium::NAMED {
+                            ui.selectable_value(
+                                &mut app.form.switch_to,
+                                candidate,
+                                candidate.name(),
+                            );
+                        }
+                    })
+                    .response
+            })
+            .inner;
+        switch = ui
+            .add_enabled(
+                vendor,
+                egui::Button::new(format!("Switch to {}", target.name())),
+            )
+            .explain_disabled(VENDOR_VERB_ON_A_DISK)
+            .clicked();
+        choice
+    });
+    if switch {
+        app.run(Task::SwitchStorage { medium: target }, now);
+    }
+    column.under(ui, |ui| {
+        prose(
+            ui,
+            "A switch points the loader at another medium and writes no flash. Every sector \
+             number after it names a place on that medium, and a write plan says which.",
+        );
+    });
+    ui.add_space(4.0);
 
     // Reset is a *mode*, not one act: the subcode chooses whether the board comes
     // back, comes back as something the host operating system owns, or does not
@@ -5677,14 +5720,24 @@ fn success(report: &Report, ui: &mut egui::Ui) {
             Some(medium) => {
                 ui.strong(format!("Storage medium: {}", medium.name()));
                 ui.weak(
-                    "Every LBA on this screen is an offset into that medium. pyrographer reports \
-                     which medium is active and never switches it.",
+                    "Every LBA on this screen is an offset into that medium. The Device section \
+                     switches it.",
                 );
             }
             None => {
                 ui.strong("This device addresses no single storage medium.");
             }
         },
+        Report::StorageSwitched(medium) => {
+            ui.strong(format!(
+                "Storage medium: {}, confirmed by the loader.",
+                medium.name()
+            ));
+            ui.weak(
+                "Every LBA on this screen is now an offset into that medium, and a write plan \
+                 says which medium it lands on.",
+            );
+        }
         Report::Reset { mode } => {
             ui.strong(mode.outcome());
         }
@@ -7931,6 +7984,22 @@ mod tests {
             })
             .contains("powering off")
         );
+    }
+
+    /// The storage switch names the medium it points the loader at, and its report
+    /// says the loader confirmed it.
+    #[test]
+    fn the_storage_switch_names_its_medium_and_reports_the_confirmation() {
+        let mut app = an_app();
+        app.form.switch_to = pyrographer_core::codec::rockusb::StorageMedium::Sd0;
+        let words = drawn(|ui| verbs_panel(&mut app, ui));
+        assert!(words.contains("Switch to SD0"), "{words}");
+        assert!(words.contains("writes no flash"), "{words}");
+
+        let words = drawn_report(&Report::StorageSwitched(
+            pyrographer_core::codec::rockusb::StorageMedium::Sd0,
+        ));
+        assert!(words.contains("SD0, confirmed by the loader"), "{words}");
     }
 
     /// The button names the ending it will ask for.

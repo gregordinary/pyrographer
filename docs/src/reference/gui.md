@@ -273,6 +273,7 @@ and shows the answer:
   has no name for. Nothing is gated on it.
 - *Storage medium* names the medium that the sector numbers on this screen are offsets into. On a
   board with more than one medium, the same sector number names more than one place.
+  [Switching the storage medium](#switching-the-storage-medium) changes it.
 
 *Chip version*, *Capability* and *Storage medium* use the vendor protocol. On a disk, they are
 drawn disabled, with the reason.
@@ -291,6 +292,19 @@ or *Reboot into maskrom*.
 
 Any mode other than the plain reboot shows a caution. No board has answered those subcodes. They
 write no flash, but each one leaves the board in a mode the open session cannot drive.
+
+### Switching the storage medium
+
+The **Device** part also holds a *Storage* menu, and a button named for the selected medium, such
+as *Switch to SD0*. The button points the loader at that medium, then asks the loader which medium
+it addresses. The answer is the report, as `storage --switch` prints it in
+[Switching the storage medium](cli/loader.md#switching-the-storage-medium).
+
+The switch writes no flash. It changes what every sector number on the screen means. The window
+therefore drops the flash geometry and the partition table it showed, which were the earlier
+medium's. Ask *Flash info* and *Partitions* again. A write plan names the medium its loader
+addresses, and a plan made before a switch is refused after it. On a disk, the menu and the
+button are drawn disabled, with the reason.
 
 ### Disabled controls
 

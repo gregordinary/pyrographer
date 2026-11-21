@@ -105,6 +105,48 @@ medium. On a board with both an eMMC and a SPI NOR, sector 16384 names two diffe
 `storage` reports the medium and leaves it as it is. Like `chipver` and `capability`, it sends
 nothing that changes the device.
 
+### Switching the storage medium
+
+`storage --switch` points the loader at another medium. Then it asks the loader which medium it
+addresses, and reports that answer:
+
+```sh
+pyrographer storage --switch sd
+```
+
+```text
+Device:       2207:350e (loader)
+Storage:      SD0, confirmed by the loader
+
+Sector numbers now name places on the SD0. A write plan made from here on says so.
+```
+
+The switch writes no flash. It changes what every later sector number means, so every write plan
+names the medium the loader answers with. A write planned before a switch is refused after it,
+because its sectors named places on the earlier medium.
+
+The media are named as `storage` names them, in lowercase with hyphens for spaces, or by index:
+
+| Name | Medium |
+|---|---|
+| `emmc` | eMMC |
+| `sd`, `sd0`, `sd1` | The first or second SD/MMC controller |
+| `nand`, `spi-nor`, `spi-nand` | Raw NAND, SPI NOR or SPI NAND |
+| `mtd-nand`, `mtd-spi-nand`, `mtd-spi-nor` | The same, behind the MTD block layer |
+| `sata`, `pcie`, `ufs`, `ram` | SATA, PCIe, UFS or RAM |
+
+The switch command reports no result of its own, so the answer afterwards is the confirmation. A loader that
+answers with another medium did not switch, and the command fails, naming both:
+
+```text
+error: the loader was asked to address SD0, and answers that it addresses eMMC. The switch did
+not take, and the loader's answer is the medium a write would land on
+```
+
+The command and the media's indices are `[COMMUNITY]`, from rockchiprs and rkdeveloptool's `cs`.
+rkdeveloptool lists `1` for eMMC, `2` for an SD card and `9` for SPI NOR, which is `mtd-spi-nor`
+here. No board has answered a switch from pyrographer.
+
 ## Rebooting and reset modes
 
 `reset` reboots the board:

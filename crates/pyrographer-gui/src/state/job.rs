@@ -115,8 +115,17 @@ pub enum Task {
     /// Every LBA the other verbs take is an offset into one medium. On a board
     /// with more than one medium populated, one sector number names a place on
     /// each. The answer says which medium a sector number refers to. This task
-    /// reports the medium and never switches it.
+    /// reports the medium, and [`SwitchStorage`](Self::SwitchStorage) changes it.
     StorageMedium,
+    /// Point the loader at another storage medium, and confirm the switch by
+    /// asking which medium it addresses afterwards.
+    ///
+    /// It writes no flash. Every sector number after it names a place on the new
+    /// medium, and a plan made before it is refused afterwards.
+    SwitchStorage {
+        /// The medium to point the loader at.
+        medium: StorageMedium,
+    },
     /// End the board's session.
     ///
     /// The board reboots, reboots into mass storage or into maskrom, or powers
@@ -271,6 +280,7 @@ impl Task {
             Task::ChipVersion => "Asking the loader",
             Task::Capability => "Asking what the loader can do",
             Task::StorageMedium => "Asking which medium is addressed",
+            Task::SwitchStorage { .. } => "Switching the storage medium",
             Task::Reset { .. } => "Resetting",
             Task::Dump { .. } => "Reading",
             Task::Verify { .. } => "Verifying",
@@ -328,6 +338,9 @@ pub enum Report {
     /// The medium the backend is currently addressing. `None` from a backend that
     /// addresses no single one.
     StorageMedium(Option<StorageMedium>),
+    /// The loader was switched to another medium, and confirmed it: this is its
+    /// answer afterwards.
+    StorageSwitched(StorageMedium),
     /// The board has taken the reset it was given, and left.
     Reset {
         /// Which ending it was asked for. The mode owns the sentence that describes
@@ -906,6 +919,10 @@ async fn execute<T: Transport>(
         Task::StorageMedium => verbs::storage_medium(target)
             .await
             .map(Report::StorageMedium),
+
+        Task::SwitchStorage { medium } => verbs::switch_storage(target, medium)
+            .await
+            .map(Report::StorageSwitched),
 
         Task::Reset { mode } => verbs::reset(target, mode)
             .await

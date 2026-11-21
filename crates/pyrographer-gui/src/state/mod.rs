@@ -2033,10 +2033,16 @@ impl<T: Transport> Session<T> {
 
             // The loader's account of itself and which medium it addresses are
             // both reports rather than facts the board panel keeps: nothing is
-            // gated on either, and a medium cached across a `switch_storage`
-            // pyrographer does not send would be a stale answer to a question
-            // that only means anything now.
+            // gated on either, and a plan asks the medium again each time.
             Report::Capability(_) | Report::StorageMedium(_) => {}
+
+            // The geometry and the table the panel holds were the old medium's.
+            // Kept, they would describe a medium the sector numbers no longer
+            // name, so they are dropped and asked for again on demand.
+            Report::StorageSwitched(_) => {
+                self.target.flash = None;
+                self.target.table = Table::Unknown;
+            }
 
             // The dry run's answer becomes the screen. It carries the loader's
             // account of itself, so that is worth keeping too -- it is the same

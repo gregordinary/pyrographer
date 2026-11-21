@@ -55,6 +55,13 @@ pub enum Opcode {
     ReadFlashInfo = 0x1a,
     /// `K_FW_GET_CHIP_VER`: ask the loader what SoC it is running on.
     GetChipVer = 0x1b,
+    /// `K_FW_SWITCH_STORAGE`: point the loader at another medium.
+    ///
+    /// The medium's index is the command block's subcode, as a reset's mode is,
+    /// and the command has no data phase. The command reports no result of its
+    /// own, so the switch is confirmed by asking [`GetStorageMedia`](Self::GetStorageMedia)
+    /// afterwards. **\[COMMUNITY\]**, from rockchiprs and rkdeveloptool's `cs`.
+    SwitchStorage = 0x2a,
     /// `K_FW_GET_STORAGE_MEDIA`: ask which medium the loader is addressing.
     GetStorageMedia = 0x2b,
     /// `K_FW_READ_CAPABILITY`: ask the loader what it says it can do.
@@ -73,6 +80,7 @@ impl Opcode {
             Opcode::LbaWrite => "LBA write",
             Opcode::ReadFlashInfo => "read flash info",
             Opcode::GetChipVer => "get chip version",
+            Opcode::SwitchStorage => "switch storage",
             Opcode::GetStorageMedia => "get storage media",
             Opcode::ReadCapability => "read capability",
             Opcode::Reset => "reset",
@@ -96,6 +104,7 @@ impl Opcode {
             | Opcode::ReadFlashId
             | Opcode::ReadFlashInfo
             | Opcode::GetChipVer
+            | Opcode::SwitchStorage
             | Opcode::GetStorageMedia
             | Opcode::ReadCapability
             | Opcode::Reset => 6,
@@ -463,6 +472,85 @@ pub enum StorageMedium {
 }
 
 impl StorageMedium {
+    /// Every named medium, in index order.
+    pub const NAMED: [StorageMedium; 13] = [
+        StorageMedium::Nand,
+        StorageMedium::Emmc,
+        StorageMedium::Sd0,
+        StorageMedium::Sd1,
+        StorageMedium::SpiNor,
+        StorageMedium::SpiNand,
+        StorageMedium::Ram,
+        StorageMedium::MtdBlkNand,
+        StorageMedium::MtdBlkSpiNand,
+        StorageMedium::MtdBlkSpiNor,
+        StorageMedium::Sata,
+        StorageMedium::Pcie,
+        StorageMedium::Ufs,
+    ];
+
+    /// The `BOOT_TYPE_*` bit position, which is what [`Opcode::SwitchStorage`]
+    /// carries as its subcode.
+    pub fn index(self) -> u8 {
+        match self {
+            StorageMedium::Nand => 0,
+            StorageMedium::Emmc => 1,
+            StorageMedium::Sd0 => 2,
+            StorageMedium::Sd1 => 3,
+            StorageMedium::SpiNor => 4,
+            StorageMedium::SpiNand => 5,
+            StorageMedium::Ram => 6,
+            StorageMedium::MtdBlkNand => 7,
+            StorageMedium::MtdBlkSpiNand => 8,
+            StorageMedium::MtdBlkSpiNor => 9,
+            StorageMedium::Sata => 10,
+            StorageMedium::Pcie => 11,
+            StorageMedium::Ufs => 12,
+            StorageMedium::Unknown(index) => index,
+        }
+    }
+
+    /// The medium's name as a command line spells it: `emmc`, `sd0`,
+    /// `mtd-spi-nor`.
+    pub fn slug(self) -> &'static str {
+        match self {
+            StorageMedium::Nand => "nand",
+            StorageMedium::Emmc => "emmc",
+            StorageMedium::Sd0 => "sd0",
+            StorageMedium::Sd1 => "sd1",
+            StorageMedium::SpiNor => "spi-nor",
+            StorageMedium::SpiNand => "spi-nand",
+            StorageMedium::Ram => "ram",
+            StorageMedium::MtdBlkNand => "mtd-nand",
+            StorageMedium::MtdBlkSpiNand => "mtd-spi-nand",
+            StorageMedium::MtdBlkSpiNor => "mtd-spi-nor",
+            StorageMedium::Sata => "sata",
+            StorageMedium::Pcie => "pcie",
+            StorageMedium::Ufs => "ufs",
+            StorageMedium::Unknown(_) => "unrecognized",
+        }
+    }
+
+    /// Look a medium up by its [`slug`](Self::slug), case-insensitively, or by its
+    /// index as a decimal number.
+    ///
+    /// `sd` names [`Sd0`](Self::Sd0), the first SD/MMC controller. A board's SD
+    /// slot is usually there. rkdeveloptool's `cs` lists `2` for an SD card and `9`
+    /// for SPI NOR, which are [`Sd0`](Self::Sd0) and
+    /// [`MtdBlkSpiNor`](Self::MtdBlkSpiNor). **\[COMMUNITY\]**
+    pub fn parse(name: &str) -> Option<StorageMedium> {
+        let name = name.trim().to_ascii_lowercase();
+        if let Ok(index) = name.parse::<u8>() {
+            return Some(StorageMedium::from_index(index));
+        }
+        if name == "sd" {
+            return Some(StorageMedium::Sd0);
+        }
+        StorageMedium::NAMED
+            .into_iter()
+            .find(|medium| medium.slug() == name)
+    }
+
     /// The medium for a `BOOT_TYPE_*` bit position.
     pub fn from_index(index: u8) -> Self {
         match index {
@@ -913,6 +1001,32 @@ mod tests {
         // Past the table, and still an answer rather than a failure.
         assert_eq!(at(13), StorageMedium::Unknown(13));
         assert_eq!(at(31), StorageMedium::Unknown(31));
+    }
+
+    /// Every named medium's index is the bit position the question answers with,
+    /// so a switch to a medium and the answer naming it agree.
+    #[test]
+    fn a_mediums_index_is_the_bit_position_it_is_read_from() {
+        for medium in StorageMedium::NAMED {
+            assert_eq!(StorageMedium::from_index(medium.index()), medium);
+            assert_eq!(StorageMedium::parse(medium.slug()), Some(medium));
+        }
+        assert_eq!(StorageMedium::Unknown(20).index(), 20);
+        assert_eq!(StorageMedium::parse("SD"), Some(StorageMedium::Sd0));
+        assert_eq!(StorageMedium::parse("9"), Some(StorageMedium::MtdBlkSpiNor));
+        assert_eq!(StorageMedium::parse("floppy"), None);
+    }
+
+    /// The switch command carries the medium's index as its subcode, and nothing
+    /// else: no address, no length, no data phase.
+    #[test]
+    fn a_switch_storage_command_block_carries_the_index_as_its_subcode() {
+        let cdb = build_cdb_with_subcode(Opcode::SwitchStorage, StorageMedium::Sd0.index(), 0, 0);
+        let mut expected = [0u8; CDB_LEN];
+        expected[0] = 0x2a;
+        expected[1] = 0x02;
+        assert_eq!(cdb, expected);
+        assert_eq!(Opcode::SwitchStorage.cdb_len(), 6);
     }
 
     #[test]

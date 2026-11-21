@@ -68,7 +68,9 @@ COMMANDS:
     chipver                       Ask the loader which SoC it is running on, or
                                   an Ingenic boot ROM which chip it is
     capability                    Ask the loader what it says it can do
-    storage                       Ask which storage medium the loader is addressing
+    storage                       Ask which storage medium the loader is addressing,
+                                  or with --switch <medium>, point it at another
+                                  (see STORAGE OPTIONS)
     partitions                    Print the device's partition table
     dump <lba> <sectors> <file>   Read sectors from the device into a file
                                   (refuses to overwrite <file> without --force)
@@ -229,6 +231,17 @@ RESET OPTIONS (reset):
                                             [COMMUNITY]
                                   The three tagged modes are the reference tools'
                                   subcodes, untried on a board. None writes flash.
+
+STORAGE OPTIONS (storage):
+    --switch <medium>             Point the loader at another medium, then ask it
+                                  which medium it addresses and report the answer.
+                                  It writes no flash. Every sector number after it
+                                  names a place on the new medium, and a write plan
+                                  says which. The media are emmc, sd (sd0), sd1,
+                                  nand, spi-nor, spi-nand, mtd-nand, mtd-spi-nand,
+                                  mtd-spi-nor, sata, pcie, ufs and ram, or an index.
+                                  rkdeveloptool's `cs` uses 1 for eMMC, 2 for an SD
+                                  card and 9 for SPI NOR (mtd-spi-nor). [COMMUNITY]
 
 AUTHOR OPTIONS (author-param, author-gpt):
     --medium emmc|nand            author-param only: where the parameter copies go,
@@ -1023,11 +1036,39 @@ fn cmd_capability(mut args: pico_args::Arguments) -> Run {
 /// addresses. Nothing here writes or switches the medium. pyrographer reports
 /// which medium is live and does not change it.
 fn cmd_storage(mut args: pico_args::Arguments) -> Run {
+    // Parsed before a device is chosen, so a name that is not a medium is a usage
+    // problem and nothing is opened.
+    let switch = match args.opt_value_from_str::<_, String>("--switch") {
+        Ok(Some(name)) => Some(StorageMedium::parse(&name).ok_or_else(|| {
+            CliError::Usage(format!(
+                "--switch: '{name}' is not a storage medium. Name one of emmc, sd, sd1, nand, \
+                 spi-nor, spi-nand, mtd-nand, mtd-spi-nand, mtd-spi-nor, sata, pcie, ufs, ram, or \
+                 give its index"
+            ))
+        })?),
+        Ok(None) => None,
+        Err(e) => return Err(CliError::Usage(format!("--switch names a medium: {e}"))),
+    };
     let device = choose_target(device_option(&mut args)?.as_ref())?;
     device.usb("storage")?;
     no_more(args)?;
 
     print!("{}", device.describe());
+
+    if let Some(medium) = switch {
+        let answered = pollster::block_on(async {
+            let mut agent = device.open().await?;
+            verbs::switch_storage(&mut agent, medium).await
+        })?;
+        println!(
+            "Storage:      {}, confirmed by the loader\n\n\
+             Sector numbers now name places on the {}. A write plan made from here on says \
+             so.",
+            answered.name(),
+            answered.name()
+        );
+        return Ok(());
+    }
 
     let medium = pollster::block_on(async {
         let mut agent = device.open().await?;

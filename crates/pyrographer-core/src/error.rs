@@ -134,6 +134,32 @@ pub enum Error {
         window_bytes: u64,
     },
 
+    /// A loader asked to switch its storage medium did not confirm the switch.
+    ///
+    /// The switch command reports no result of its own. A switch is confirmed by
+    /// asking the loader which medium it addresses afterwards, and this is the
+    /// answer that did not confirm it. The agent stays in step with the device.
+    StorageNotSwitched {
+        /// The medium the loader was asked to address.
+        asked: crate::codec::rockusb::StorageMedium,
+        /// What it answered afterwards, or `None` where it refused the question.
+        answered: Option<crate::codec::rockusb::StorageMedium>,
+    },
+
+    /// The loader's storage medium changed after the write was planned.
+    ///
+    /// Every sector number in a plan names a place on the medium the loader
+    /// addressed when the plan was made. A switch since then points the same
+    /// numbers at another medium. The write is refused before anything is
+    /// written. Planning it again aims it at the medium the loader addresses now.
+    MediumChanged {
+        /// The medium the plan was made against.
+        planned: crate::codec::rockusb::StorageMedium,
+        /// The medium the loader last confirmed, or `None` where a switch was sent
+        /// and nothing has confirmed where it left the loader.
+        now: Option<crate::codec::rockusb::StorageMedium>,
+    },
+
     /// Reading the flash back returned one repeated byte where the image differs.
     ///
     /// It is [`VerifyMismatch`](Error::VerifyMismatch) with the shape of a silent
@@ -621,6 +647,40 @@ impl fmt::Display for Error {
                  the difference was found after the region was written. The region does not hold \
                  the image and must be written again"
             ),
+            Error::StorageNotSwitched {
+                asked,
+                answered: Some(answered),
+            } => write!(
+                f,
+                "the loader was asked to address {}, and answers that it addresses {}. The \
+                 switch did not take, and the loader's answer is the medium a write would land \
+                 on",
+                asked.name(),
+                answered.name()
+            ),
+            Error::StorageNotSwitched {
+                asked,
+                answered: None,
+            } => write!(
+                f,
+                "the loader was asked to address {}, and refused the question that confirms a \
+                 switch, so which medium it addresses is unknown",
+                asked.name()
+            ),
+            Error::MediumChanged { planned, now } => {
+                let now = match now {
+                    Some(now) => format!("has since been switched to {}", now.name()),
+                    None => "has since been sent a switch that nothing confirmed".to_string(),
+                };
+                write!(
+                    f,
+                    "the plan was made while the loader addressed {}, and the loader {now}. \
+                     Every sector number in the plan names a place on {}, so the write is \
+                     refused. Plan it again to aim it at the medium the loader addresses now",
+                    planned.name(),
+                    planned.name()
+                )
+            }
             Error::ConstantReadBack {
                 offset,
                 byte,

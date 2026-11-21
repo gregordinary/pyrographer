@@ -51,6 +51,9 @@ fill. A ROCK 4D's SD card does the same through that loader, and its writes ther
 [The 32 MiB read wall](../boards/rk3576.md#the-32-mib-read-wall) says how to read and write the
 rest. The NanoPi R6S reads to the last sector of its eMMC.
 
+`storage --switch` has not run on a board. Its command is `[COMMUNITY]`, from rockchiprs and
+rkdeveloptool.
+
 ## Android
 
 No phone has answered yet. Every Android command is `[UNVERIFIED]`, and pinned against a scripted

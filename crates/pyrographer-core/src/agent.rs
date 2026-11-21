@@ -408,6 +408,27 @@ pub struct RockusbAgent<T: Transport> {
     /// ends any other way, it stays set and the agent is finished. See
     /// [`command`](Self::command).
     desynchronized: bool,
+    /// What the loader last said about which medium it addresses, as
+    /// [`KnownMedium`] describes.
+    medium: KnownMedium,
+}
+
+/// What an agent last learned about which storage medium its loader addresses.
+///
+/// A plan records the loader's answer, and every sector number in it names a
+/// place on that medium. A switch after the plan points the same numbers at
+/// another medium. The agent therefore keeps the last answer it was given, and a
+/// write compares it with the plan's, through the same refusal a front-end asks.
+/// No question goes to the device for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KnownMedium {
+    /// The loader has not been asked, or the backend addresses no single medium.
+    #[default]
+    NotAsked,
+    /// The loader's last answer.
+    Known(rockusb::StorageMedium),
+    /// A switch was sent, and no answer has confirmed where it left the loader.
+    Unconfirmed,
 }
 
 impl<T: Transport> RockusbAgent<T> {
@@ -417,6 +438,7 @@ impl<T: Transport> RockusbAgent<T> {
             transport,
             tag: 0,
             desynchronized: false,
+            medium: KnownMedium::NotAsked,
         }
     }
 
@@ -759,7 +781,23 @@ impl<T: Transport> RockusbAgent<T> {
                 DataPhase::In(rockusb::STORAGE_MEDIA_LEN),
             )
             .await?;
-        rockusb::parse_storage_media(&payload)
+        let medium = rockusb::parse_storage_media(&payload)?;
+        self.medium = KnownMedium::Known(medium);
+        Ok(medium)
+    }
+
+    /// Point the loader at `medium`.
+    ///
+    /// The command reports no result of its own, so the agent marks the medium
+    /// [`Unconfirmed`](KnownMedium::Unconfirmed) before it goes out, and only a later
+    /// answer to [`storage_medium`](Self::storage_medium) confirms where the loader
+    /// is. A command the loader fails leaves the mark too: the agent does not
+    /// guess that a refused switch changed nothing.
+    async fn switch_storage(&mut self, medium: rockusb::StorageMedium) -> Result<()> {
+        self.medium = KnownMedium::Unconfirmed;
+        self.command_with_subcode(Opcode::SwitchStorage, medium.index(), 0, 0, DataPhase::None)
+            .await
+            .map(|_| ())
     }
 
     /// Fill `buf` with sectors starting at `lba`, splitting the request into
@@ -1930,6 +1968,38 @@ impl<T: Transport> FlashAgent<T> {
             // The medium is the device, and the operating system has already
             // named it. There is no second one to be pointed at.
             FlashAgent::Block(_) => Ok(None),
+        }
+    }
+
+    /// Point the backend at another storage medium, and send nothing to confirm it.
+    ///
+    /// Only a rockusb loader has a medium to switch. The command reports no
+    /// result, so a caller confirms the switch by asking
+    /// [`storage_medium`](Self::storage_medium), as
+    /// [`verbs::switch_storage`](crate::verbs::switch_storage) does. A DFU board's
+    /// regions are named by its own U-Boot, and a block device is the medium, so
+    /// both refuse with [`Error::NotImplemented`].
+    pub async fn switch_storage(&mut self, medium: rockusb::StorageMedium) -> Result<()> {
+        match self {
+            FlashAgent::Rockusb(agent) => agent.switch_storage(medium).await,
+            FlashAgent::Dfu(_) => Err(Error::NotImplemented(
+                "a DFU board has no storage medium to switch: its regions are its alt-settings, \
+                 each named by the board's own U-Boot",
+            )),
+            FlashAgent::Block(_) => Err(Error::NotImplemented(
+                "a block device has no storage medium to switch: the device is the medium",
+            )),
+        }
+    }
+
+    /// What the agent last learned about which medium its loader addresses.
+    ///
+    /// It asks the device nothing. A write compares it with the medium its plan
+    /// recorded, as [`KnownMedium`] describes.
+    pub fn known_medium(&self) -> KnownMedium {
+        match self {
+            FlashAgent::Rockusb(agent) => agent.medium,
+            FlashAgent::Dfu(_) | FlashAgent::Block(_) => KnownMedium::NotAsked,
         }
     }
 

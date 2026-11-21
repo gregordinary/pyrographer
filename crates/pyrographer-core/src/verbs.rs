@@ -70,7 +70,7 @@
 //! [`ConfirmedSegmentedWrite`], and [`segmented_refusal`] answers for it. Both write
 //! through the same write-then-read-back loop as [`flash`].
 
-use crate::agent::{AddressCeiling, FlashAgent, FlashInfo, ReadBack};
+use crate::agent::{AddressCeiling, FlashAgent, FlashInfo, KnownMedium, ReadBack};
 use crate::bootstrap;
 use crate::bootstrap::ingenic::IngenicLoader;
 use crate::codec::contents::{self, Contents, Format};
@@ -183,6 +183,57 @@ pub async fn storage_medium<T: Transport>(
     agent: &mut FlashAgent<T>,
 ) -> Result<Option<rockusb::StorageMedium>> {
     agent.storage_medium().await
+}
+
+/// Point the loader at another storage medium, and confirm the switch.
+///
+/// rockusb addresses one medium at a time, and the loader chooses which when it
+/// starts. On a board with an eMMC and an SD card, or a SPI NOR and an eMMC, this
+/// is how the other one is reached. `K_FW_SWITCH_STORAGE` reports no result of its
+/// own. The loader is therefore asked which medium it addresses afterwards, and
+/// that answer is returned.
+///
+/// rockchiprs sends the command the same way, and rkdeveloptool's `cs` lists `1`
+/// for eMMC, `2` for an SD card and `9` for SPI NOR. On a ROCK 4D, `cs 2` aimed
+/// rkbin's RK3576 loader at the board's SD card, and a write through it booted
+/// **\[COMMUNITY\]**.
+///
+/// It writes no flash. It changes what every later sector number means. A plan
+/// made before it is refused afterwards with [`Error::MediumChanged`]. A plan made
+/// after it says which medium it is on.
+///
+/// An answer naming another medium is [`Error::StorageNotSwitched`] with that
+/// medium. A loader that refuses the confirming question is the same error with
+/// none. A DFU board and a block device have no medium to switch, and return
+/// [`Error::NotImplemented`].
+pub async fn switch_storage<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    medium: rockusb::StorageMedium,
+) -> Result<rockusb::StorageMedium> {
+    agent.switch_storage(medium).await?;
+    let answered = match agent.storage_medium().await {
+        Ok(Some(answered)) => answered,
+        Ok(None) => {
+            return Err(Error::StorageNotSwitched {
+                asked: medium,
+                answered: None,
+            });
+        }
+        Err(_) if !agent.is_desynchronized() => {
+            return Err(Error::StorageNotSwitched {
+                asked: medium,
+                answered: None,
+            });
+        }
+        Err(error) => return Err(error),
+    };
+    if answered != medium {
+        return Err(Error::StorageNotSwitched {
+            asked: medium,
+            answered: Some(answered),
+        });
+    }
+    Ok(answered)
 }
 
 /// Bring a maskrom board to loader mode by uploading `loader` into it.
@@ -1603,24 +1654,52 @@ fn table_without_raw_lba<T: Transport>(agent: &FlashAgent<T>) -> Result<()> {
 /// The USB descriptors cannot answer this question. A product ID names a family,
 /// the family list is not exhaustive, and the bcdUSB flag can misreport the mode.
 ///
-/// Once the loader matches, it asks whether the range reaches the sector where
-/// that SoC's rockusb reads stop being served. [`Soc::read_limit`] gives that
-/// sector, and [`Error::ReadLimit`] answers. A write there would land, and its
-/// read-back could not confirm it.
+/// Once the loader matches, it asks two more things. Whether the loader still
+/// addresses the medium the plan was made against, which [`Error::MediumChanged`]
+/// answers. And whether the range reaches the sector where that SoC's rockusb
+/// reads stop being served, which [`Soc::read_limit`] gives and
+/// [`Error::ReadLimit`] answers. A write there would land, and its read-back could
+/// not confirm it.
 ///
 /// [`flash`] and [`clone`] enforce this answer through the same function. The
 /// refusal a front-end shows a person and the refusal the write makes therefore
 /// cannot differ. `None` means the write would go ahead.
 pub fn plan_refusal<T: Transport>(agent: &FlashAgent<T>, plan: &WritePlan) -> Option<Error> {
-    loader_refusal(agent, plan.soc, &plan.chip_version).or_else(|| {
-        read_limit_refusal(
-            &plan.chip_version,
-            "this write",
-            plan.lba,
-            plan.sectors,
-            false,
-        )
-    })
+    loader_refusal(agent, plan.soc, &plan.chip_version)
+        .or_else(|| medium_refusal(agent, &plan.medium))
+        .or_else(|| {
+            read_limit_refusal(
+                &plan.chip_version,
+                "this write",
+                plan.lba,
+                plan.sectors,
+                false,
+            )
+        })
+}
+
+/// Why the loader's medium no longer matches the one a plan was made against, or
+/// `None`.
+///
+/// A plan records the loader's answer to which medium it addresses, and every
+/// sector number in the plan is a sector of that medium. The agent keeps the last
+/// answer it was given, as [`KnownMedium`] describes. A plan that recorded one
+/// medium, over an agent whose loader has since been switched to another, or sent
+/// a switch nothing confirmed, is refused with [`Error::MediumChanged`]. A plan
+/// whose loader did not report its medium has nothing to compare, and passes. It
+/// asks the device nothing.
+fn medium_refusal<T: Transport>(agent: &FlashAgent<T>, planned: &MediumAnswer) -> Option<Error> {
+    let MediumAnswer::Answered(planned) = *planned else {
+        return None;
+    };
+    match agent.known_medium() {
+        KnownMedium::Known(now) if now != planned => Some(Error::MediumChanged {
+            planned,
+            now: Some(now),
+        }),
+        KnownMedium::Unconfirmed => Some(Error::MediumChanged { planned, now: None }),
+        KnownMedium::Known(_) | KnownMedium::NotAsked => None,
+    }
 }
 
 /// Why a range reaches the sector where the answering loader's reads stop being
@@ -2493,6 +2572,12 @@ pub async fn clone<S: Transport, D: Transport>(
     if let Some(refusal) = clone_refusal(dst, plan) {
         return Err(refusal);
     }
+    // The source's medium, which no front-end can reach between the plan and the
+    // confirmation, because a plan screen holds both boards until it is answered.
+    // A switch made through the library in between would copy another medium.
+    if let Some(refusal) = medium_refusal(src, &plan.source_medium) {
+        return Err(refusal);
+    }
     reverify_loader(dst, &plan.destination).await?;
 
     let dest = &plan.destination;
@@ -2777,18 +2862,20 @@ pub fn segmented_refusal<T: Transport>(
     agent: &FlashAgent<T>,
     plan: &SegmentedPlan,
 ) -> Option<Error> {
-    loader_refusal(agent, plan.soc, &plan.chip_version).or_else(|| {
-        let sector_size = u64::from(plan.flash.sector_size.max(1));
-        plan.segments.iter().find_map(|segment| {
-            read_limit_refusal(
-                &plan.chip_version,
-                &segment.what,
-                segment.lba,
-                (segment.bytes.len() as u64).div_ceil(sector_size),
-                false,
-            )
+    loader_refusal(agent, plan.soc, &plan.chip_version)
+        .or_else(|| medium_refusal(agent, &plan.medium))
+        .or_else(|| {
+            let sector_size = u64::from(plan.flash.sector_size.max(1));
+            plan.segments.iter().find_map(|segment| {
+                read_limit_refusal(
+                    &plan.chip_version,
+                    &segment.what,
+                    segment.lba,
+                    (segment.bytes.len() as u64).div_ceil(sector_size),
+                    false,
+                )
+            })
         })
-    })
 }
 
 /// Plan a repair of the device's Rockchip parameter table: the dry run.
@@ -3808,6 +3895,9 @@ pub async fn plan_write_id_block<T: Transport>(
 /// person is shown and the refusal the write makes cannot differ.
 pub fn firmware_refusal<T: Transport>(agent: &FlashAgent<T>, plan: &FirmwarePlan) -> Option<Error> {
     if let Some(refusal) = loader_refusal(agent, plan.soc, &plan.chip_version) {
+        return Some(refusal);
+    }
+    if let Some(refusal) = medium_refusal(agent, &plan.medium) {
         return Some(refusal);
     }
     if let Some(refusal) = plan.runs.iter().find_map(|run| {
@@ -7190,6 +7280,135 @@ mod tests {
         let said = plan.describe_fit().expect("sentences").join(" ");
         assert!(said.contains("covers the FIT's `nvdata` image"), "{said}");
         assert!(said.contains("replaced"), "{said}");
+    }
+
+    // ---- Switching the loader's storage medium ----
+
+    /// A switch sends the medium's index as the command's subcode, then asks which
+    /// medium the loader addresses, and returns the answer that confirms it.
+    #[test]
+    fn a_switch_of_storage_is_confirmed_by_asking_again() {
+        let steps = [
+            crate::testing::scripted_switch_storage(1, 2),
+            crate::testing::scripted_storage_medium_of(2, &[0x04, 0, 0, 0]),
+        ]
+        .concat();
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+
+        let answered = pollster::block_on(switch_storage(&mut agent, rockusb::StorageMedium::Sd0))
+            .expect("the loader confirms the SD card");
+        assert_eq!(answered, rockusb::StorageMedium::Sd0);
+        assert_eq!(
+            agent.known_medium(),
+            KnownMedium::Known(rockusb::StorageMedium::Sd0)
+        );
+
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// A loader that answers with another medium after the switch has not switched,
+    /// and the error names both. One that refuses the question leaves the medium
+    /// unknown, and the error says so.
+    #[test]
+    fn a_switch_the_loader_does_not_confirm_is_an_error_naming_the_answer() {
+        let steps = [
+            crate::testing::scripted_switch_storage(1, 2),
+            scripted_storage_medium(2), // still eMMC
+        ]
+        .concat();
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+        let error = pollster::block_on(switch_storage(&mut agent, rockusb::StorageMedium::Sd0))
+            .expect_err("the loader still addresses its eMMC");
+        assert!(
+            matches!(
+                error,
+                Error::StorageNotSwitched {
+                    asked: rockusb::StorageMedium::Sd0,
+                    answered: Some(rockusb::StorageMedium::Emmc),
+                }
+            ),
+            "{error:?}"
+        );
+
+        let steps = [
+            crate::testing::scripted_switch_storage(1, 2),
+            crate::testing::scripted_storage_medium_refused(2),
+        ]
+        .concat();
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+        let error = pollster::block_on(switch_storage(&mut agent, rockusb::StorageMedium::Sd0))
+            .expect_err("nothing confirms the switch");
+        assert!(
+            matches!(error, Error::StorageNotSwitched { answered: None, .. }),
+            "{error:?}"
+        );
+        assert_eq!(agent.known_medium(), KnownMedium::Unconfirmed);
+        assert!(error.to_string().contains("unknown"));
+    }
+
+    /// A plan made against one medium is refused once the loader is switched to
+    /// another, by the refusal a front-end asks and by the write itself. A plan
+    /// made after the switch names the new medium and passes.
+    #[test]
+    fn a_plan_made_before_a_switch_is_refused_after_it() {
+        let mut steps = scripted_plan(1); // the medium: eMMC
+        steps.extend(crate::testing::scripted_switch_storage(15, 2));
+        steps.extend(crate::testing::scripted_storage_medium_of(
+            16,
+            &[0x04, 0, 0, 0],
+        ));
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+        let soc = Soc::parse("rk3576").expect("pinned");
+
+        let plan = pollster::block_on(plan_write(&mut agent, 64, 512, Some(soc))).expect("a plan");
+        assert_eq!(
+            plan.medium,
+            MediumAnswer::Answered(rockusb::StorageMedium::Emmc)
+        );
+        assert!(plan_refusal(&agent, &plan).is_none());
+
+        pollster::block_on(switch_storage(&mut agent, rockusb::StorageMedium::Sd0))
+            .expect("switched");
+        let refused = plan_refusal(&agent, &plan).expect("the plan's sectors were the eMMC's");
+        assert!(
+            matches!(
+                refused,
+                Error::MediumChanged {
+                    planned: rockusb::StorageMedium::Emmc,
+                    now: Some(rockusb::StorageMedium::Sd0),
+                }
+            ),
+            "{refused:?}"
+        );
+
+        let image = vec![0x5a; 512];
+        let error = pollster::block_on(flash(
+            &mut agent,
+            plan.confirm(),
+            &mut SyncReader::new(image.as_slice()),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("refused before anything is written");
+        assert!(matches!(error, Error::MediumChanged { .. }), "{error:?}");
+
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// A DFU board and a block device have no medium to switch.
+    #[test]
+    fn a_dfu_board_has_no_medium_to_switch() {
+        let mut agent = dfu_board(1, 0, Vec::new());
+        let error = pollster::block_on(switch_storage(&mut agent, rockusb::StorageMedium::Sd0))
+            .expect_err("nothing to switch");
+        assert!(matches!(error, Error::NotImplemented(_)), "{error:?}");
+        assert_eq!(agent.known_medium(), KnownMedium::NotAsked);
     }
 
     // ---- The read limit, and a read-back of constant fill ----

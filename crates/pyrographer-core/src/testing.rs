@@ -571,6 +571,16 @@ pub fn scripted_storage_medium_of(tag: u32, reply: &[u8]) -> Vec<Step> {
     ]
 }
 
+/// A switch of the loader's storage medium to `index`, which the loader accepts.
+///
+/// The index is the command block's subcode, and the command has no data phase.
+pub fn scripted_switch_storage(tag: u32, index: u8) -> Vec<Step> {
+    vec![
+        cbw_with_subcode(tag, 0, Direction::Out, Opcode::SwitchStorage, index, 0, 0),
+        csw_passed(tag),
+    ]
+}
+
 /// The same question, refused by the loader with a failed status. The agent stays
 /// in step, and the plan goes ahead without the answer.
 pub fn scripted_storage_medium_refused(tag: u32) -> Vec<Step> {

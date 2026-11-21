@@ -322,10 +322,10 @@ The first and third refusals come after the plan and before the question. The pl
 in full, and its `named SoC` line carries the gate's verdict. pyrographer does not ask you to
 confirm a write it will refuse.
 
-### After the loader matches
+### Refusals after the loader matches
 
-Once the loader matches, the plan meets one more refusal, at the same point. It refuses a range
-that reaches the sector where the loader's reads stop being served. Every RK3576 loader
+Once the loader matches, the plan meets two more refusals, at the same point. The first is a
+range that reaches the sector where the loader's reads stop being served. Every RK3576 loader
 measured answers reads at and past sector 65536 with fill, so nothing written there can be read
 back:
 
@@ -350,6 +350,11 @@ U-Boot guide in the book walks through it.
 The limit is keyed on the loader's reply, and only RK3576 loaders carry one, as
 [The 32 MiB read wall](../../boards/rk3576.md#the-32-mib-read-wall) records. The table writes
 and `flash-firmware` refuse a run that reaches it the same way, naming the run.
+
+The second is a plan made against one storage medium, after the loader has been switched to
+another, as [Switching the storage medium](loader.md#switching-the-storage-medium) describes.
+Its sector numbers named places on the earlier medium, so the write is refused. Plan it again to
+aim it at the medium the loader addresses now.
 
 ## Verifying flash against an image
 

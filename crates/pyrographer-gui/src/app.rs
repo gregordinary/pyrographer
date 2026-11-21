@@ -16,7 +16,7 @@ use pyrographer_core::agent::FlashAgent;
 use pyrographer_core::block::BlockDevice;
 use pyrographer_core::bootstrap::mediatek;
 use pyrographer_core::codec::rkboot::LoaderImage;
-use pyrographer_core::codec::rockusb::ResetMode;
+use pyrographer_core::codec::rockusb::{ResetMode, StorageMedium};
 use pyrographer_core::partition::TableFormat;
 use pyrographer_core::soc::Soc;
 use pyrographer_core::verbs::ParamMedium;
@@ -179,6 +179,11 @@ pub struct Form {
     /// list of the four modes. There is no text to parse, and no way to name a mode
     /// that does not exist.
     pub reset_mode: ResetMode,
+    /// Which medium a storage switch points the loader at.
+    ///
+    /// It is chosen from the media the loader's own table names, so there is no
+    /// text to parse.
+    pub switch_to: StorageMedium,
 }
 
 impl Default for Form {
@@ -190,6 +195,7 @@ impl Default for Form {
             sectors: String::new(),
             soc: String::new(),
             reset_mode: ResetMode::default(),
+            switch_to: StorageMedium::Emmc,
         }
     }
 }
