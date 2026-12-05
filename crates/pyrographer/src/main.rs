@@ -459,6 +459,10 @@ TFTP OPTIONS (a board's network port):
     --name <name>                 For receive: the name the board writes. Only
                                   that name is taken.
     --force                       For receive: overwrite the output file
+    --crc32 <hex>                 For receive: the CRC-32 the file must have, such
+                                  as the one U-Boot's crc32 printed for the range
+                                  it sends
+    --sha256 <hex>                For receive: the SHA-256 the file must have
     --yes                         For push with no console, and serve: confirm
                                   without asking
     --dry-run                     For push with no console, and serve: print the
@@ -472,7 +476,9 @@ TFTP OPTIONS (a board's network port):
 
     serve answers only its one name, refuses every other request, and prints
     each name a board asks for. It ends after one complete transfer. receive
-    takes the first write of its name.
+    takes the first write of its name. It writes <file>.partial and renames it
+    to <file> only once the transfer ended whole and agrees with any --crc32 or
+    --sha256. A file that disagrees stays under the .partial name.
 
     serve and receive listen on port 69. On Linux that needs root, or this
     capability on the program, granted again after each install:

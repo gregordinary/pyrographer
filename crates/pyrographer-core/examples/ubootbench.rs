@@ -262,6 +262,10 @@ const PAYLOAD: &str = "payload.bin";
 /// ends on a short block.
 const PAYLOAD_LEN: usize = 3 * 1024 * 1024 + 4321;
 
+/// How much RAM pass 10b uploads: more than 65536 blocks of the 1468 bytes
+/// `tftpput` asks for, so the block number wraps from 65535 to 0 partway through.
+const WRAP_LEN: u64 = 0x600_0000;
+
 /// Where pass 9b writes what it captures.
 const CAPTURED: &str = "captured.bin";
 
@@ -481,6 +485,67 @@ fn tftp_passes(args: &Args, bench: &mut Bench) -> Result<(), String> {
         received.stdout.contains(&format!("CRC-32 is {sum}")),
         line_with(&received.stdout, "CRC-32"),
     );
+    bench.record(
+        "and the file lands under its own name, with no partial file left",
+        !args.files.join("uploaded.bin.partial").exists(),
+        "uploaded.bin.partial is gone",
+    );
+
+    println!();
+    println!("== pass 10b: an upload long enough to wrap the block number ==");
+    let range = format!("0x40400000 {WRAP_LEN:x}");
+    let asked = cli(
+        args,
+        &board.pty,
+        &["uboot", "--cmd", &format!("crc32 {range}")],
+    )?;
+    let Some(board_sum) = asked
+        .stdout
+        .split("==> ")
+        .nth(1)
+        .map(|rest| rest.chars().take(8).collect::<String>())
+    else {
+        return Err(format!(
+            "crc32 {range} printed no checksum: {}",
+            asked.stdout
+        ));
+    };
+    let _ = std::fs::remove_file(args.files.join("big.bin"));
+    let mut receiving = Running::plain(
+        args,
+        &[
+            "tftp", "receive", "big.bin", "--name", "big.bin", "--bind", HOST_IP, "--crc32",
+            &board_sum,
+        ],
+    )?;
+    if !wait_for_udp_port(69) {
+        receiving.stop();
+        return Err("tftp receive never bound port 69".to_string());
+    }
+    let put = cli(
+        args,
+        &board.pty,
+        &["uboot", "--cmd", &format!("tftpput {range} big.bin")],
+    )?;
+    let received = receiving.finish()?;
+    let landed = std::fs::metadata(args.files.join("big.bin")).map_or(0, |m| m.len());
+    bench.record(
+        "tftp receive takes an upload of more than 65536 blocks of 1468 bytes",
+        received.status.success() && landed == WRAP_LEN,
+        format!("{}, {landed} bytes", received.verdict()),
+    );
+    bench.record(
+        "U-Boot sent every byte across the wrap",
+        put.stdout
+            .contains(&format!("Bytes transferred = {WRAP_LEN}")),
+        line_with(&put.stdout, "Bytes transferred"),
+    );
+    bench.record(
+        "and the file agrees with U-Boot's crc32, which --crc32 named",
+        received.stdout.contains("It agrees with the CRC-32"),
+        format!("U-Boot's crc32 {board_sum}"),
+    );
+    let _ = std::fs::remove_file(args.files.join("big.bin"));
     Ok(())
 }
 

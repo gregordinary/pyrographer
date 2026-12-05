@@ -22,8 +22,8 @@ use pyrographer_core::uboot::{self, InterruptAt, UBoot};
 use pyrographer_core::verbs;
 
 use super::{
-    CliError, ProgressRenderer, Run, baud_flag, confirmed_that, echo_console, human_bytes,
-    interrupt_at_option, no_more, show_event, tapped, wire_log_option,
+    CliError, Hashing, ProgressRenderer, Run, baud_flag, confirmed_that, echo_console, hex_lower,
+    human_bytes, interrupt_at_option, no_more, show_event, tapped, wire_log_option,
 };
 
 /// Run a `tftp` action.
@@ -604,6 +604,35 @@ struct ReceiveArgs {
     bind: SocketAddr,
     force: bool,
     verbose: bool,
+    /// The CRC-32 the received file must have, where the person knows it.
+    crc32: Option<u32>,
+    /// The SHA-256 the received file must have, where the person knows it.
+    sha256: Option<[u8; 32]>,
+}
+
+/// Read a CRC-32 written as eight hex digits, with or without `0x`.
+fn crc32_value(text: &str) -> std::result::Result<u32, String> {
+    let digits = text.strip_prefix("0x").unwrap_or(text);
+    if digits.len() != 8 {
+        return Err(format!(
+            "{text:?} is not a CRC-32, which is eight hex digits"
+        ));
+    }
+    u32::from_str_radix(digits, 16).map_err(|e| format!("{text:?} is not a CRC-32: {e}"))
+}
+
+/// Read a SHA-256 written as 64 hex digits, as `sha256sum` prints one.
+fn sha256_value(text: &str) -> std::result::Result<[u8; 32], String> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err(format!("{text:?} is not a SHA-256, which is 64 hex digits"));
+    }
+    let mut digest = [0u8; 32];
+    for (byte, pair) in digest.iter_mut().zip(bytes.chunks(2)) {
+        let pair = std::str::from_utf8(pair).map_err(|e| e.to_string())?;
+        *byte = u8::from_str_radix(pair, 16).map_err(|e| e.to_string())?;
+    }
+    Ok(digest)
 }
 
 fn parse_receive(args: &mut pico_args::Arguments) -> std::result::Result<ReceiveArgs, CliError> {
@@ -615,6 +644,12 @@ fn parse_receive(args: &mut pico_args::Arguments) -> std::result::Result<Receive
         ))
     })?;
     let bind = bind_option(args)?;
+    let crc32: Option<u32> = args
+        .opt_value_from_fn("--crc32", crc32_value)
+        .map_err(|e| CliError::Usage(format!("--crc32: {e}")))?;
+    let sha256: Option<[u8; 32]> = args
+        .opt_value_from_fn("--sha256", sha256_value)
+        .map_err(|e| CliError::Usage(format!("--sha256: {e}")))?;
     let path: String = args.free_from_str().map_err(|_| {
         CliError::Usage(
             "tftp receive needs the file to write, as in `tftp receive factory.bin --name \
@@ -628,10 +663,17 @@ fn parse_receive(args: &mut pico_args::Arguments) -> std::result::Result<Receive
         bind,
         force,
         verbose,
+        crc32,
+        sha256,
     })
 }
 
 /// `tftp receive`: take one file a board writes, by name.
+///
+/// The file lands as `dump`'s does: written to `<file>.partial`, and renamed to
+/// `<file>` only once the transfer has ended whole and agrees with any checksum
+/// the person named. A transfer that fails, or a file that disagrees, stays under
+/// the `.partial` name, and `<file>` is left as it was.
 fn tftp_receive(mut args: pico_args::Arguments) -> Run {
     let ReceiveArgs {
         path,
@@ -639,20 +681,26 @@ fn tftp_receive(mut args: pico_args::Arguments) -> Run {
         bind,
         force,
         verbose,
+        crc32,
+        sha256,
     } = parse_receive(&mut args)?;
     no_more(args)?;
 
-    // An existing file is refused before anything is bound, as `dump` refuses one,
-    // and the file is created only once the port is held.
-    if !force && Path::new(&path).exists() {
-        return Err(CliError::Usage(format!(
-            "{path} already exists. Pass --force to overwrite it"
-        )));
+    // Existing files are refused before anything is bound, as `dump` refuses
+    // them, and the partial file is created only once the port is held.
+    let partial = format!("{path}.partial");
+    for existing in [&path, &partial] {
+        if !force && Path::new(existing).exists() {
+            return Err(CliError::Usage(format!(
+                "{existing} already exists. Pass --force to overwrite it"
+            )));
+        }
     }
     let mut net = UdpTransport::new();
     let listener = pollster::block_on(tftp::listen(&mut net, bind, &name))?;
-    let file = File::create(&path).map_err(|e| Error::Io(format!("cannot create {path}: {e}")))?;
-    let mut out = SyncWriter::new(BufWriter::new(file));
+    let file =
+        File::create(&partial).map_err(|e| Error::Io(format!("cannot create {partial}: {e}")))?;
+    let mut out = SyncWriter::new(Hashing::new(BufWriter::new(file)));
 
     eprintln!(
         "Waiting on {} for a board to write {name:?}. Press Ctrl-C to stop.",
@@ -667,17 +715,67 @@ fn tftp_receive(mut args: pico_args::Arguments) -> Run {
         &mut |event| render.render(event),
         &mut |event| show_tftp_event(verbose, event),
         &cancel,
-    ))?;
+    ));
+    let got = match got {
+        Ok(got) => got,
+        Err(error) => {
+            eprintln!(
+                "Warning: the transfer did not finish. What arrived is in {partial}, and {path} \
+                 was left as it was."
+            );
+            return Err(error.into());
+        }
+    };
+    let digest = out.into_inner().finish();
+
+    let mut disagreements = Vec::new();
+    if let Some(expected) = crc32
+        && expected != got.crc32
+    {
+        disagreements.push(format!(
+            "its CRC-32 is {:08x}, and --crc32 named {expected:08x}",
+            got.crc32
+        ));
+    }
+    if let Some(expected) = sha256
+        && expected != digest
+    {
+        disagreements.push(format!(
+            "its SHA-256 is {}, and --sha256 named {}",
+            hex_lower(&digest),
+            hex_lower(&expected)
+        ));
+    }
+    if !disagreements.is_empty() {
+        return Err(Error::Protocol(format!(
+            "the file {} sent is not the one named: {}. It is in {partial}, and {path} was left \
+             as it was.",
+            got.peer,
+            disagreements.join(", and ")
+        ))
+        .into());
+    }
+
+    std::fs::rename(&partial, &path)
+        .map_err(|e| Error::Io(format!("cannot rename {partial} to {path}: {e}")))?;
     println!(
         "\nReceived {name:?} from {}: {} into {path}. Its CRC-32 is {:08x}.",
         got.peer,
         human_bytes(got.bytes),
         got.crc32
     );
-    println!(
-        "Compare it with the board's own: crc32 <address> {:x} at the prompt.",
-        got.bytes
-    );
+    println!("SHA-256:      {}", hex_lower(&digest));
+    match (crc32, sha256) {
+        (None, None) => println!(
+            "Compare it with the board's own: crc32 <address> {:x} at the prompt.",
+            got.bytes
+        ),
+        (Some(_), None) => println!("It agrees with the CRC-32 --crc32 named."),
+        (None, Some(_)) => println!("It agrees with the SHA-256 --sha256 named."),
+        (Some(_), Some(_)) => {
+            println!("It agrees with the CRC-32 and the SHA-256 --crc32 and --sha256 named.")
+        }
+    }
     Ok(())
 }
 
@@ -688,6 +786,33 @@ mod tests {
 
     fn arguments(free: &[&str]) -> pico_args::Arguments {
         pico_args::Arguments::from_vec(free.iter().map(OsString::from).collect())
+    }
+
+    /// A checksum to hold a received file to is written as a tool prints it:
+    /// eight hex digits for a CRC-32, as U-Boot's `crc32` shows one, and 64 for a
+    /// SHA-256, as `sha256sum` does. Anything shorter or longer is refused, so a
+    /// value cut off in a paste is not taken for another.
+    #[test]
+    fn a_receive_reads_the_checksums_it_is_held_to() {
+        let args = parse_receive(&mut arguments(&[
+            "big.bin",
+            "--name",
+            "big.bin",
+            "--crc32",
+            "0x3cfa2317",
+            "--sha256",
+            "2ce12a53e34c096e820b2028575574c95df76b4cfe1b3143d415ff34f5e0102b",
+        ]))
+        .expect("both read");
+        assert_eq!(args.crc32, Some(0x3cfa_2317));
+        assert_eq!(args.sha256.map(|d| d[0]), Some(0x2c));
+        assert_eq!(args.sha256.map(|d| d[31]), Some(0x2b));
+
+        assert!(crc32_value("3cfa231").is_err());
+        assert!(crc32_value("3cfa23170").is_err());
+        assert!(crc32_value("3cfa231g").is_err());
+        assert!(sha256_value("2ce12a53").is_err());
+        assert!(sha256_value(&"z".repeat(64)).is_err());
     }
 
     #[test]

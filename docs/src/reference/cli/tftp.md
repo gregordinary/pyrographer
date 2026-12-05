@@ -187,9 +187,29 @@ Then at U-Boot's prompt, write the range with `tftpput`:
 
 `tftp receive` takes the first write of its name, and refuses every other request. It refuses to
 overwrite an existing file unless you pass `--force`. Once the last block is in, it waits for
-U-Boot's own timeout before it returns, in case U-Boot did not hear the last acknowledgment. It
-prints the CRC-32 of what it received, for you to compare with `crc32` over the same range at the
-prompt.
+U-Boot's own timeout before it returns, in case U-Boot did not hear the last acknowledgment.
+
+The file lands as a `dump` does. The transfer is written to `<file>.partial`, which is renamed to
+`<file>` only once the transfer has ended whole. A transfer that fails leaves what arrived under
+the `.partial` name, and `<file>` as it was. `tftp receive` prints the received file's CRC-32 and
+SHA-256.
+
+To have it checked, name the checksum the file must have. U-Boot's `crc32` over the same range
+gives one before the upload starts:
+
+```text
+=> crc32 0x40400000 3010e1
+crc32 for 40400000 ... 407010e0 ==> bae51297
+```
+
+```sh
+pyrographer tftp receive factory.bin --name factory.bin --bind 192.168.1.254 --crc32 bae51297
+```
+
+A received file whose CRC-32 is not the one `--crc32` names is refused. It stays as
+`<file>.partial`, and the error gives both values. `--sha256` holds the file to a SHA-256 the same
+way. A board's own `crc32` is checked against what the board holds, so a `--crc32` from it closes
+the transfer at both ends.
 
 ## Port 69
 

@@ -74,7 +74,7 @@ Run the bench with one command:
 
     ./bench/run-uboot-bench.sh
 
-The script fetches U-Boot v2026.10 into a cache directory, builds two images, and runs thirteen
+The script fetches U-Boot v2026.10 into a cache directory, builds two images, and runs fourteen
 passes. It tees the transcript to `bench/reports/uboot-<timestamp>.log`, and it needs no
 privilege. The cache is `~/.cache/pyrographer-bench`, or `$PYROGRAPHER_BENCH_CACHE`. A first run
 takes a minute or two, and a later run reuses the build.
@@ -99,7 +99,8 @@ only print markers.
 | 8. a push with no console | base, on a network | that `tftp push --to` is answered by a `tftpsrv` another run typed, in 512-byte lock-step, and that U-Boot took every byte, by its `crc32` |
 | 9. a pull | base, on a network | that `tftp serve` reports and refuses a name it does not serve, which U-Boot does not ask for again, then serves its own name in the 16-block window `tftpboot` asks for, by U-Boot's `crc32` |
 | 9b. a capture over the console | base, on a network | that `uboot --capture` reads the file pass 9 loaded back out of RAM with `md.b`, every chunk closed by U-Boot's own `crc32`, and that it is the file byte for byte |
-| 10. an upload | base, on a network | that `tftp receive` takes `tftpput`'s upload byte for byte, and reports the file's CRC-32 |
+| 10. an upload | base, on a network | that `tftp receive` takes `tftpput`'s upload byte for byte, reports the file's CRC-32, and leaves no partial file |
+| 10b. an upload past the wrap | base, on a network | that `tftp receive` takes a 96 MiB `tftpput`, whose block number wraps from 65535 to 0, and that the file agrees with the `crc32` U-Boot printed, which `--crc32` named |
 
 `term` reads its keys from a terminal and refuses a pipe. Pass 6 gives it one with util-linux's
 `script`, which runs the command on a pseudo-terminal of its own and passes on what the harness
