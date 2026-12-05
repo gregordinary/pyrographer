@@ -1875,11 +1875,12 @@ pub enum FlashAgent<T: Transport> {
     /// Its commands are typed at the prompt, and the board's own `crc32` checks what
     /// they moved. Its one medium is the vendor `flash` command of a Gemtek W1700K's
     /// stock loader. [`UBootAgent`] describes it. Its line is the serial transport of
-    /// `T`'s platform, [`Transport::Line`].
+    /// `T`'s platform, [`Transport::Line`], and the network that can carry each block
+    /// to the board's RAM is `T`'s, [`Transport::Net`].
     ///
     /// It is boxed. It holds the console's transcript and the medium's tables, and
     /// is several times the size of every other variant.
-    UBoot(Box<UBootAgent<T::Line>>),
+    UBoot(Box<UBootAgent<T::Line, T::Net>>),
 }
 
 impl<T: Transport> FlashAgent<T> {
@@ -2200,6 +2201,19 @@ impl<T: Transport> FlashAgent<T> {
         match self {
             FlashAgent::Rockusb(_) | FlashAgent::Block(_) | FlashAgent::UBoot(_) => Ok(()),
             FlashAgent::Dfu(agent) => agent.abandon_download().await,
+        }
+    }
+
+    /// How each window reaches the device, in one sentence for a plan, where the
+    /// backend has more than one way. Every backend but one has one way, and
+    /// answers [`None`].
+    ///
+    /// The U-Boot agent carries a block to the board's RAM over its console or over
+    /// the network, as [`Route`](crate::uboot::agent::Route) describes.
+    pub fn route(&self) -> Option<String> {
+        match self {
+            FlashAgent::UBoot(agent) => Some(agent.route().describe()),
+            FlashAgent::Rockusb(_) | FlashAgent::Dfu(_) | FlashAgent::Block(_) => None,
         }
     }
 

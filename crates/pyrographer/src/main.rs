@@ -10,6 +10,7 @@
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, BufWriter, IsTerminal, Read, Write};
+use std::net::IpAddr;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -36,8 +37,10 @@ use pyrographer_core::partition::{Partition, PartitionTable, TableFormat};
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::recovery::{self, RecoveryPlan, RecoveryRequest};
 use pyrographer_core::soc::Soc;
-use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UsbTransport, Wiretap};
-use pyrographer_core::uboot::agent::UBootAgent;
+use pyrographer_core::transport::{
+    DEFAULT_BAUD, SerialTransport, UdpTransport, UsbTransport, Wiretap,
+};
+use pyrographer_core::uboot::agent::{PullRoute, UBootAgent};
 use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, InterruptAt, UBoot};
 use pyrographer_core::verbs::{
     ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer, ParamAuthorSource,
@@ -141,6 +144,10 @@ OPTIONS:
                                   as in /dev/sdb (see BLOCK DEVICES). Never
                                   optional: a disk is acted on only when it is
                                   named.
+    --device ecnt@<port>          The vendor flash behind a Gemtek W1700K's stock
+                                  loader, typed at its ECNT> prompt on <port>,
+                                  for info, dump, flash and verify (see VENDOR
+                                  FLASH OPTIONS). It opens from a power-on.
 
     --force                       For dump: overwrite the output file if it
                                   already exists (otherwise dump refuses).
@@ -215,6 +222,24 @@ WRITE OPTIONS (flash, clone, repair-table, repair-param, author-param, author-gp
                                   clone, this names the destination.
     --dry-run                     Show what the write would touch, and stop
     --yes                         Do not ask for confirmation
+
+VENDOR FLASH OPTIONS (flash --device ecnt@<port>):
+    --via <route>                 How each block reaches the board's RAM:
+                                  console  By loady over the serial line, about
+                                           25 seconds a block. The default.
+                                  pull     By the board's own tftpboot from this
+                                           machine, well under a second a block.
+                                           It needs a cable to the board's
+                                           network port, an address on its
+                                           subnet, and port 69 (see TFTP
+                                           OPTIONS). One small load proves the
+                                           route before the plan.
+    --board-ip <address>          For --via pull: the board's address, set for
+                                  this session (default the loader's ipaddr)
+
+    Either way, the board checks each block with its own crc32 before anything
+    is erased, and again after it is read back from the flash. serverip is set
+    for the session only, and nothing is saved.
 
 RESET OPTIONS (reset):
     --mode <mode>                 What the board does once it acknowledges. The
@@ -1404,6 +1429,43 @@ struct FlashArgs {
     /// The stages to bootstrap an Ingenic boot-ROM board with before the write,
     /// where `--stage1` was given.
     bootstrap: Option<UsbBootArgs>,
+    /// How each block reaches a bootloader prompt's RAM, where `--via` named one.
+    via: Option<Via>,
+}
+
+/// How each block of a write reaches the RAM of a board driven at its bootloader
+/// prompt, as `--via` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Via {
+    /// By `loady`, over the console. The default.
+    Console,
+    /// By the board's own `tftpboot`, from this machine, with the board's address
+    /// where `--board-ip` named one.
+    Pull { board: Option<IpAddr> },
+}
+
+/// Read `--via` and `--board-ip`, the route a write to a bootloader prompt takes.
+fn via_option(args: &mut pico_args::Arguments) -> std::result::Result<Option<Via>, CliError> {
+    let via: Option<String> = args
+        .opt_value_from_str("--via")
+        .map_err(|e| CliError::Usage(format!("--via names a route, console or pull: {e}")))?;
+    let board: Option<IpAddr> = args.opt_value_from_str("--board-ip").map_err(|e| {
+        CliError::Usage(format!(
+            "--board-ip takes the board's address, like 192.168.0.1: {e}"
+        ))
+    })?;
+    match (via.as_deref(), board) {
+        (None, None) => Ok(None),
+        (None | Some("pull"), board) => Ok(Some(Via::Pull { board })),
+        (Some("console"), None) => Ok(Some(Via::Console)),
+        (Some("console"), Some(_)) => Err(CliError::Usage(
+            "--board-ip is for --via pull, where the board fetches each block over the network"
+                .to_string(),
+        )),
+        (Some(other), _) => Err(CliError::Usage(format!(
+            "--via takes console or pull, and {other:?} is neither"
+        ))),
+    }
 }
 
 /// Read `flash`'s target, its file, and its flags.
@@ -1425,6 +1487,7 @@ fn parse_flash(args: &mut pico_args::Arguments) -> std::result::Result<FlashArgs
         Ok(None) => None,
         Err(e) => return Err(CliError::Usage(format!("--stage1 names a file: {e}"))),
     };
+    let via = via_option(args)?;
 
     let target = match partition_option(args)? {
         Some(name) => Target::Partition(name),
@@ -1446,6 +1509,7 @@ fn parse_flash(args: &mut pico_args::Arguments) -> std::result::Result<FlashArgs
         dry_run,
         soc,
         bootstrap,
+        via,
     })
 }
 
@@ -1493,6 +1557,7 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
         dry_run,
         soc,
         bootstrap,
+        via,
     } = parse_flash(&mut args)?;
     no_more(args)?;
 
@@ -1509,6 +1574,13 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
 
     let device = choose_target(selector.as_ref())?;
     device.reject_soc(soc)?;
+    if via.is_some() && !matches!(device, Chosen::Ecnt(_)) {
+        return Err(CliError::Usage(format!(
+            "--via chooses how each block reaches the RAM of a board driven at its bootloader \
+             prompt, and {} is not one. Drop --via",
+            device.selector_form()
+        )));
+    }
 
     // A board in its Ingenic boot ROM has no flash to write. Given the stages, it
     // is bootstrapped here, and the write goes to the DFU gadget that comes up on
@@ -1543,6 +1615,16 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
         let mut agent = device.open().await?;
         if let (Some(identity), FlashAgent::Dfu(dfu)) = (identity, &mut agent) {
             dfu.carry_identity(identity);
+        }
+        if let (Some(Via::Pull { board }), FlashAgent::UBoot(uboot)) = (via, &mut agent) {
+            eprintln!(
+                "Proving the network route: the board fetches {} bytes from this machine by \
+                 tftpboot.",
+                pyrographer_core::uboot::agent::PROBE_BYTES
+            );
+            uboot
+                .route_by_pull(UdpTransport::new(), PullRoute { board })
+                .await?;
         }
 
         // The plan first, always. It asks the device and sends nothing that
@@ -1754,6 +1836,7 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
          {}\
          \n\
          {}\n\
+         {}\
          Nothing here can be undone.\n",
         human_bytes(total),
         device.subject(),
@@ -1767,7 +1850,17 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
         render_medium("medium", &plan.medium),
         device.render_gate(&plan.soc, &plan.chip_version),
         plan.read_back.describe(),
+        route_line(plan),
     )
+}
+
+/// The plan's route sentence on a line of its own, where the backend has more than
+/// one way to carry a window, or nothing.
+fn route_line(plan: &WritePlan) -> String {
+    plan.route
+        .as_deref()
+        .map(|route| format!("{route}\n"))
+        .unwrap_or_default()
 }
 
 impl Chosen {
@@ -2178,6 +2271,7 @@ fn render_clone_plan(source: &Chosen, destination: &Chosen, plan: &ClonePlan) ->
          {}\
          \n\
          The source is only read. {}\n\
+         {}\
          Nothing here can be undone.\n",
         destination.coordinates(),
         source.coordinates(),
@@ -2210,6 +2304,7 @@ fn render_clone_plan(source: &Chosen, destination: &Chosen, plan: &ClonePlan) ->
         // And the destination's read-back, in the backend's own words, because
         // the destination is what is read back.
         write.read_back.describe(),
+        route_line(write),
     )
 }
 
@@ -6409,8 +6504,43 @@ mod tests {
                 dry_run: false,
                 soc: None,
                 bootstrap: None,
+                via: None,
             }
         );
+    }
+
+    /// `--via` names the route a write to a bootloader prompt takes, and
+    /// `--board-ip` belongs to the network route alone.
+    #[test]
+    fn flash_reads_the_route_to_a_bootloader_prompt() {
+        let via = |words: &[&str]| parse_flash(&mut arguments(words)).map(|args| args.via);
+        assert_eq!(via(&["24", "c.itb"]).unwrap(), None);
+        assert_eq!(
+            via(&["--via", "console", "24", "c.itb"]).unwrap(),
+            Some(Via::Console)
+        );
+        assert_eq!(
+            via(&["--via", "pull", "24", "c.itb"]).unwrap(),
+            Some(Via::Pull { board: None })
+        );
+        assert_eq!(
+            via(&["--board-ip", "192.168.0.1", "24", "c.itb"]).unwrap(),
+            Some(Via::Pull {
+                board: Some("192.168.0.1".parse().unwrap())
+            })
+        );
+        assert!(
+            via(&[
+                "--via",
+                "console",
+                "--board-ip",
+                "192.168.0.1",
+                "24",
+                "c.itb"
+            ])
+            .is_err()
+        );
+        assert!(via(&["--via", "push", "24", "c.itb"]).is_err());
     }
 
     /// `--stage1` and the addresses after it name a bootstrap to run before the
@@ -6605,6 +6735,7 @@ mod tests {
             image_bytes: (43648 - 64) * 512,
             padding_bytes: 0,
             pad_byte: 0,
+            route: None,
             sectors: 43648 - 64,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
@@ -6679,6 +6810,7 @@ mod tests {
                 image_bytes: 8 * 512,
                 padding_bytes: 0,
                 pad_byte: 0,
+                route: None,
                 sectors: 8,
                 flash: FlashInfo {
                     size_bytes: 122_142_720 * 512,
@@ -6950,6 +7082,7 @@ mod tests {
             image_bytes: 4096,
             padding_bytes: 0,
             pad_byte: 0,
+            route: None,
             sectors: 8,
             flash: FlashInfo {
                 size_bytes: 31_914_983_424,
@@ -7027,6 +7160,7 @@ mod tests {
             image_bytes: 306_812,
             padding_bytes: 217_476,
             pad_byte: 0xff,
+            route: None,
             sectors: 2,
             flash: FlashInfo {
                 size_bytes: 0x1d70_0000,
@@ -7079,6 +7213,7 @@ mod tests {
                 image_bytes: 8 * 512,
                 padding_bytes: 0,
                 pad_byte: 0,
+                route: None,
                 sectors: 8,
                 flash: FlashInfo {
                     size_bytes: 31_914_983_424,
@@ -7202,6 +7337,7 @@ mod tests {
             image_bytes: 1000,
             padding_bytes: 24,
             pad_byte: 0,
+            route: None,
             sectors: 2,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
@@ -7271,6 +7407,7 @@ mod tests {
             image_bytes: 1000,
             padding_bytes: 24,
             pad_byte: 0,
+            route: None,
             sectors: 2,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
@@ -7312,6 +7449,7 @@ mod tests {
             image_bytes: 1024,
             padding_bytes: 0,
             pad_byte: 0,
+            route: None,
             sectors: 2,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
@@ -7347,6 +7485,7 @@ mod tests {
             image_bytes: 1024,
             padding_bytes: 0,
             pad_byte: 0,
+            route: None,
             sectors: 2,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,

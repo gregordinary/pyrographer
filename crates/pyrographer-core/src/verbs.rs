@@ -816,6 +816,10 @@ pub struct WritePlan {
     /// recovery shows its `can_verify: false` to the person confirming it for the
     /// same reason.
     pub read_back: ReadBack,
+    /// How each window reaches the device, in one sentence, where the backend has
+    /// more than one way and the person chose one, or `None`.
+    /// [`FlashAgent::route`] gives it.
+    pub route: Option<String>,
     /// What the write's first sectors hold, where the write begins outside every
     /// partition and they hold a format pyrographer recognizes, or `None`.
     ///
@@ -1075,6 +1079,7 @@ pub async fn plan_write<T: Transport>(
     )?;
     planned.medium = medium;
     planned.pad_byte = agent.pad_byte();
+    planned.route = agent.route();
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
     planned.unpartitioned = read_unpartitioned(agent, &planned, &table, ceiling).await?;
     planned.fit = read_fit(agent, &planned, ceiling).await?;
@@ -1116,6 +1121,7 @@ pub async fn plan_write_partition<T: Transport>(
     )?;
     planned.medium = medium;
     planned.pad_byte = agent.pad_byte();
+    planned.route = agent.route();
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
     // A partition's first sector lies inside it, so this reads nothing. It is asked
     // all the same, so both ways of aiming a write build the same plan.
@@ -1250,6 +1256,7 @@ fn plan(
         padding_bytes,
         // Set by the caller, which holds the agent. Zero is every backend's but one.
         pad_byte: 0,
+        route: None,
         sectors,
         flash,
         chip_version,
@@ -5604,6 +5611,7 @@ mod tests {
             image_bytes,
             padding_bytes: image_bytes.div_ceil(512) * 512 - image_bytes,
             pad_byte: 0,
+            route: None,
             sectors: image_bytes.div_ceil(512),
             flash: FlashInfo {
                 size_bytes: FLASH_SECTORS * 512,

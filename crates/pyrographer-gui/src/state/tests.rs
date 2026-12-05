@@ -752,6 +752,7 @@ fn a_plan_awaiting_a_coordinate(destination: &DeviceInfo) -> Pending {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
+            route: None,
             unpartitioned: None,
             fit: None,
         }),

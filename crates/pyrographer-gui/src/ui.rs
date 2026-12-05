@@ -8339,6 +8339,7 @@ mod tests {
             image_bytes: 4_194_304,
             padding_bytes: 0,
             pad_byte: 0,
+            route: None,
             sectors: 8192,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,

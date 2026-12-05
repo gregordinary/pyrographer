@@ -43,14 +43,26 @@
 //!
 //! Each block is written in three steps:
 //!
-//! 1. `loady` puts the block in RAM, and the board's `crc32` of it must equal the
-//!    file's. A disagreement sends it again, three times at most. Nothing on the
-//!    flash changes until the two agree.
+//! 1. The block goes to RAM by the agent's [route](#routes), and the board's `crc32`
+//!    of it must equal the file's. A disagreement sends it again, three times at
+//!    most. Nothing on the flash changes until the two agree.
 //! 2. `flash erase`, then `flash write`. The vendor's write does not erase.
 //! 3. `flash read` into a second buffer, whose `crc32` must equal the file's again.
 //!
 //! A disagreement at step 3 is narrowed by the `crc32` of halves to the first byte
 //! that differs, which `md.b` then reads. The error names the byte and both values.
+//!
+//! # Routes
+//!
+//! A block reaches the board's RAM by one of two routes, and the plan names it:
+//!
+//! - **The console**, by `loady`, which needs nothing but the line. A block of
+//!   256 KiB takes about 25 seconds at 115200 baud.
+//! - **The network**, by the board's own `tftpboot` from a server on this machine,
+//!   which [`route_by_pull`](UBootAgent::route_by_pull) sets up. It needs a cable to
+//!   the board's network port, an address on the board's subnet, and the right to
+//!   listen on port 69. It moves a block in well under a second. The read-back is
+//!   on the board either way, so the network shortens a write and not a `dump`.
 //!
 //! # Stops
 //!
@@ -63,15 +75,19 @@
 //! It types no `saveenv`, as the U-Boot driver composes none. It erases a block only
 //! to write the same block. It writes no table and reads no chip physically.
 
+use std::net::{IpAddr, SocketAddr};
+
 use super::{InterruptAt, UBoot};
 use crate::agent::{AddressCeiling, Caps, Difference, FlashInfo};
 use crate::codec::crc::crc32;
 use crate::codec::ecnt::{self, Banner, Bmt, FlashCommand, Rawb, Verdict};
+use crate::codec::tftp::PORT;
 use crate::codec::uboot_reply;
 use crate::console::ConsoleSink;
 use crate::image::SyncWriter;
 use crate::progress::Cancel;
-use crate::transport::Serial;
+use crate::tftp::{self, Listener, UBootPull};
+use crate::transport::{Datagram, Serial};
 use crate::{Error, Result};
 
 #[cfg(any(test, feature = "testing"))]
@@ -89,6 +105,13 @@ pub const POWER_ON_READS: u32 = 120;
 /// How many times a block is sent to RAM before the write stops, while the board's
 /// `crc32` of it disagrees with the file's.
 pub const LOAD_ATTEMPTS: u32 = 3;
+
+/// How many bytes the network route's first load carries, to prove the route
+/// before a plan names it.
+pub const PROBE_BYTES: usize = 4096;
+
+/// The name the network route's first load is served as.
+pub const PROBE_NAME: &str = "pyrographer-probe.bin";
 
 /// How many blocks a scan for a table reads before it stops.
 ///
@@ -128,17 +151,31 @@ pub struct Part {
     pub block: u32,
 }
 
-/// The parts the medium opens.
+/// The parts the medium opens:
 ///
-/// The W25N04LV row is pinned by unit 1. Its banner names the chip and its size,
-/// and the stock kernel prints `erase size: 256 KiB, page size: 4096`. The
-/// W25N04KV that most units carry gets its row from a unit that prints its banner.
-pub const PARTS: [Part; 1] = [Part {
-    chip: "_SPI_NAND_DEVICE_ID_W25N04L",
-    size: 0x2000_0000,
-    page: 4096,
-    block: 0x4_0000,
-}];
+/// - **W25N04LV**, pinned by unit 1. Its banner names the chip and its size, and
+///   the stock kernel prints `erase size: 256 KiB, page size: 4096`.
+/// - **W25N04KV**, the part most units carry, from public boot logs
+///   **\[COMMUNITY\]**. Fifteen and more units' stock loaders, AXON 1.6 to 2.0,
+///   print `_SPI_NAND_DEVICE_ID_W25N04K` with `Flash Size=0x20000000` and a pool of
+///   250, and the stock kernel prints `erase size: 128 KiB, page size: 2048`. No
+///   unit has printed it here.
+///
+/// A banner that names neither, character for character, opens nothing.
+pub const PARTS: [Part; 2] = [
+    Part {
+        chip: "_SPI_NAND_DEVICE_ID_W25N04L",
+        size: 0x2000_0000,
+        page: 4096,
+        block: 0x4_0000,
+    },
+    Part {
+        chip: "_SPI_NAND_DEVICE_ID_W25N04K",
+        size: 0x2000_0000,
+        page: 2048,
+        block: 0x2_0000,
+    },
+];
 
 /// The pinned part the banner names, or [`None`].
 pub fn part(chip: &str, size: u64) -> Option<Part> {
@@ -251,6 +288,65 @@ impl Buffers {
     }
 }
 
+/// How a block reaches the board's RAM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// By `loady`, over the console.
+    Console,
+    /// By the board's own `tftpboot`, from a server on this machine.
+    Pull {
+        /// The board's address.
+        board: IpAddr,
+        /// Where this machine listens, on port 69 of the address that faces the
+        /// board.
+        server: SocketAddr,
+    },
+}
+
+impl Route {
+    /// The route in a sentence or two, for a plan.
+    pub fn describe(&self) -> String {
+        match self {
+            Route::Console => "Each block goes to the board's RAM by loady, over the console, \
+                 in about 25 seconds a block at 115200 baud."
+                .to_string(),
+            Route::Pull { board, server } => format!(
+                "Each block goes to the board's RAM by its own tftpboot, from {server}, to the \
+                 board at {board}. serverip is set for this session only, and nothing is saved."
+            ),
+        }
+    }
+}
+
+/// What a person asks of the network route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PullRoute {
+    /// The board's address. With none, the loader's own `ipaddr`. With one,
+    /// `ipaddr` is set to it for this session, in RAM.
+    pub board: Option<IpAddr>,
+}
+
+/// The network route, once it is proved.
+struct Network<N: Datagram> {
+    net: N,
+    listener: Listener<N::Socket>,
+    board: IpAddr,
+}
+
+/// Whether a failed load left the board at its prompt, so a block can be sent
+/// again. [`tftp::pull_through_uboot`] stops `tftpboot` and finds the prompt before
+/// it reports a transfer's failure.
+fn load_failed_at_prompt(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::LoadMismatch { .. }
+            | Error::NoRequest { .. }
+            | Error::Unanswered { .. }
+            | Error::NotListening(_)
+            | Error::DeviceRefused { .. }
+    )
+}
+
 /// The loader's prompt, and whether the agent is still in step with it.
 struct Prompt<S: Serial> {
     uboot: UBoot<S>,
@@ -351,6 +447,46 @@ impl<S: Serial> Prompt<S> {
         self.note(loaded)
     }
 
+    /// Put `data` in the board's RAM at `address` by `tftpboot`, served as `name`,
+    /// and check it with the board's `crc32`.
+    ///
+    /// A failed transfer that left the board at its prompt keeps the agent in step,
+    /// so the block can go again.
+    async fn pull<N: Datagram>(
+        &mut self,
+        network: &mut Network<N>,
+        address: u64,
+        name: &str,
+        data: &[u8],
+    ) -> Result<()> {
+        self.live()?;
+        network.listener.serve_as(name)?;
+        let mut file = data.to_vec();
+        let pulled = tftp::pull_through_uboot(
+            &mut self.uboot,
+            &mut network.net,
+            &mut network.listener,
+            &UBootPull {
+                board: Some(network.board),
+                address: Some(address),
+                bytes: data.len() as u64,
+            },
+            &mut file,
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        )
+        .await;
+        match pulled {
+            Ok(_) => Ok(()),
+            Err(err) if load_failed_at_prompt(&err) || matches!(err, Error::InvalidRequest(_)) => {
+                Err(err)
+            }
+            Err(err) => self.note(Err(err)),
+        }
+    }
+
     /// Read page 0 of `block` into `ram`, and bring its first `len` bytes back.
     async fn page(&mut self, part: &Part, block: u32, len: usize, ram: u64) -> Result<Vec<u8>> {
         let flash = u64::from(block) * u64::from(part.block);
@@ -383,14 +519,20 @@ fn loses_step(err: &Error) -> bool {
 ///
 /// Its one medium is the vendor `flash` command of an EcoNet U-Boot, as the
 /// [module documentation](self) describes. It holds the serial line for its whole
-/// life, so nothing else can type at the prompt while it is open.
-pub struct UBootAgent<S: Serial> {
+/// life, so nothing else can type at the prompt while it is open. Where the network
+/// route is set up, it holds the network and its listener on port 69 too.
+///
+/// `N` is the platform's network, [`Transport::Net`](crate::transport::Transport::Net).
+/// An agent opens on its console, and takes a network only once asked to.
+pub struct UBootAgent<S: Serial, N: Datagram> {
     prompt: Prompt<S>,
     flash: VendorFlash,
     buffers: Buffers,
+    commands: Vec<String>,
+    network: Option<Network<N>>,
 }
 
-impl<S: Serial> UBootAgent<S> {
+impl<S: Serial, N: Datagram> UBootAgent<S, N> {
     /// Open the vendor flash behind the stock loader on `serial`, from a power-on.
     ///
     /// The person powers the board on while this waits, as the
@@ -529,7 +671,90 @@ impl<S: Serial> UBootAgent<S> {
                 bmt,
             },
             buffers,
+            commands: have,
+            network: None,
         })
+    }
+
+    /// Load each block by the board's own `tftpboot` from now on, served from this
+    /// machine over `net`.
+    ///
+    /// It sets the route up and proves it before it is used:
+    ///
+    /// 1. The loader's `help` must list `tftpboot`.
+    /// 2. The board's address is `route.board`, or the loader's `ipaddr`.
+    /// 3. A listener is bound on port 69 of the address that faces the board. A
+    ///    port this program lacks the privilege for is
+    ///    [`Error::PrivilegedPort`], with the remedy.
+    /// 4. [`PROBE_BYTES`] go to the second buffer by `tftpboot`, and the board's
+    ///    `crc32` of them must be the host's. That proves the cable, the addresses
+    ///    and the firewall before a plan names the route.
+    ///
+    /// `serverip` is set for the session, in RAM, and nothing is saved. A route that
+    /// fails leaves the console route in place and the board at its prompt, and the
+    /// error says why.
+    pub async fn route_by_pull(&mut self, mut net: N, route: PullRoute) -> Result<Route> {
+        self.prompt.live()?;
+        if !self.commands.iter().any(|name| name == "tftpboot") {
+            return Err(Error::InvalidRequest(
+                "the loader's help lists no tftpboot, so a block cannot reach its RAM over \
+                 the network. Use the console route"
+                    .to_string(),
+            ));
+        }
+        let board = match route.board {
+            Some(board) => board,
+            None => {
+                let said = self
+                    .prompt
+                    .uboot
+                    .variable("ipaddr", &mut |_| {}, &Cancel::new())
+                    .await;
+                let said = self.prompt.note(said)?;
+                let said = said.ok_or_else(|| {
+                    Error::InvalidRequest(
+                        "the loader has no ipaddr. Name the board's address, on this machine's \
+                         subnet"
+                            .to_string(),
+                    )
+                })?;
+                said.trim().parse::<IpAddr>().map_err(|_| {
+                    Error::Protocol(format!(
+                        "the loader's ipaddr is {said:?}, which is not an address"
+                    ))
+                })?
+            }
+        };
+        let facing = tftp::facing(&mut net, SocketAddr::new(board, PORT)).await?;
+        let listener = tftp::listen(&mut net, SocketAddr::new(facing, PORT), PROBE_NAME).await?;
+        let mut network = Network {
+            net,
+            listener,
+            board,
+        };
+        let probe: Vec<u8> = (0..PROBE_BYTES)
+            .map(|i| (i as u32).wrapping_mul(2_654_435_761).rotate_left(11) as u8)
+            .collect();
+        self.prompt
+            .pull(&mut network, self.buffers.read_back, PROBE_NAME, &probe)
+            .await?;
+        let route = Route::Pull {
+            board,
+            server: network.listener.local(),
+        };
+        self.network = Some(network);
+        Ok(route)
+    }
+
+    /// How a block reaches the board's RAM.
+    pub fn route(&self) -> Route {
+        match &self.network {
+            None => Route::Console,
+            Some(network) => Route::Pull {
+                board: network.board,
+                server: network.listener.local(),
+            },
+        }
     }
 
     /// The medium, as the open found it.
@@ -686,18 +911,27 @@ impl<S: Serial> UBootAgent<S> {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            self.prompt.load(ram, &name, data).await?;
-            let board = self.prompt.crc32(ram, len).await?;
-            if board == file {
-                break;
-            }
-            if attempt == LOAD_ATTEMPTS {
-                return Err(Error::LoadMismatch {
-                    address: ram,
-                    bytes: len,
-                    board,
-                    file,
-                });
+            let loaded = match &mut self.network {
+                Some(network) => self.prompt.pull(network, ram, &name, data).await,
+                None => {
+                    self.prompt.load(ram, &name, data).await?;
+                    let board = self.prompt.crc32(ram, len).await?;
+                    if board == file {
+                        Ok(())
+                    } else {
+                        Err(Error::LoadMismatch {
+                            address: ram,
+                            bytes: len,
+                            board,
+                            file,
+                        })
+                    }
+                }
+            };
+            match loaded {
+                Ok(()) => break,
+                Err(err) if load_failed_at_prompt(&err) && attempt < LOAD_ATTEMPTS => {}
+                Err(err) => return Err(err),
             }
         }
 

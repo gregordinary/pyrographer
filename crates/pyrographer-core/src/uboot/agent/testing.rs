@@ -2,38 +2,99 @@
 //! board.
 //!
 //! [`EcntBoard`] answers what it is sent, as the loader on unit 1 did on 2026-12-04.
-//! It holds its own RAM and a W25N04LV's worth of flash, and it receives YMODEM. A
-//! [`ScriptedSerial`] drives it through [`ScriptedSerial::far_end`]. The agent's
-//! tests run through it, and so can the window's.
+//! It holds its own RAM, an environment and the flash of a W25N04LV or a W25N04KV,
+//! and it receives YMODEM. A [`ScriptedSerial`] drives it through
+//! [`ScriptedSerial::far_end`]. Its network port answers through
+//! [`EcntBoard::network`], which a [`ScriptedNetwork::far_end`] drives: `tftpboot`
+//! asks the host for a file there, as U-Boot's TFTP client does. The agent's tests
+//! run through it, and so can the window's.
 //!
 //! It is public behind the `testing` feature, which is off in every shipped build.
 //!
-//! What it prints comes from unit 1's captures where they hold the line. The rest
-//! comes from U-Boot's source: `loady`, and Ctrl-C at the prompt.
+//! What it prints comes from unit 1's captures where they hold the line. The
+//! W25N04KV's banner comes from public boot logs. The rest comes from U-Boot's
+//! source:
+//!
+//! - `loady`
+//! - `tftpboot`
+//! - `printenv`
+//! - Ctrl-C at the prompt
 //!
 //! [`ScriptedSerial`]: crate::transport::testing::ScriptedSerial
 //! [`ScriptedSerial::far_end`]: crate::transport::testing::ScriptedSerial::far_end
+//! [`ScriptedNetwork::far_end`]: crate::transport::testing::ScriptedNetwork::far_end
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::codec::crc::crc32;
+use crate::codec::tftp::{self as codec, Options, Packet};
 use crate::codec::xmodem;
-use crate::transport::testing::FarEnd;
+use crate::transport::testing::{FarEnd, NetFarEnd, delivers_to};
 use crate::{Error, Result};
 
-/// The chip's erase block.
-pub const BLOCK: u64 = 0x4_0000;
+/// A NAND part the simulated board can carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chip {
+    /// The name the banner prints.
+    pub name: &'static str,
+    /// The erase block.
+    pub block: u64,
+    /// The page.
+    pub page: u64,
+    /// How many blocks the chip has.
+    pub blocks: u64,
+    /// How many blocks the pool takes, as the banner says.
+    pub pool: u64,
+    /// The banner's version line.
+    pub version: &'static str,
+}
 
-/// The chip's page.
-pub const PAGE: u64 = 0x1000;
+impl Chip {
+    /// The block the factory bad-block table is in: the first of the pool.
+    pub fn rawb_block(&self) -> u64 {
+        self.blocks - self.pool
+    }
 
-/// How many blocks the chip has.
-pub const BLOCKS: u64 = 2048;
+    /// The block the remap table is in: the last.
+    pub fn bmt_block(&self) -> u64 {
+        self.blocks - 1
+    }
+}
 
-/// How many blocks the pool takes, as unit 1's banner says.
-pub const POOL: u64 = 163;
+/// Unit 1's part.
+pub const W25N04LV: Chip = Chip {
+    name: "_SPI_NAND_DEVICE_ID_W25N04L",
+    block: 0x4_0000,
+    page: 0x1000,
+    blocks: 2048,
+    pool: 163,
+    version: "U-Boot 2014.04-rc1 (May 07 2026 - 04:11:46) AXON 2.5",
+};
+
+/// The part most units carry, as public boot logs print it.
+pub const W25N04KV: Chip = Chip {
+    name: "_SPI_NAND_DEVICE_ID_W25N04K",
+    block: 0x2_0000,
+    page: 0x800,
+    blocks: 4096,
+    pool: 250,
+    version: "U-Boot 2014.04-rc1 (Jun 12 2024 - 08:14:34) AXON 2.0",
+};
+
+/// Unit 1's erase block.
+pub const BLOCK: u64 = W25N04LV.block;
+
+/// Unit 1's page.
+pub const PAGE: u64 = W25N04LV.page;
+
+/// How many blocks unit 1's chip has.
+pub const BLOCKS: u64 = W25N04LV.blocks;
+
+/// How many blocks unit 1's pool takes, as its banner says.
+pub const POOL: u64 = W25N04LV.pool;
 
 /// The board's `loadaddr`, as unit 1's environment says.
 pub const LOADADDR: u64 = 0x8180_0000;
@@ -41,11 +102,17 @@ pub const LOADADDR: u64 = 0x8180_0000;
 /// How much RAM from [`LOADADDR`] the simulated board has.
 const RAM_LEN: u64 = 0x20_0000;
 
-/// The block the factory bad-block table is in: the first of the pool.
+/// The block unit 1's factory bad-block table is in.
 pub const RAWB_BLOCK: u64 = BLOCKS - POOL;
 
-/// The block the remap table is in: the last.
+/// The block unit 1's remap table is in.
 pub const BMT_BLOCK: u64 = BLOCKS - 1;
+
+/// The board's address, as the stock loader's environment gives it on unit 1.
+pub const BOARD_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
+
+/// The address the host has on the board's subnet, and faces the board from.
+pub const HOST_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 10));
 
 /// What unit 1's loader printed before its banner, cut short.
 const BOOT_ROM: &str = "AN7581DRAMC V0.8\r\npkg_type is BGA1\r\nDRAM FLOW DONE!!!\r\n";
@@ -76,8 +143,14 @@ pub struct Faults {
     pub garbled_loads: u32,
     /// A command `help` does not list.
     pub missing_command: Option<&'static str>,
-    /// The chip the banner names in place of unit 1's.
+    /// The chip the banner names in place of the board's own.
     pub chip: Option<&'static str>,
+    /// How many `tftpboot`s send no request, as a port with no cable sends none.
+    pub unasked_pulls: u32,
+    /// How many `tftpboot` transfers land with one byte wrong.
+    pub garbled_pulls: u32,
+    /// Whether binding a port below 1024 is refused, as it is without privilege.
+    pub privileged_ports: bool,
 }
 
 /// Where the simulated board is.
@@ -94,6 +167,8 @@ enum State {
     Prompt,
     /// Receiving a file by YMODEM.
     Receiving(Receive),
+    /// Running `tftpboot`, until the transfer ends or Ctrl-C stops it.
+    Pulling,
     /// Booted past its countdown, and no longer listening.
     Booted,
     /// Hung by a key during its boot.
@@ -109,19 +184,37 @@ struct Receive {
     ended: bool,
 }
 
+/// A `tftpboot` in progress: U-Boot's TFTP client.
+#[derive(Debug)]
+struct Client {
+    address: u64,
+    port: u16,
+    server: Option<SocketAddr>,
+    block_size: usize,
+    next: u16,
+    data: Vec<u8>,
+}
+
 /// The simulated board's state, behind the handle.
 struct Board {
+    chip: Chip,
     state: State,
     boot: Boot,
     out: VecDeque<u8>,
     line: Vec<u8>,
     blocks: HashMap<u64, Vec<u8>>,
     ram: Vec<u8>,
+    env: BTreeMap<String, String>,
     commands: Vec<String>,
     faults: Faults,
+    /// Datagrams the board sent the host: where to, where from, and the bytes.
+    to_host: VecDeque<(SocketAddr, SocketAddr, Vec<u8>)>,
+    client: Option<Client>,
+    board_ports: u16,
+    host_ports: u16,
 }
 
-/// The stock loader of a Gemtek W1700K with a W25N04LV, simulated.
+/// The stock loader of a Gemtek W1700K, simulated.
 ///
 /// It is a handle. A clone stays with the test while another drives the line, so
 /// the test reads the flash and the commands afterward.
@@ -129,21 +222,58 @@ struct Board {
 pub struct EcntBoard(Arc<Mutex<Board>>);
 
 impl EcntBoard {
-    /// Unit 1 at power-on: one factory-bad block, 1024, and nothing remapped.
+    /// Unit 1 at power-on: a W25N04LV with one factory-bad block, 1024, and nothing
+    /// remapped.
     pub fn unit1() -> Self {
+        Self::carrying(W25N04LV, &[1024])
+    }
+
+    /// A unit with a W25N04KV at power-on, with no factory-bad block and nothing
+    /// remapped.
+    pub fn w25n04kv() -> Self {
+        Self::carrying(W25N04KV, &[])
+    }
+
+    fn carrying(chip: Chip, bad: &[u16]) -> Self {
+        let env = [
+            ("loadaddr", format!("{LOADADDR:#x}")),
+            ("ipaddr", BOARD_IP.to_string()),
+            ("serverip", "192.168.0.205".to_string()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect();
         let mut board = Board {
+            chip,
             state: State::Off(0),
             boot: Boot::PowerOn,
             out: VecDeque::new(),
             line: Vec::new(),
             blocks: HashMap::new(),
             ram: vec![0; RAM_LEN as usize],
+            env,
             commands: Vec::new(),
             faults: Faults::default(),
+            to_host: VecDeque::new(),
+            client: None,
+            board_ports: 1600,
+            host_ports: 50_000,
         };
-        board.set_rawb(&[1024]);
+        board.set_rawb(bad);
         board.set_bmt(&[]);
         Self(Arc::new(Mutex::new(board)))
+    }
+
+    /// The board's network port, for a [`ScriptedNetwork::far_end`] to drive.
+    ///
+    /// [`ScriptedNetwork::far_end`]: crate::transport::testing::ScriptedNetwork::far_end
+    pub fn network(&self) -> BoardNetwork {
+        BoardNetwork(self.0.clone())
+    }
+
+    /// The variable `name` in the board's environment, as it stands now.
+    pub fn env(&self, name: &str) -> Option<String> {
+        self.lock().env.get(name).cloned()
     }
 
     /// The same board, coming up as `boot` says.
@@ -169,6 +299,14 @@ impl EcntBoard {
     /// Put `bytes` on the flash at `offset`, as if written before.
     pub fn with_flash(self, offset: u64, bytes: &[u8]) -> Self {
         self.lock().store(offset, bytes);
+        self
+    }
+
+    /// Put `bytes` in the board's RAM at `address`, as if loaded before.
+    pub fn with_ram(self, address: u64, bytes: &[u8]) -> Self {
+        self.lock()
+            .ram_mut(address, bytes.len() as u64)
+            .copy_from_slice(bytes);
         self
     }
 
@@ -209,6 +347,59 @@ impl FarEnd for EcntBoard {
 
     fn write(&mut self, data: &[u8]) {
         self.lock().write(data);
+    }
+}
+
+/// The simulated board's network port, and the host's side of the wire to it.
+///
+/// The host's sockets bind any address it asks for, and one bound to every
+/// address faces the board from [`HOST_IP`]. What the host sends the board reaches
+/// its TFTP client at once, and the client's answers wait for the host to receive
+/// them.
+pub struct BoardNetwork(Arc<Mutex<Board>>);
+
+impl BoardNetwork {
+    fn lock(&self) -> MutexGuard<'_, Board> {
+        self.0.lock().expect("the simulated board's lock")
+    }
+}
+
+impl NetFarEnd for BoardNetwork {
+    fn bind(&mut self, local: SocketAddr) -> Result<SocketAddr> {
+        let mut board = self.lock();
+        if local.port() == 0 {
+            board.host_ports += 1;
+            return Ok(SocketAddr::new(local.ip(), board.host_ports));
+        }
+        if local.port() < 1024 && board.faults.privileged_ports {
+            return Err(Error::PrivilegedPort(local));
+        }
+        Ok(local)
+    }
+
+    fn connect(&mut self, local: SocketAddr, _peer: SocketAddr) -> Result<SocketAddr> {
+        Ok(if local.ip().is_unspecified() {
+            SocketAddr::new(HOST_IP, local.port())
+        } else {
+            local
+        })
+    }
+
+    fn send(&mut self, from: SocketAddr, to: SocketAddr, datagram: &[u8]) -> Result<()> {
+        self.lock().heard_from_host(from, to, datagram);
+        Ok(())
+    }
+
+    fn receive(&mut self, local: SocketAddr) -> Option<(Vec<u8>, SocketAddr)> {
+        let mut board = self.lock();
+        let at = board
+            .to_host
+            .iter()
+            .position(|(to, _, _)| delivers_to(*to, local))?;
+        board
+            .to_host
+            .remove(at)
+            .map(|(_, from, datagram)| (datagram, from))
     }
 }
 
@@ -255,21 +446,32 @@ impl Board {
                 self.state = State::Prompt;
             }
             State::Receiving(_) => self.receive(data),
+            State::Pulling => {
+                if data.contains(&0x03) {
+                    self.client = None;
+                    self.state = State::Prompt;
+                    self.say("\r\nAbort\r\nECNT> ");
+                }
+            }
             State::Prompt => self.typed(data),
             State::Off(_) | State::Booted | State::Hung => {}
         }
     }
 
-    /// The banner lines, as unit 1 printed them.
+    /// The banner lines, as unit 1 printed them, or as public boot logs of a
+    /// W25N04KV unit print them.
     fn banner(&self) -> String {
-        let mut banner = "U-Boot 2014.04-rc1 (May 07 2026 - 04:11:46) AXON 2.5\r\n\r\n\
-            DRAM:  2 GiB\r\nNow running in RAM - U-Boot at: ffdb7000\r\n"
-            .to_string();
+        let mut banner = format!(
+            "{}\r\n\r\nDRAM:  2 GiB\r\nAN7581GT\r\nNow running in RAM - U-Boot at: \
+             ffdb7000\r\n",
+            self.chip.version
+        );
         if self.boot != Boot::NoBanner {
-            let chip = self.faults.chip.unwrap_or("_SPI_NAND_DEVICE_ID_W25N04L");
+            let chip = self.faults.chip.unwrap_or(self.chip.name);
             banner.push_str(&format!(
                 "Detected SPI NAND Flash :  {chip}, Flash Size=0x20000000\r\n\
-                 bmt pool size: {POOL} \r\nBMT & BBT Init Success \r\n"
+                 bmt pool size: {} \r\nBMT & BBT Init Success \r\n",
+                self.chip.pool
             ));
         }
         banner.push_str("In:    serial\r\nU-boot version: 2.5\r\n");
@@ -327,6 +529,8 @@ impl Board {
                         "saveenv",
                         "save environment variables to persistent storage",
                     ),
+                    ("setenv", "set environment variables"),
+                    ("tftpboot", "boot image via network using TFTP protocol"),
                 ];
                 for (name, does) in help {
                     if self.faults.missing_command != Some(name) {
@@ -334,22 +538,76 @@ impl Board {
                     }
                 }
             }
-            ["printenv", "loadaddr"] => self.say(&format!("loadaddr={LOADADDR:#x}\r\n")),
+            ["printenv", name] => match self.env.get(*name) {
+                Some(value) => self.say(&format!("{name}={value}\r\n")),
+                None => self.say(&format!("## Error: \"{name}\" not defined\r\n")),
+            },
+            ["setenv", name, value] => {
+                self.env.insert(name.to_string(), value.to_string());
+            }
+            ["tftpboot", address, name] => {
+                let address = number(address);
+                let ip = self
+                    .env
+                    .get("ipaddr")
+                    .and_then(|ip| ip.parse::<IpAddr>().ok());
+                let server = self
+                    .env
+                    .get("serverip")
+                    .and_then(|ip| ip.parse::<IpAddr>().ok());
+                let (Some(ip), Some(server)) = (ip, server) else {
+                    self.say("*** ERROR: `serverip' not set\r\n");
+                    self.say("ECNT> ");
+                    return;
+                };
+                self.say(&format!(
+                    "Using eth0 device\r\nTFTP from server {server}; our IP address is {ip}\r\n\
+                     Filename '{name}'.\r\nLoad address: {address:#x}\r\nLoading: *\x08"
+                ));
+                self.state = State::Pulling;
+                if self.faults.unasked_pulls > 0 {
+                    self.faults.unasked_pulls -= 1;
+                    return;
+                }
+                self.board_ports += 1;
+                let port = self.board_ports;
+                let asked = Options {
+                    block_size: Some(1468),
+                    timeout: Some(5),
+                    transfer_size: Some(0),
+                    window_size: None,
+                };
+                self.to_host.push_back((
+                    SocketAddr::new(server, codec::PORT),
+                    SocketAddr::new(ip, port),
+                    codec::read_request(name, &asked),
+                ));
+                self.client = Some(Client {
+                    address,
+                    port,
+                    server: None,
+                    block_size: 512,
+                    next: 1,
+                    data: Vec::new(),
+                });
+                return;
+            }
             ["flash", "read", flash, len, ram] => {
                 let (flash, len, ram) = (number(flash), number(len), number(ram));
                 self.say(&format!(
                     "read: src={flash:#x}, len={len:#x}, dst={ram:#x}\r\n"
                 ));
+                let (block, page) = (self.chip.block, self.chip.page);
                 if let Some(worn) = self.faults.worn_block
-                    && (flash / BLOCK..(flash + len).div_ceil(BLOCK)).contains(&worn)
+                    && (flash / block..(flash + len).div_ceil(block)).contains(&worn)
                 {
                     self.faults.worn_block = None;
                     self.blocks.remove(&worn);
                     self.say(&format!(
                         "ECC exceeded threshold at page {:#x}\r\nread fail at page {:#x}\r\n\
                          Update BMT success\r\n",
-                        worn * BLOCK / PAGE,
-                        worn * BLOCK / PAGE
+                        worn * block / page,
+                        worn * block / page
                     ));
                 }
                 let bytes = self.load(flash, len);
@@ -358,7 +616,8 @@ impl Board {
             ["flash", "erase", flash, len] => {
                 let (flash, len) = (number(flash), number(len));
                 self.say(&format!("erase: addr={flash:#x}, len={len:#x}\r\n"));
-                for block in flash / BLOCK..(flash + len).div_ceil(BLOCK) {
+                let size = self.chip.block;
+                for block in flash / size..(flash + len).div_ceil(size) {
                     self.blocks.remove(&block);
                 }
             }
@@ -505,34 +764,95 @@ impl Board {
 
     /// The flash's bytes, erased where nothing was written.
     fn load(&self, offset: u64, len: u64) -> Vec<u8> {
+        let size = self.chip.block;
         (offset..offset + len)
             .map(|at| {
                 self.blocks
-                    .get(&(at / BLOCK))
-                    .map_or(0xff, |block| block[(at % BLOCK) as usize])
+                    .get(&(at / size))
+                    .map_or(0xff, |block| block[(at % size) as usize])
             })
             .collect()
     }
 
     /// Program bytes the way NAND does: a bit goes from one to zero, never back.
     fn program(&mut self, offset: u64, bytes: &[u8]) {
+        let size = self.chip.block;
         for (at, &byte) in (offset..).zip(bytes) {
             let block = self
                 .blocks
-                .entry(at / BLOCK)
-                .or_insert_with(|| vec![0xff; BLOCK as usize]);
-            block[(at % BLOCK) as usize] &= byte;
+                .entry(at / size)
+                .or_insert_with(|| vec![0xff; size as usize]);
+            block[(at % size) as usize] &= byte;
         }
     }
 
     /// Put bytes on the flash, whatever was there.
     fn store(&mut self, offset: u64, bytes: &[u8]) {
+        let size = self.chip.block;
         for (at, &byte) in (offset..).zip(bytes) {
             let block = self
                 .blocks
-                .entry(at / BLOCK)
-                .or_insert_with(|| vec![0xff; BLOCK as usize]);
-            block[(at % BLOCK) as usize] = byte;
+                .entry(at / size)
+                .or_insert_with(|| vec![0xff; size as usize]);
+            block[(at % size) as usize] = byte;
+        }
+    }
+
+    /// A datagram from the host, for the TFTP client where one is running.
+    ///
+    /// The client answers from the port it asked from, as U-Boot's does, and takes
+    /// blocks only from the port the server first answered from.
+    fn heard_from_host(&mut self, from: SocketAddr, to: SocketAddr, datagram: &[u8]) {
+        let Some(client) = &mut self.client else {
+            return;
+        };
+        if to.port() != client.port || client.server.is_some_and(|server| server != from) {
+            return;
+        }
+        let me = to;
+        let mut finished = false;
+        let mut failed = None;
+        match codec::parse(datagram) {
+            Ok(Packet::OptionAck(options)) => {
+                client.server = Some(from);
+                if let Some(size) = options.block_size {
+                    client.block_size = usize::from(size);
+                }
+                self.to_host.push_back((from, me, codec::ack(0)));
+            }
+            Ok(Packet::Data { block, data }) => {
+                client.server = Some(from);
+                if block == client.next {
+                    client.data.extend_from_slice(data);
+                    client.next = client.next.wrapping_add(1);
+                    finished = data.len() < client.block_size;
+                }
+                self.to_host.push_back((from, me, codec::ack(block)));
+            }
+            Ok(Packet::Error { code, message }) => failed = Some(format!("{message} ({code})")),
+            _ => {}
+        }
+        if let Some(why) = failed {
+            self.client = None;
+            self.state = State::Prompt;
+            self.say(&format!(
+                "\r\nTFTP error: '{why}'\r\nNot retrying...\r\nECNT> "
+            ));
+        } else if finished {
+            let client = self.client.take().expect("a client is running");
+            let mut data = client.data;
+            if self.faults.garbled_pulls > 0 {
+                self.faults.garbled_pulls -= 1;
+                let middle = data.len() / 2;
+                data[middle] ^= 0x01;
+            }
+            let n = data.len();
+            self.ram_mut(client.address, n as u64)
+                .copy_from_slice(&data);
+            self.state = State::Prompt;
+            self.say(&format!(
+                "#\r\n\t 1.4 MiB/s\r\ndone\r\nBytes transferred = {n} ({n:x} hex)\r\nECNT> "
+            ));
         }
     }
 
@@ -551,16 +871,16 @@ impl Board {
                 sum.wrapping_add(u16::from(b))
             });
         page[4..8].copy_from_slice(&u32::from(sum).to_le_bytes());
-        page.resize(PAGE as usize, 0xff);
-        self.store(RAWB_BLOCK * BLOCK, &page);
+        page.resize(self.chip.page as usize, 0xff);
+        self.store(self.chip.rawb_block() * self.chip.block, &page);
     }
 
     fn set_bmt(&mut self, mapped: &[(u16, u16)]) {
-        let mut page = vec![0xffu8; PAGE as usize];
+        let mut page = vec![0xffu8; self.chip.page as usize];
         page[..3].copy_from_slice(b"BMT");
         page[3] = 1;
         page[5] = mapped.len() as u8;
-        let entries = &mut page[20..20 + 4 * POOL as usize];
+        let entries = &mut page[20..20 + 4 * self.chip.pool as usize];
         entries.fill(0);
         for (slot, (from, to)) in entries.as_chunks_mut::<4>().0.iter_mut().zip(mapped) {
             slot[..2].copy_from_slice(&from.to_le_bytes());
@@ -572,6 +892,6 @@ impl Board {
                 sum.wrapping_add(b)
             });
         page[6] = sum;
-        self.store(BMT_BLOCK * BLOCK, &page);
+        self.store(self.chip.bmt_block() * self.chip.block, &page);
     }
 }

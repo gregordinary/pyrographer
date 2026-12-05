@@ -528,23 +528,43 @@ The loader names its flash only at power-on, so each command opens the board fro
 Run the command, then power the board on. pyrographer sends nothing while the board boots, and
 stops the countdown with one Ctrl-C. It refuses a board already at its prompt.
 
-The open reads the boot banner and pins the part it names. The W25N04LV is the one part pinned.
-It runs `help`, which must list `flash`, `crc32`, `md` and `loady`. It then finds the vendor's
-two tables, the factory bad-block table and the remap table, with `flash read` and `md.b`.
+The open reads the boot banner and pins the part it names. Two parts are pinned. The W25N04LV is
+pinned by a unit's own banner. The W25N04KV, the part most units carry, is pinned from public boot
+logs `[COMMUNITY]`. It runs `help`, which must list `flash`, `crc32`, `md` and `loady`. It then
+finds the vendor's two tables, the factory bad-block table and the remap table, with `flash read`
+and `md.b`.
 
 | | |
 |---|---|
-| Sector | One erase block, 256 KiB. LBA 24 is byte 0x600000 |
+| Sector | One erase block: 256 KiB on a W25N04LV, where LBA 24 is byte 0x600000, and 128 KiB on a W25N04KV, where LBA 48 is |
 | Last sector | The logical end: the blocks below the pool, less one for each factory-bad block |
 | Partition table | None on the flash. The stock layout is in the kernel's command line |
 
 Past the logical end, the loader's command reaches the chip itself, where the vendor keeps its
 tables. A range that reaches past it is refused.
 
-**A write goes one block at a time.** `loady` puts the block in the board's RAM, and the board's
-`crc32` of it must equal the file's. A block that arrives wrong is sent again, three times at
-most. Nothing on the flash changes until the two agree. Then `flash erase` and `flash write`, and
-`flash read` into a second buffer for `crc32` again.
+**A write goes one block at a time.** The block goes to the board's RAM, and the board's `crc32`
+of it must equal the file's. A block that arrives wrong is sent again, three times at most.
+Nothing on the flash changes until the two agree. Then `flash erase` and `flash write`, and `flash
+read` into a second buffer for `crc32` again.
+
+`--via` chooses how each block reaches the board's RAM:
+
+| Route | How | A 256 KiB block |
+|---|---|---|
+| `console`, the default | `loady`, over the serial line | about 25 seconds at 115200 baud |
+| `pull` | the board's own `tftpboot`, from this machine | well under a second |
+
+```sh
+pyrographer flash 24 chainloader.itb --device ecnt@/dev/ttyUSB0 --via pull
+```
+
+The network route needs a cable to the board's network port, an address on the board's subnet,
+and port 69, as [TFTP](tftp.md#port-69) describes. The board's address is the loader's own
+`ipaddr`, or the one `--board-ip` names for the session. Before the plan, one 4 KiB load proves the
+route, and the plan names it. `serverip` changes for the session only, and nothing is saved. A
+block whose load fails is stopped with Ctrl-C and sent again, within its three attempts. The
+read-back is on the board either way, so the network shortens a write and not a `dump`.
 
 A short image is padded to its last block with `0xff`. A difference stops the write, and the
 error names the first byte that differs.

@@ -1,17 +1,19 @@
 //! The agent against a simulated stock loader, from the open to a write read back.
 
-use super::testing::{BLOCK, BMT_BLOCK, Boot, EcntBoard, Faults, LOADADDR, RAWB_BLOCK};
+use super::testing::{
+    BLOCK, BMT_BLOCK, BOARD_IP, Boot, EcntBoard, Faults, HOST_IP, LOADADDR, RAWB_BLOCK, W25N04KV,
+};
 use super::*;
 use crate::agent::{FlashAgent, ReadBack};
 use crate::image::{SyncReader, SyncWriter};
-use crate::transport::testing::{ScriptedSerial, ScriptedTransport};
+use crate::transport::testing::{ScriptedNetwork, ScriptedSerial, ScriptedTransport};
 use crate::verbs;
 use pollster::block_on;
 
 /// Where OpenWrt's chainloader goes, in blocks: 0x600000.
 const CHAINLOADER: u64 = 24;
 
-fn open(board: &EcntBoard) -> Result<UBootAgent<ScriptedSerial>> {
+fn open(board: &EcntBoard) -> Result<UBootAgent<ScriptedSerial, ScriptedNetwork>> {
     block_on(UBootAgent::open_vendor_flash(
         ScriptedSerial::far_end(board.clone()),
         &mut |_| {},
@@ -122,13 +124,71 @@ fn a_boot_without_the_banner_is_refused_before_anything_is_typed() {
 #[test]
 fn a_part_with_no_pinned_row_is_refused() {
     let board = EcntBoard::unit1().with_faults(Faults {
-        chip: Some("_SPI_NAND_DEVICE_ID_W25N04K"),
+        chip: Some("_SPI_NAND_DEVICE_ID_MX35LF4GE4AD"),
         ..Faults::default()
     });
     let Err(Error::InvalidRequest(message)) = open(&board) else {
-        panic!("the KV has no row yet");
+        panic!("a part with no row is refused");
     };
-    assert!(message.contains("_SPI_NAND_DEVICE_ID_W25N04K"), "{message}");
+    assert!(
+        message.contains("_SPI_NAND_DEVICE_ID_MX35LF4GE4AD"),
+        "{message}"
+    );
+    assert!(
+        message.contains("_SPI_NAND_DEVICE_ID_W25N04L, _SPI_NAND_DEVICE_ID_W25N04K"),
+        "{message}"
+    );
+}
+
+/// A W25N04KV unit opens on its own geometry: 128 KiB blocks, a pool of 250, and
+/// both tables in the pool, as public boot logs give it.
+#[test]
+fn a_w25n04kv_unit_opens_on_its_own_geometry() {
+    let board = EcntBoard::w25n04kv();
+    let agent = open(&board).expect("the board opens");
+
+    let flash = agent.vendor_flash();
+    assert_eq!(flash.banner.chip, "_SPI_NAND_DEVICE_ID_W25N04K");
+    assert_eq!(flash.banner.pool_blocks, 250);
+    assert_eq!((flash.part.page, flash.part.block), (2048, 0x2_0000));
+    assert_eq!(flash.system_blocks(), 3846);
+    assert_eq!(flash.rawb_block, W25N04KV.rawb_block() as u32);
+    assert_eq!(flash.bmt_block, W25N04KV.bmt_block() as u32);
+    assert_eq!(flash.logical_blocks(), 3846);
+    assert_eq!(agent.info().size_bytes, 3846 * 0x2_0000);
+    assert_eq!(agent.sector_size(), 0x2_0000);
+    assert_eq!(
+        board.commands()[2..4],
+        [
+            "flash read 0x1e0c0000 0x800 0x81820000".to_string(),
+            "md.b 0x81820000 0x200".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn a_w25n04kv_unit_takes_a_write_a_block_at_a_time() {
+    let board = EcntBoard::w25n04kv();
+    let mut agent = agent(&board);
+    let image = chainloader();
+
+    write(&mut agent, 48, &image).expect("the write lands");
+    let written = board.flash(0x60_0000, 3 * W25N04KV.block);
+    assert_eq!(&written[..image.len()], &image[..]);
+    assert!(written[image.len()..].iter().all(|&b| b == 0xff));
+    let erases = since_open(&board)
+        .iter()
+        .filter(|command| command.starts_with("flash erase"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(
+        erases,
+        [
+            "flash erase 0x600000 0x20000",
+            "flash erase 0x620000 0x20000",
+            "flash erase 0x640000 0x20000",
+        ]
+    );
 }
 
 #[test]
@@ -523,4 +583,192 @@ fn the_medium_has_no_table_to_read_erase_or_write() {
         panic!("there is no table to repair");
     };
     assert!(message.contains("no partition table"), "{message}");
+}
+
+/// Open the board and set up the network route over its own simulated port.
+fn open_by_pull(board: &EcntBoard) -> (UBootAgent<ScriptedSerial, ScriptedNetwork>, Result<Route>) {
+    let mut agent = open(board).expect("the board opens");
+    let route = block_on(agent.route_by_pull(
+        ScriptedNetwork::far_end(board.network()),
+        PullRoute::default(),
+    ));
+    (agent, route)
+}
+
+/// The route is proved by one small load before anything uses it: `serverip` is set
+/// for the session to the address that faces the board, and nothing is saved.
+#[test]
+fn the_network_route_is_proved_before_it_is_used() {
+    let board = EcntBoard::unit1();
+    let (agent, route) = open_by_pull(&board);
+    let route = route.expect("the route is proved");
+    assert_eq!(
+        route,
+        Route::Pull {
+            board: BOARD_IP,
+            server: std::net::SocketAddr::new(HOST_IP, 69),
+        }
+    );
+    assert_eq!(agent.route(), route);
+    assert_eq!(board.env("serverip").as_deref(), Some("192.168.0.10"));
+    assert_eq!(
+        since_open(&board),
+        [
+            "printenv ipaddr",
+            "printenv ipaddr",
+            "printenv serverip",
+            "setenv serverip 192.168.0.10",
+            "tftpboot 0x81840000 pyrographer-probe.bin",
+            "crc32 81840000 1000",
+        ]
+    );
+}
+
+#[test]
+fn a_write_over_the_network_lands_and_is_read_back_on_the_board() {
+    let board = EcntBoard::unit1();
+    let (agent, route) = open_by_pull(&board);
+    route.expect("the route is proved");
+    let mut agent: FlashAgent<ScriptedTransport> = FlashAgent::UBoot(Box::new(agent));
+    let image = chainloader();
+
+    let plan = block_on(verbs::plan_write(
+        &mut agent,
+        CHAINLOADER,
+        image.len() as u64,
+        None,
+    ))
+    .expect("the plan is made");
+    let said = plan.route.clone().expect("the plan names the route");
+    assert!(said.contains("tftpboot, from 192.168.0.10:69"), "{said}");
+    block_on(verbs::flash(
+        &mut agent,
+        plan.confirm(),
+        &mut SyncReader::new(&image[..]),
+        &mut |_| {},
+        &Cancel::new(),
+    ))
+    .expect("the write lands");
+
+    let written = board.flash(0x60_0000, 2 * BLOCK);
+    assert_eq!(&written[..image.len()], &image[..]);
+    assert!(written[image.len()..].iter().all(|&b| b == 0xff));
+    let commands = since_open(&board);
+    assert!(commands.iter().all(|command| !command.starts_with("loady")));
+    let first = commands
+        .iter()
+        .position(|command| command == "tftpboot 0x81800000 block24.bin")
+        .expect("the first block was pulled");
+    assert_eq!(
+        commands[first..first + 6],
+        [
+            "tftpboot 0x81800000 block24.bin".to_string(),
+            "crc32 81800000 40000".to_string(),
+            "flash erase 0x600000 0x40000".to_string(),
+            "flash write 0x600000 0x40000 0x81800000".to_string(),
+            "flash read 0x600000 0x40000 0x81840000".to_string(),
+            "crc32 0x81840000 0x40000".to_string(),
+        ]
+    );
+    assert!(
+        commands
+            .iter()
+            .any(|command| command == "tftpboot 0x81800000 block25.bin")
+    );
+    assert!(commands.iter().all(|command| !command.contains("saveenv")));
+}
+
+#[test]
+fn a_pull_that_lands_wrong_is_sent_again() {
+    let board = EcntBoard::unit1();
+    let (agent, route) = open_by_pull(&board);
+    route.expect("the route is proved");
+    board.clone().with_faults(Faults {
+        garbled_pulls: 1,
+        ..Faults::default()
+    });
+    let mut agent: FlashAgent<ScriptedTransport> = FlashAgent::UBoot(Box::new(agent));
+    let image = vec![0xa5u8; BLOCK as usize];
+
+    write(&mut agent, CHAINLOADER, &image).expect("the second pull agrees");
+    assert_eq!(board.flash(0x60_0000, BLOCK), image);
+    let pulls = since_open(&board)
+        .iter()
+        .filter(|command| command.starts_with("tftpboot 0x81800000"))
+        .count();
+    assert_eq!(pulls, 2);
+}
+
+/// A port that sends nothing is stopped with Ctrl-C, the error says nobody asked,
+/// and the agent stays in step on its console route.
+#[test]
+fn a_board_whose_port_sends_nothing_keeps_the_console_route() {
+    let board = EcntBoard::unit1().with_faults(Faults {
+        unasked_pulls: 1,
+        ..Faults::default()
+    });
+    let (agent, route) = open_by_pull(&board);
+    let Err(Error::NoRequest {
+        name, listening, ..
+    }) = route
+    else {
+        panic!("a board that never asks is no request: {route:?}");
+    };
+    assert_eq!(name, PROBE_NAME);
+    assert_eq!(listening, std::net::SocketAddr::new(HOST_IP, 69));
+    assert_eq!(agent.route(), Route::Console);
+    assert!(!agent.is_desynchronized());
+
+    let mut agent: FlashAgent<ScriptedTransport> = FlashAgent::UBoot(Box::new(agent));
+    let image = vec![0x3cu8; BLOCK as usize];
+    write(&mut agent, CHAINLOADER, &image).expect("the console route still writes");
+    assert_eq!(board.flash(0x60_0000, BLOCK), image);
+}
+
+#[test]
+fn port_69_without_privilege_is_refused_before_anything_is_typed() {
+    let board = EcntBoard::unit1().with_faults(Faults {
+        privileged_ports: true,
+        ..Faults::default()
+    });
+    let (agent, route) = open_by_pull(&board);
+    assert!(
+        matches!(route, Err(Error::PrivilegedPort(at)) if at.port() == 69),
+        "{route:?}"
+    );
+    assert_eq!(since_open(&board), ["printenv ipaddr"]);
+    assert_eq!(agent.route(), Route::Console);
+}
+
+#[test]
+fn a_loader_without_tftpboot_keeps_the_console_route() {
+    let board = EcntBoard::unit1().with_faults(Faults {
+        missing_command: Some("tftpboot"),
+        ..Faults::default()
+    });
+    let (agent, route) = open_by_pull(&board);
+    assert!(
+        matches!(&route, Err(Error::InvalidRequest(why)) if why.contains("tftpboot")),
+        "{route:?}"
+    );
+    assert!(since_open(&board).is_empty());
+    assert_eq!(agent.route(), Route::Console);
+}
+
+#[test]
+fn a_named_board_address_is_set_for_the_session() {
+    let board = EcntBoard::unit1();
+    let mut agent = open(&board).expect("the board opens");
+    let other: std::net::IpAddr = "192.168.0.2".parse().expect("an address");
+    let route = block_on(agent.route_by_pull(
+        ScriptedNetwork::far_end(board.network()),
+        PullRoute { board: Some(other) },
+    ))
+    .expect("the route is proved");
+    assert!(matches!(route, Route::Pull { board, .. } if board == other));
+    assert_eq!(board.env("ipaddr").as_deref(), Some("192.168.0.2"));
+    assert_eq!(
+        since_open(&board)[..2],
+        ["printenv ipaddr", "setenv ipaddr 192.168.0.2"]
+    );
 }
