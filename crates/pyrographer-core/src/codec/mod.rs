@@ -107,6 +107,11 @@
 //! prompt. The value `crc32` prints is one, and the size a TFTP load reports is
 //! another.
 //!
+//! [`ecnt`] reads what an EcoNet vendor U-Boot prints: the boot banner that names
+//! its flash, and the answers of its `flash` command. It also reads the two tables
+//! the vendor's NAND layer keeps on the chip, the factory bad-block table and the
+//! remap table.
+//!
 //! # Network
 //!
 //! [`tftp`] is TFTP's packets and its option extension. It also holds both ends of
@@ -129,6 +134,7 @@ pub mod contents;
 pub mod crc;
 pub mod dfu;
 pub mod dfu_alt;
+pub mod ecnt;
 pub mod fastboot;
 pub mod fat;
 pub mod fit;

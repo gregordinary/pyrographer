@@ -187,6 +187,46 @@ pub fn load_address(printed: &[u8]) -> Option<u64> {
     })
 }
 
+/// The commands `help` lists, by name.
+///
+/// `help` prints one command a line, its name, a dash and what it does. U-Boot
+/// pads the name to a column, and a name as long as the column runs into the dash.
+/// Both are from the stock loader of a Gemtek W1700K:
+///
+/// ```text
+/// crc32   - checksum calculation
+/// fip_test- fip_test - test command
+/// ```
+///
+/// A line whose text before the first dash is not one word is not a command's line,
+/// and is passed over.
+pub fn commands(printed: &[u8]) -> Vec<String> {
+    text(printed)
+        .lines()
+        .filter_map(|line| {
+            let (name, _) = line.split_once('-')?;
+            let name = name.trim();
+            (!name.is_empty() && !name.contains(char::is_whitespace)).then(|| name.to_string())
+        })
+        .collect()
+}
+
+/// The size `loady` reports once a transfer ends: `## Total Size      = 0x0004ae7c =
+/// 306812 Bytes`.
+///
+/// The hexadecimal and the decimal must agree, or the line is not read.
+/// **\[DOC\]** (`cmd/load.c`, the same line in 2014.04 and 2026.10.)
+pub fn total_size(printed: &[u8]) -> Option<u64> {
+    text(printed).lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("## Total Size")?;
+        let mut values = rest.split('=').map(str::trim).skip(1);
+        let hex = values.next()?.strip_prefix("0x")?;
+        let decimal = values.next()?.strip_suffix("Bytes")?.trim();
+        let hex = u64::from_str_radix(hex, 16).ok()?;
+        (decimal.parse::<u64>().ok()? == hex).then_some(hex)
+    })
+}
+
 /// The address `tftpsrv` listens on: `Listening for TFTP transfer on 192.168.1.1`.
 ///
 /// It is the board's `ipaddr`, as U-Boot itself reads it, so a push aimed there
@@ -325,5 +365,38 @@ mod tests {
             bytes_transferred(b"Bytes transferred = 11 (b hex)"),
             Some(11)
         );
+    }
+
+    /// Part of what `help` printed at the stock loader of a Gemtek W1700K.
+    const AXON_HELP: &[u8] = b"?       - alias for 'help'\r\n\
+        crc32   - checksum calculation\r\n\
+        efuse   - efuse - efuse command\r\n\
+        \r\n\
+        fip_test- fip_test - test command\r\n\
+        \r\n\
+        flash   - flash - flash command\r\n\
+        \r\n\
+        loady   - load binary file over serial line (ymodem mode)\r\n\
+        md      - memory display\r\n";
+
+    #[test]
+    fn the_commands_help_lists_are_read_by_name() {
+        assert_eq!(
+            commands(AXON_HELP),
+            ["?", "crc32", "efuse", "fip_test", "flash", "loady", "md"]
+        );
+        assert!(commands(b"Unknown command 'help' - try 'help'").is_empty());
+    }
+
+    #[test]
+    fn the_size_loady_reports_is_read_where_it_agrees_with_itself() {
+        let printed = b"## Total Size      = 0x0004ae7c = 306812 Bytes\r\n\
+            ## Start Addr      = 0x81800000\r\n";
+        assert_eq!(total_size(printed), Some(306_812));
+        assert_eq!(
+            total_size(b"## Total Size      = 0x0004ae7c = 306813 Bytes"),
+            None
+        );
+        assert_eq!(total_size(b"## Binary (ymodem) download aborted"), None);
     }
 }
