@@ -36,17 +36,18 @@ use pyrographer_core::codec::rockusb::{Capability, ResetMode, StorageMedium};
 use pyrographer_core::console::{self, ConsoleSink, Watched};
 
 use super::ConsoleLine;
+use pyrographer_core::codec::sha256::{self, Sha256};
 use pyrographer_core::fill::FillReport;
 use pyrographer_core::firmware;
-use pyrographer_core::image::ImageReader;
+use pyrographer_core::image::{BoxFuture, ImageReader, ImageWriter};
 use pyrographer_core::layout::{Layout, ListTarget};
 use pyrographer_core::modem::ModemEvent;
 use pyrographer_core::partition::{PartitionTable, TableFormat};
-use pyrographer_core::progress::{Cancel, Progress};
+use pyrographer_core::progress::{Cancel, Progress, ProgressSink};
 use pyrographer_core::recovery::{self, ConfirmedRecovery};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{Serial, Transport};
-use pyrographer_core::uboot::{BootPlan, ConfirmedBoot, Gadget, GadgetDevice, UBoot};
+use pyrographer_core::uboot::{BootPlan, Captured, ConfirmedBoot, Gadget, GadgetDevice, UBoot};
 use pyrographer_core::verbs::{
     self, ClonePlan, ConfirmedClone, ConfirmedFirmwareWrite, ConfirmedSegmentedWrite,
     ConfirmedWrite, FirmwarePlan, FirmwareWrite, ParamAuthorSource, ParamMedium, SegmentedPlan,
@@ -1851,6 +1852,21 @@ pub enum ConsoleTask {
     PlanBoot(String),
     /// Set the boot order and boot, for this boot only.
     Boot(ConfirmedBoot),
+    /// Copy RAM to a file over the console, each chunk checked by the board.
+    ///
+    /// It reads RAM and writes nothing on the board. What `md.b` prints is RAM's
+    /// contents, which can be a board's secrets, so none of it reaches the
+    /// transcript.
+    Capture {
+        /// The first address read.
+        address: u64,
+        /// How many bytes.
+        length: u64,
+        /// Where they go.
+        sink: BoxedWriter,
+        /// What to call the sink on screen.
+        name: String,
+    },
 }
 
 impl ConsoleTask {
@@ -1863,6 +1879,7 @@ impl ConsoleTask {
             ConsoleTask::Command(_) => "Running a command at the prompt",
             ConsoleTask::PlanBoot(_) => "Asking what the board boots from",
             ConsoleTask::Boot(_) => "Setting the boot order and booting",
+            ConsoleTask::Capture { .. } => "Capturing RAM over the console",
         }
     }
 }
@@ -1893,6 +1910,15 @@ pub enum ConsoleReport {
     /// The boot order was set and the board told to boot, for this boot only.
     /// Nothing was saved.
     Booted(String),
+    /// RAM was copied to a file, every chunk checked.
+    Captured {
+        /// What the file is called on screen.
+        name: String,
+        /// What was read, and how it was checked.
+        captured: Captured,
+        /// The SHA-256 of the bytes written to the file.
+        sha256: [u8; sha256::DIGEST_LEN],
+    },
 }
 
 /// What a running console session publishes and the frame loop reads.
@@ -1914,6 +1940,9 @@ struct ConsolePublished {
     /// tail's length stops changing once the tail is full, so it cannot serve as
     /// the key. This count only grows.
     seen: u64,
+    /// How far a capture has come, in bytes, and how many it reads in all. A
+    /// session that moves no counted bytes leaves it empty.
+    progress: Option<(u64, u64)>,
     /// Set exactly once, when the session ends, however it ends.
     ended: Option<Result<ConsoleReport, Error>>,
 }
@@ -1969,6 +1998,12 @@ impl ConsoleJob {
     /// This count only grows.
     pub fn bytes_seen(&self) -> u64 {
         lock(&self.shared).seen
+    }
+
+    /// How far a capture has come, in bytes, and how many it reads in all, or
+    /// [`None`] for a session that moves no counted bytes.
+    pub fn progress(&self) -> Option<(u64, u64)> {
+        lock(&self.shared).progress
     }
 
     /// Take the session's ending, if it has ended.
@@ -2061,7 +2096,21 @@ impl<S: Serial> ConsoleWork<S> {
                 lock(&shared).push(bytes);
                 guard.wake();
             };
-            run_console(serial, &line, task, &mut publish, &cancel).await
+            let mut advance = |event: Progress| {
+                let counted = match event {
+                    Progress::Started { total_bytes } => Some((0, total_bytes)),
+                    Progress::Advanced {
+                        done_bytes,
+                        total_bytes,
+                    } => Some((done_bytes, total_bytes)),
+                    _ => None,
+                };
+                if let Some(counted) = counted {
+                    lock(&shared).progress = Some(counted);
+                    guard.wake();
+                }
+            };
+            run_console(serial, &line, task, &mut publish, &mut advance, &cancel).await
         };
 
         guard.finish(move |published| {
@@ -2080,6 +2129,7 @@ async fn run_console<S: Serial>(
     line: &ConsoleLine,
     task: ConsoleTask,
     sink: ConsoleSink<'_>,
+    progress: ProgressSink<'_>,
     cancel: &Cancel,
 ) -> Result<ConsoleReport, Error> {
     // A watch needs no prompt and types nothing, so it never takes the line
@@ -2127,6 +2177,60 @@ async fn run_console<S: Serial>(
             let _ = uboot.drain(BOOT_WATCH_READS, sink, cancel).await;
             Ok(ConsoleReport::Booted(targets))
         }
+
+        ConsoleTask::Capture {
+            address,
+            length,
+            mut sink,
+            name,
+        } => {
+            let mut out = Hashing::new(&mut *sink);
+            // A sink that shows nothing: md.b prints the bytes being captured.
+            let captured = uboot
+                .capture(address, length, &mut out, progress, &mut |_| {}, cancel)
+                .await?;
+            out.flush().await?;
+            let sha256 = out.finish();
+            Ok(ConsoleReport::Captured {
+                name,
+                captured,
+                sha256,
+            })
+        }
+    }
+}
+
+/// A writer that hashes what it passes on, for the SHA-256 a capture reports.
+struct Hashing<'w> {
+    inner: &'w mut dyn ImageWriter,
+    hasher: Sha256,
+}
+
+impl<'w> Hashing<'w> {
+    fn new(inner: &'w mut dyn ImageWriter) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    /// The digest of everything written.
+    fn finish(self) -> [u8; sha256::DIGEST_LEN] {
+        self.hasher.finish()
+    }
+}
+
+impl ImageWriter for Hashing<'_> {
+    fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, pyrographer_core::Result<()>> {
+        Box::pin(async move {
+            self.inner.write_all(buf).await?;
+            self.hasher.update(buf);
+            Ok(())
+        })
+    }
+
+    fn flush(&mut self) -> BoxFuture<'_, pyrographer_core::Result<()>> {
+        self.inner.flush()
     }
 }
 

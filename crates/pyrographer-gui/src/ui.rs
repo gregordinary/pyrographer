@@ -877,6 +877,11 @@ fn flash_tab(app: &mut App, ui: &mut egui::Ui) {
     disks(app, ui);
     ui.add_space(8.0);
 
+    // The vendor flash behind a stock loader: the same slot and the same verbs,
+    // reached by naming a port, and a section shut until somebody opens it.
+    vendor_flash(app, ui);
+    ui.add_space(8.0);
+
     // **The board a clone copies, when one is chosen, and above the board it
     // overwrites.** The clone plan lists them in that order for the reason it
     // colors only one of them: the source is read and the target is destroyed,
@@ -1915,6 +1920,7 @@ fn device_line(device: &Chosen) -> String {
             human_bytes(disk.bytes),
             disk.bus.name()
         ),
+        Chosen::Ecnt(port) => format!("ecnt@{port}  (the vendor flash behind the stock loader)"),
     }
 }
 
@@ -1941,18 +1947,30 @@ fn board(app: &mut App, ui: &mut egui::Ui, which: Which) {
         .device
         .as_ref()
         .is_some_and(|device| device.disk().is_some());
-    let title = match (which, disk) {
-        (Which::Target, false) => "Board",
-        (Which::Target, true) => "Disk",
-        (Which::Source, false) => "Board to copy",
-        (Which::Source, true) => "Disk to copy",
+    let vendor_flash = app
+        .board(which)
+        .device
+        .as_ref()
+        .is_some_and(|device| device.ecnt().is_some());
+    let title = match (which, disk, vendor_flash) {
+        (_, _, true) => "Vendor flash",
+        (Which::Target, false, _) => "Board",
+        (Which::Target, true, _) => "Disk",
+        (Which::Source, false, _) => "Board to copy",
+        (Which::Source, true, _) => "Disk to copy",
     };
-    let column = ["Board", "Disk", "Board to copy", "Disk to copy"]
-        .into_iter()
-        .fold(
-            Column::fit(ui, &["Flash", "Loader says", "Partitions"]),
-            |column, title| column.holding(ui, title, crate::theme::section()),
-        );
+    let column = [
+        "Board",
+        "Disk",
+        "Vendor flash",
+        "Board to copy",
+        "Disk to copy",
+    ]
+    .into_iter()
+    .fold(
+        Column::fit(ui, &["Flash", "Loader says", "Partitions"]),
+        |column, title| column.holding(ui, title, crate::theme::section()),
+    );
 
     ui.group(|ui| {
         column.titled(ui, title, |ui| {
@@ -1979,6 +1997,9 @@ fn board(app: &mut App, ui: &mut egui::Ui, which: Which) {
                     mode_label(device, ui);
                 }
                 Chosen::Block(disk) => disk_label(disk, ui),
+                Chosen::Ecnt(_) => {
+                    ui.label("the stock loader's own flash command, opened from a power-on");
+                }
             }
 
             connection_controls(app, ui, which);
@@ -2005,6 +2026,29 @@ fn board(app: &mut App, ui: &mut egui::Ui, which: Which) {
 
         if let Some(disk) = app.board(which).device.as_ref().and_then(Chosen::disk) {
             disk_guards(disk, column, ui);
+        }
+
+        // The boot log of a vendor flash being opened, as it arrives, and the one
+        // thing a person can do while it waits.
+        if vendor_flash
+            && which == Which::Target
+            && let Some(log) = app.ecnt_log()
+        {
+            column.under(ui, |ui| {
+                prose(
+                    ui,
+                    "Power the board on now. pyrographer sends nothing while it boots, and stops \
+                     its countdown with one Ctrl-C. It waits about two minutes.",
+                );
+                if ui
+                    .button("Stop waiting")
+                    .explain("Stop waiting for the board to be powered on.")
+                    .clicked()
+                {
+                    app.cancel_ecnt_open();
+                }
+                transcript_box(ui, &log);
+            });
         }
 
         // Said while the disk is open, because it is the difference between this
@@ -2668,7 +2712,7 @@ fn verbs_panel(app: &mut App, ui: &mut egui::Ui) {
         // trusted. Both are properties of the device in the slot rather than of
         // the form, and both are drawn as sentences below as well as graying a
         // button, so hoist them out of the closure that draws the buttons.
-        let target_is_disk = app.target_is_disk();
+        let target_is_disk = app.target_has_no_loader();
         let can_erase = app
             .session
             .target
@@ -2754,8 +2798,8 @@ fn verbs_panel(app: &mut App, ui: &mut egui::Ui) {
             guard(
                 ui,
                 format!(
-                    "Chip version, capability, storage medium and reset are refused. \
-                     {VENDOR_VERB_ON_A_DISK}"
+                    "Chip version, capability, storage medium and reset are refused. {}",
+                    no_loader_refusal(app)
                 ),
             );
         }
@@ -3045,6 +3089,19 @@ fn image_row(app: &mut App, ui: &mut egui::Ui, column: Column) {
 const VENDOR_VERB_ON_A_DISK: &str = "A vendor protocol command needs a board to answer it. The selected device is a disk the \
      operating system owns. There is no loader on it to ask.";
 
+/// What a vendor protocol command meets on the vendor flash behind a stock loader.
+const VENDOR_VERB_ON_A_PROMPT: &str = "A vendor protocol command needs a loader on USB to answer it. The selected device is a \
+     stock loader's flash command, typed at its prompt over a serial line.";
+
+/// Why the vendor protocol commands are refused on the target in the slot.
+fn no_loader_refusal(app: &App) -> &'static str {
+    if app.target_is_disk() {
+        VENDOR_VERB_ON_A_DISK
+    } else {
+        VENDOR_VERB_ON_A_PROMPT
+    }
+}
+
 /// The buttons that read a board, and the ones that overwrite one.
 fn actions(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, now: f64) {
     let aimed = app.aim();
@@ -3059,7 +3116,19 @@ fn actions(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, now: f6
     // block write rather than ignoring it, and the window's form of that is not
     // to ask. What stands in its place is not nothing -- it is the guard that is
     // actually there, said in the same spot a person is used to reading a guard.
-    if app.target_is_disk() {
+    if app.target_has_no_loader() && !app.target_is_disk() {
+        column.row(ui, "Guarded by", |ui| {
+            ui.vertical(|ui| {
+                measured(ui, |ui| {
+                    ui.weak(
+                        "The medium: the part the banner names, and both of the vendor's tables, \
+                         read again before the first block. The board runs its own loader, so \
+                         no SoC is asked for.",
+                    );
+                });
+            });
+        });
+    } else if app.target_is_disk() {
         column.row(ui, "Guarded by", |ui| {
             ui.vertical(|ui| {
                 measured(ui, |ui| {
@@ -4236,6 +4305,7 @@ fn port_field(app: &mut App, ui: &mut egui::Ui, column: Column, which: PortField
     let port = match which {
         PortField::Recovery => &mut app.recover.port,
         PortField::Console => &mut app.console.port,
+        PortField::Flash => &mut app.ecnt.port,
     };
     let ports = &app.serial_ports;
     // Named once the field is in its column, not inside the row. The column's label
@@ -4278,6 +4348,7 @@ fn port_field(app: &mut App, ui: &mut egui::Ui, column: Column, which: PortField
                 .named(match which {
                     PortField::Recovery => "Ports on this machine, for the BootROM's port",
                     PortField::Console => "Ports on this machine, for the console's port",
+                    PortField::Flash => "Ports on this machine, for the stock loader's port",
                 })
                 .clicked();
             field
@@ -4287,6 +4358,7 @@ fn port_field(app: &mut App, ui: &mut egui::Ui, column: Column, which: PortField
         match which {
             PortField::Recovery => app.recover.port = path,
             PortField::Console => app.console.port = path,
+            PortField::Flash => app.ecnt.port = path,
         }
     }
     if relist {
@@ -4304,6 +4376,7 @@ fn port_field(app: &mut App, ui: &mut egui::Ui, column: Column, which: PortField
     let chosen = match which {
         PortField::Recovery => app.recover.port.clone(),
         PortField::Console => app.console.port.clone(),
+        PortField::Flash => app.ecnt.port.clone(),
     };
 
     column.row(ui, "Port", |ui| {
@@ -5068,7 +5141,157 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
         app.plan_boot_override(now);
     }
 
+    // A copy of RAM, read back over the console and checked chunk by chunk. It
+    // reads and writes nothing on the board, so it needs no plan.
+    let mut capture = false;
+    column
+        .field(ui, "Capture RAM", |ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut app.console.capture_address)
+                    .hint_text("0x81800000")
+                    .desired_width(SHORT_WIDTH),
+            );
+            ui.label("length");
+            ui.add(
+                egui::TextEdit::singleline(&mut app.console.capture_length)
+                    .hint_text("0x200000")
+                    .desired_width(SHORT_WIDTH),
+            )
+            .named("Capture length");
+            capture = ui
+                .add_enabled(
+                    !busy
+                        && has_port
+                        && !app.console.capture_address.trim().is_empty()
+                        && !app.console.capture_length.trim().is_empty(),
+                    egui::Button::new("Capture to a file..."),
+                )
+                .explain(
+                    "Reads the board's RAM with md.b, 64 KiB at a time, and checks each chunk \
+                     with the board's own crc32. About 2.3 KiB a second at 115200 baud.",
+                )
+                .explain_disabled("Name the address and the length, in hexadecimal.")
+                .clicked();
+            field
+        })
+        .explain("Where the capture starts in the board's RAM, in hexadecimal.");
+    column.under(ui, |ui| {
+        prose(
+            ui,
+            "A capture reads RAM and writes nothing. To capture flash, load it into RAM first \
+             with a command, and read what that command prints. On some vendor loaders, a flash \
+             read that meets a worn block rewrites the bad-block table.",
+        );
+    });
+    if capture {
+        let now = app.now();
+        app.capture_ram(now);
+    }
+
     console_command(app, ui, column, busy, has_port);
+}
+
+/// The vendor flash behind a stock loader: a port, the route, and an open from a
+/// power-on that puts it in the target slot.
+///
+/// It is shut until asked for, as the disk section is. A Gemtek W1700K's stock
+/// loader names its flash only in its boot banner, so the open waits for the board
+/// to be powered on. Once open, the vendor flash is the target like any board or
+/// disk, and the verbs below are the same ones.
+fn vendor_flash(app: &mut App, ui: &mut egui::Ui) {
+    if disclosure(ui, "Vendor flash", app.ecnt.show, Level::Section)
+        .explain("Read and write a Gemtek W1700K's flash through its stock loader's prompt.")
+        .clicked()
+    {
+        app.ecnt.show = !app.ecnt.show;
+    }
+    if !app.ecnt.show {
+        return;
+    }
+
+    let column = Column::fit(ui, &["Port", "Route", "Board address"]);
+    ui.group(|ui| {
+        prose(
+            ui,
+            "The vendor flash behind a Gemtek W1700K's stock loader. pyrographer types the \
+             loader's own flash command at its ECNT> prompt, and the board checks every block \
+             with its own crc32. The loader names its flash only at power-on, so the board is \
+             opened from one.",
+        );
+        port_field(
+            app,
+            ui,
+            column,
+            PortField::Flash,
+            "The serial port the stock loader is on",
+        );
+        network_rows(app, ui, column);
+
+        let can_open = app.can_select(Which::Target) && !app.ecnt.port.trim().is_empty();
+        column.under(ui, |ui| {
+            if ui
+                .add_enabled(can_open, egui::Button::new("Open from power-on"))
+                .explain(
+                    "Puts the vendor flash in the target slot and waits for the board to be \
+                     powered on. pyrographer sends nothing while it boots.",
+                )
+                .explain_disabled("Name the port, and wait for the target slot to be free.")
+                .clicked()
+            {
+                app.open_vendor_flash();
+            }
+        });
+        column.under(ui, |ui| {
+            prose(
+                ui,
+                "The vendor's layer remaps worn blocks on its own, and pyrographer stops at the \
+                 first line that says it did. Take a physical backup before anything else reads \
+                 or writes the flash then.",
+            );
+        });
+    });
+}
+
+/// The route rows of the vendor flash section, natively: whether each block goes
+/// over the network, and the board's address.
+#[cfg(not(target_arch = "wasm32"))]
+fn network_rows(app: &mut App, ui: &mut egui::Ui, column: Column) {
+    column
+        .field(ui, "Route", |ui| {
+            ui.checkbox(
+                &mut app.ecnt.network,
+                "Each block by the board's own tftpboot, from this machine",
+            )
+        })
+        .explain(
+            "Well under a second a block, where loady over the console takes about 25. It needs \
+             a cable to the board's network port, an address on its subnet, and the right to \
+             listen on port 69. One small load proves the route when the board opens.",
+        );
+    if app.ecnt.network {
+        column
+            .field(ui, "Board address", |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.ecnt.board_ip)
+                        .hint_text("the loader's own ipaddr")
+                        .desired_width(FIELD_WIDTH),
+                )
+            })
+            .explain(
+                "Set for this session only, and nothing is saved. Empty uses the loader's own \
+                 ipaddr.",
+            );
+    }
+}
+
+/// A browser has no UDP, so a tab's vendor flash uses its console, and says so.
+#[cfg(target_arch = "wasm32")]
+fn network_rows(_app: &mut App, ui: &mut egui::Ui, column: Column) {
+    column.row(ui, "Route", |ui| {
+        ui.weak(
+            "loady over the console. A browser has no UDP, so the network route is native only.",
+        )
+    });
 }
 
 /// The raw command line, and the one thing on this screen that is ungated.
@@ -5192,7 +5415,20 @@ fn console_job_panel(job: &crate::state::ConsoleJob, ui: &mut egui::Ui) {
                 ui.weak("stopping at the next read...");
             }
         });
-        if job.is_quiet() {
+        if let Some((done, total)) = job.progress() {
+            ui.add(
+                egui::ProgressBar::new(if total == 0 {
+                    0.0
+                } else {
+                    done as f32 / total as f32
+                })
+                .text(format!("{} of {}", human_bytes(done), human_bytes(total))),
+            );
+            ui.weak(
+                "md.b moves about 2.3 KiB a second at 115200 baud. What it prints is not shown, \
+                 because RAM can hold a board's secrets.",
+            );
+        } else if job.is_quiet() {
             ui.weak("No output yet. If the board is off, power it on.");
         }
         // **Rendered when it changes, not every frame.** `transcript()` locks the
@@ -6071,9 +6307,38 @@ fn console_report(report: &state::ConsoleReport, ui: &mut egui::Ui) {
                  previous boot order.",
             );
         }
+        state::ConsoleReport::Captured {
+            name,
+            captured,
+            sha256,
+        } => {
+            ui.strong(format!(
+                "Captured {} of RAM from {:#x} into {name}.",
+                human_bytes(captured.bytes),
+                captured.address
+            ));
+            ui.label(format!(
+                "Every chunk agreed with {}. Its CRC-32 is {:08x}.",
+                captured.check.describe(),
+                captured.crc32
+            ));
+            ui.horizontal(|ui| {
+                ui.label("SHA-256");
+                ui.monospace(hex_digest(sha256));
+            });
+            ui.weak(
+                "Nothing was written to the board. None of the bytes were shown, because RAM can \
+                 hold a board's secrets.",
+            );
+        }
         // The plan is a screen of its own, and it is showing.
         state::ConsoleReport::BootPlanned(_) => {}
     }
+}
+
+/// A digest as lowercase hex, as `sha256sum` prints it.
+fn hex_digest(digest: &[u8]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Draw the fill finding returned with a dump, a verify, or a clone (which scans
@@ -6347,6 +6612,7 @@ fn table_plan(app: &App, plan: &SegmentedPlan, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.label(match &app.session.target.device {
                 Some(Chosen::Block(_)) => "disk",
+                Some(Chosen::Ecnt(_)) => "flash",
                 _ => "board",
             });
             if let Some(device) = &app.session.target.device {
@@ -6438,6 +6704,7 @@ fn firmware_plan(app: &App, plan: &FirmwarePlan, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.label(match &app.session.target.device {
                 Some(Chosen::Block(_)) => "disk",
+                Some(Chosen::Ecnt(_)) => "flash",
                 _ => "board",
             });
             if let Some(device) = &app.session.target.device {
@@ -6613,6 +6880,13 @@ fn range_rows(plan: &WritePlan, ui: &mut egui::Ui) {
 /// pyrographer shows the bytes and reads nothing into them.
 fn loader_row(device: Option<&Chosen>, plan: &WritePlan, ui: &mut egui::Ui) {
     gate_rows(device, &plan.chip_version, &plan.soc, ui);
+    // How each block travels, where the backend has more than one way. It is
+    // the route the person chose, said where the guard rows end.
+    if let Some(route) = &plan.route {
+        ui.end_row();
+        ui.label("route");
+        ui.label(route);
+    }
 }
 
 /// The last rows of a plan: what guards this write.
@@ -6627,6 +6901,20 @@ fn loader_row(device: Option<&Chosen>, plan: &WritePlan, ui: &mut egui::Ui) {
 /// this disk for pyrographer alone, and no disk the running system rests on can be
 /// opened at all. The CLI's plan says the same two things, for the same reason.
 fn gate_rows(device: Option<&Chosen>, chip_version: &[u8], soc: &Option<Soc>, ui: &mut egui::Ui) {
+    // The vendor flash's medium stands where a loader's answer would: the part and
+    // both tables, which the write reads again before its first block.
+    if let Some(Chosen::Ecnt(_)) = device {
+        ui.label("medium");
+        ui.vertical(|ui| {
+            ui.monospace(String::from_utf8_lossy(chip_version));
+            ui.weak(
+                "The part the banner names and both of the vendor's tables, as the plan read \
+                 them. The write reads them again before its first block, and refuses a table \
+                 that changed.",
+            );
+        });
+        return;
+    }
     let Some(Chosen::Block(disk)) = device else {
         loader_rows(chip_version, soc, ui);
         return;
@@ -6816,11 +7104,10 @@ fn confirmation(app: &mut App, ui: &mut egui::Ui, now: f64) {
     // it; asking somebody to "type the address on the bus" of `/dev/sdb` would be
     // asking them to transcribe a phrase that does not describe what they are
     // looking at.
-    let disk = matches!(app.session.target.device, Some(Chosen::Block(_)));
-    let (what, hint) = if disk {
-        ("the destination disk's node", "/dev/...")
-    } else {
-        ("the destination's address on the bus", "bus:address")
+    let (what, hint) = match app.session.target.device {
+        Some(Chosen::Block(_)) => ("the destination disk's node", "/dev/..."),
+        Some(Chosen::Ecnt(_)) => ("the destination's medium and port", "ecnt@..."),
+        _ => ("the destination's address on the bus", "bus:address"),
     };
     {
         let Some(pending) = app.session.pending.as_mut() else {
@@ -8886,11 +9173,13 @@ mod tests {
         for (device, expect) in [
             (Chosen::Usb(a_device(12)), "address on the bus"),
             (Chosen::Block(a_disk("/dev/sdb", 1 << 30)), "disk's node"),
+            (Chosen::Ecnt("/dev/ttyUSB0".to_string()), "medium and port"),
         ] {
             let mut app = an_app();
             match &device {
                 Chosen::Usb(usb) => app.session.select_target(usb.clone(), usb.clone()),
                 Chosen::Block(disk) => app.session.select_target_disk(disk.clone()),
+                Chosen::Ecnt(port) => app.session.select_target_ecnt(port.clone(), port.clone()),
             };
             app.session.pending = Some(Pending {
                 plan: Plan::Write(a_plan()),
@@ -12216,6 +12505,116 @@ mod tests {
             gate.controls()
                 .iter()
                 .any(|node| gate.announced(node).as_deref() == Some("Write the partition"))
+        );
+    }
+
+    /// The vendor flash section is shut until asked for, and open it names the
+    /// port, the route and the open from a power-on.
+    #[test]
+    fn the_vendor_flash_section_opens_on_request() {
+        let mut app = an_app();
+        let shut = words_on(&mut app, Tab::Flash);
+        assert!(shut.contains("Vendor flash"), "{shut}");
+        assert!(!shut.contains("Open from power-on"), "{shut}");
+
+        app.ecnt.show = true;
+        let open = words_on(&mut app, Tab::Flash);
+        assert!(open.contains("Open from power-on"), "{open}");
+        assert!(open.contains("ECNT> prompt"), "{open}");
+        assert!(open.contains("by the board's own tftpboot"), "{open}");
+        assert!(
+            !open.contains("Board address"),
+            "only once the network is asked for: {open}"
+        );
+        app.ecnt.network = true;
+        let network = words_on(&mut app, Tab::Flash);
+        assert!(network.contains("Board address"), "{network}");
+    }
+
+    /// A vendor flash in the slot asks for no SoC, says what guards its write, and
+    /// draws the vendor protocol commands refused with its own reason.
+    #[test]
+    fn a_vendor_flash_in_the_slot_is_guarded_by_its_medium() {
+        let mut app = an_app();
+        app.session
+            .select_target_ecnt("/dev/ttyUSB0".to_string(), "/dev/ttyUSB0".to_string());
+        assert!(app.target_has_no_loader());
+        assert_eq!(app.gate_soc().expect("no SoC is asked for"), None);
+        app.form.soc = "rk3576".to_string();
+        assert_eq!(
+            app.gate_soc().expect("a name left over is not carried"),
+            None
+        );
+        assert_eq!(
+            state::coordinate(app.session.target.device.as_ref().expect("chosen")),
+            "ecnt@/dev/ttyUSB0"
+        );
+        let words = words_on(&mut app, Tab::Flash);
+        assert!(words.contains("Vendor flash"), "{words}");
+        assert!(words.contains("ecnt@/dev/ttyUSB0"), "{words}");
+    }
+
+    /// A vendor flash's plan names the medium where a loader's answer would be, and
+    /// the route each block takes.
+    #[test]
+    fn a_vendor_flash_plan_names_its_medium_and_its_route() {
+        let mut app = an_app();
+        app.session
+            .select_target_ecnt("/dev/ttyUSB0".to_string(), "/dev/ttyUSB0".to_string());
+        let identity = "_SPI_NAND_DEVICE_ID_W25N04L, 512 MiB in 256 KiB blocks; pool of 163 \
+                        blocks";
+        let plan = WritePlan {
+            chip_version: identity.as_bytes().to_vec(),
+            route: Some(
+                "Each block goes to the board's RAM by its own tftpboot, from 192.168.0.10:69, \
+                 to the board at 192.168.0.1."
+                    .to_string(),
+            ),
+            touches: Touches::NoTable,
+            pad_byte: 0xff,
+            padding_bytes: 4096,
+            ..a_plan()
+        };
+        let device = app.session.target.device.clone().expect("chosen");
+        app.session.pending = Some(Pending {
+            plan: Plan::Write(plan),
+            confirmation: Confirmation::asked_of(ConfirmBy::Coordinate, &device),
+            refused: None,
+        });
+
+        let words = words(&mut app);
+        assert!(words.contains("ecnt@/dev/ttyUSB0"), "{words}");
+        assert!(
+            words.contains("pool of 163"),
+            "the medium is shown: {words}"
+        );
+        assert!(
+            words.contains("tftpboot, from 192.168.0.10:69"),
+            "and the route: {words}"
+        );
+        assert!(words.contains("0xff"), "and the padding: {words}");
+        assert!(
+            !words.contains("loader says"),
+            "no loader answered: {words}"
+        );
+        assert!(
+            !words.contains("named SoC"),
+            "and no SoC is asked for: {words}"
+        );
+    }
+
+    /// The U-Boot section offers a RAM capture, which reads and writes nothing.
+    #[test]
+    fn the_uboot_section_offers_a_ram_capture() {
+        let mut app = an_app();
+        app.show_console = true;
+        app.console.show_uboot = true;
+        let words = words_on(&mut app, Tab::Serial);
+        assert!(words.contains("Capture RAM"), "{words}");
+        assert!(words.contains("Capture to a file"), "{words}");
+        assert!(
+            words.contains("A capture reads RAM and writes nothing"),
+            "{words}"
         );
     }
 }

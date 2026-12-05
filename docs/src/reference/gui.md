@@ -133,6 +133,38 @@ The SoC field is not drawn for a disk, because a disk runs no loader. A SoC name
 board you had open does not carry into a disk's plan. *Chip version* and the reset modes are
 drawn disabled, with the reason.
 
+## Vendor flash
+
+**Vendor flash** is a section on the *Boards and disks* tab that stays closed until you open it.
+It reaches the flash of a Gemtek W1700K through its stock loader's own `flash` command, typed at
+the `ECNT> ` prompt. The command line's
+[`--device ecnt@<port>`](cli/serial.md#the-vendor-flash-behind-a-stock-loader) does the same. It
+opens in the same slot as a board or a disk, and `dump`, `flash` and `verify` work on it.
+
+Name the serial port the stock loader is on, then choose *Open from power-on*. The loader names its
+flash only at power-on, so the window waits about two minutes for the board to be powered on. The
+board's boot log appears in the slot as it arrives, and *Stop waiting* ends the wait. pyrographer
+sends nothing while the board boots, and stops its countdown with one Ctrl-C.
+
+In the native window, *Route* chooses how each block of a write reaches the board's RAM. Unchecked,
+each block goes by `loady` over the serial line, about 25 seconds a block. Checked, the board fetches
+each block from this machine by its own `tftpboot`, in well under a second.
+
+The network route needs a cable to the board's network port, an address on its subnet, and port 69,
+as [TFTP](cli/tftp.md#port-69) describes. *Board address* sets the board's address for the session,
+where it differs from the loader's own. One small load proves the route as the board opens, so a
+route that does not work fails the open with the reason. A browser has no UDP, so a tab always uses
+the serial line.
+
+A write's plan shows the medium where a board's plan shows its loader's answer. The medium is the
+part the banner names and both of the vendor's tables, and the write reads them again before its
+first block. The plan's last row is the route, and no SoC is asked for.
+
+To confirm the write, type `ecnt@` and the port, as in `ecnt@/dev/ttyUSB0`. In a tab, pick the
+port again. *Chip version* and the reset modes are drawn disabled, with the reason.
+
+The vendor flash is `[UNVERIFIED]` against hardware.
+
 ## Uploading a loader
 
 A board in maskrom mode runs the BootROM, which serves no flash commands, so the board needs a
@@ -643,8 +675,13 @@ and moved its selection with *Down*. Ctrl-C reached the prompt, and a typed comm
 ### Driving a U-Boot prompt
 
 **U-Boot prompt**, a part of the section that starts closed, holds the remaining controls. Each row
-is a field and the buttons that use it. The fields are the prompt string, the *Gadget device* a
-gadget exposes, the *Boot order* to set, and the *Command* to type.
+is a field and the buttons that use it. The fields are:
+
+- The prompt string
+- The *Gadget device* a gadget exposes
+- The *Boot order* to set
+- The RAM to *Capture*
+- The *Command* to type
 
 Every button first interrupts the autoboot with Ctrl-C, which closes a boot menu without running
 an entry. [Driving a U-Boot prompt](cli/serial.md#driving-a-u-boot-prompt) describes what it sends
@@ -671,6 +708,18 @@ from...* never sends one. The next reset restores the board's own order.
 The override asks for a plain yes rather than a typed address, and appears as a panel instead of
 taking the whole window. It involves no second board and destroys nothing, so the typed address
 that guards against a swapped clone is not needed.
+
+#### Capture RAM
+
+*Capture to a file...* copies the board's RAM from the address and length you give, both in
+hexadecimal, as [`uboot --capture`](cli/serial.md#reading-ram-back-over-the-console) does. It asks where to save the
+file first. It reads with `md.b`, 64 KiB at a time, and checks each chunk with the board's own
+`crc32`, about 2.3 KiB a second at 115200 baud. The job's panel counts the bytes. When it ends, the
+report gives the file's CRC-32 and SHA-256.
+
+A capture reads RAM and writes nothing on the board. None of the bytes appear in the transcript,
+because RAM can hold a board's secrets. To capture flash, load it into RAM first with *Command*,
+and read what that command prints.
 
 #### Command
 

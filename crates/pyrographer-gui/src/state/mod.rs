@@ -48,6 +48,7 @@ use pyrographer_core::partition::PartitionTable;
 use pyrographer_core::recovery::{self, ConfirmedRecovery, RecoveryPlan};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{Serial, Transport};
+use pyrographer_core::uboot::agent::{PullRoute, UBootAgent};
 use pyrographer_core::uboot::{BootPlan, ConfirmedBoot, InterruptAt};
 use pyrographer_core::verbs::{
     self, ClonePlan, ConfirmedClone, ConfirmedFirmwareWrite, ConfirmedSegmentedWrite,
@@ -261,12 +262,21 @@ impl Table {
 /// for both. A disk is therefore not a flow of its own, as StarFive recovery is.
 /// A recovery target has no LBAs, no table and no geometry, so it has none of the
 /// uniform surface to disable. A disk has all of it.
+///
+/// **The vendor flash behind a stock loader is the third kind**, for the same
+/// reason. A Gemtek W1700K's stock loader reads and writes its flash through its
+/// own `flash` command, and the agent that types it has LBAs, a geometry and a
+/// read-back. It is opened from a power-on over a serial port, and the verbs are
+/// the same ones.
 #[derive(Debug, Clone)]
 pub enum Chosen {
     /// A board on the USB bus, classified from its descriptors.
     Usb(DeviceInfo),
     /// A block device the host operating system also owns.
     Block(BlockDevice),
+    /// The vendor flash behind an EcoNet stock loader's `ECNT> ` prompt, by the
+    /// name of the serial port it answers on.
+    Ecnt(String),
 }
 
 impl Chosen {
@@ -274,7 +284,7 @@ impl Chosen {
     pub fn usb(&self) -> Option<&DeviceInfo> {
         match self {
             Chosen::Usb(device) => Some(device),
-            Chosen::Block(_) => None,
+            Chosen::Block(_) | Chosen::Ecnt(_) => None,
         }
     }
 
@@ -282,7 +292,15 @@ impl Chosen {
     pub fn disk(&self) -> Option<&BlockDevice> {
         match self {
             Chosen::Block(device) => Some(device),
-            Chosen::Usb(_) => None,
+            Chosen::Usb(_) | Chosen::Ecnt(_) => None,
+        }
+    }
+
+    /// The serial port a vendor flash answers on, where this names one.
+    pub fn ecnt(&self) -> Option<&str> {
+        match self {
+            Chosen::Ecnt(port) => Some(port),
+            Chosen::Usb(_) | Chosen::Block(_) => None,
         }
     }
 }
@@ -295,6 +313,9 @@ pub struct Board<T: Transport> {
     /// [`Handle`] is the acquisition seam, and the one thing here that differs
     /// between the two builds.
     pub handle: Option<Handle>,
+    /// What it takes to open a vendor flash's serial port, where the slot holds
+    /// one: a path natively, and the browser's port object in a tab.
+    pub port: Option<platform::PortHandle>,
     /// What this slot is pointed at, for the screen. See [`Chosen`].
     ///
     /// For a board, that is its vendor, product and mode, and natively its place
@@ -332,6 +353,7 @@ impl<T: Transport> Default for Board<T> {
     fn default() -> Self {
         Self {
             handle: None,
+            port: None,
             device: None,
             connection: Connection::Disconnected,
             caps: None,
@@ -373,6 +395,17 @@ impl<T: Transport> Board<T> {
         };
     }
 
+    /// Point this slot at the vendor flash behind the stock loader on `port`,
+    /// forgetting whatever the last device said. `name` is what the port is called
+    /// on screen.
+    pub fn select_ecnt(&mut self, port: platform::PortHandle, name: String) {
+        *self = Board {
+            port: Some(port),
+            device: Some(Chosen::Ecnt(name)),
+            ..Board::default()
+        };
+    }
+
     /// Open the board, and read off what the backend can do.
     ///
     /// The caps and both refusal reasons are read here, while the agent is in
@@ -392,6 +425,7 @@ impl<T: Transport> Board<T> {
     pub fn close(&mut self) {
         *self = Board {
             handle: self.handle.clone(),
+            port: self.port.clone(),
             device: self.device.clone(),
             ..Board::default()
         };
@@ -421,6 +455,28 @@ impl<T: Transport> Board<T> {
     pub fn sector_size(&self) -> Option<u32> {
         self.connection.agent().map(FlashAgent::sector_size)
     }
+}
+
+/// Open the vendor flash behind the stock loader on `serial`, from a power-on, and
+/// set up the network route where `network` names one.
+///
+/// It is the open both builds run and the tests drive, so the window's open is
+/// the CLI's: [`UBootAgent::open_vendor_flash`], then
+/// [`UBootAgent::route_by_pull`]. The boot log goes to `sink` as it arrives, and
+/// `cancel` stops the wait for the power-on. A network route that cannot be proved
+/// fails the open, with the reason, rather than leaving a console route a person
+/// did not choose.
+pub async fn open_ecnt<T: Transport>(
+    serial: T::Line,
+    network: Option<(T::Net, PullRoute)>,
+    sink: pyrographer_core::console::ConsoleSink<'_>,
+    cancel: &pyrographer_core::progress::Cancel,
+) -> Result<FlashAgent<T>, Error> {
+    let mut agent = UBootAgent::open_vendor_flash(serial, sink, cancel).await?;
+    if let Some((net, route)) = network {
+        agent.route_by_pull(net, route).await?;
+    }
+    Ok(FlashAgent::UBoot(Box::new(agent)))
 }
 
 /// How this build asks a person to confirm a write.
@@ -568,10 +624,15 @@ impl Confirmation {
 /// likewise a path a person named. It is not the model string, for the reason a
 /// board's coordinate is not its product ID. Two identical card readers report
 /// the identical model.
+///
+/// **A vendor flash gives `ecnt@` and its port**, as the CLI's `--device` takes
+/// it. The port is the place, and the medium in front of it says what is behind
+/// the port, as the CLI's spelling does.
 pub fn coordinate(device: &Chosen) -> String {
     match device {
         Chosen::Usb(device) => usb_coordinate(device),
         Chosen::Block(disk) => disk.node.clone(),
+        Chosen::Ecnt(port) => format!("ecnt@{port}"),
     }
 }
 
@@ -1200,6 +1261,18 @@ impl<T: Transport> Session<T> {
             return false;
         }
         self.target.select_disk(disk);
+        self.pending = None;
+        true
+    }
+
+    /// Point the target slot at the vendor flash behind a stock loader. The
+    /// counterpart of [`select_target`](Self::select_target), refusing a busy slot
+    /// for exactly the same reason.
+    pub fn select_target_ecnt(&mut self, port: platform::PortHandle, name: String) -> bool {
+        if self.target.connection.is_busy() {
+            return false;
+        }
+        self.target.select_ecnt(port, name);
         self.pending = None;
         true
     }

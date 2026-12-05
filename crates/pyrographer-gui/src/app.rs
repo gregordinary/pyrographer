@@ -347,6 +347,10 @@ pub struct ConsoleForm {
     pub targets: String,
     /// One command line to type at the prompt.
     pub command: String,
+    /// Where a capture starts in the board's RAM, in hexadecimal.
+    pub capture_address: String,
+    /// How many bytes a capture reads, in hexadecimal.
+    pub capture_length: String,
     /// Whether the U-Boot half of the section is revealed. The watch needs no
     /// prompt and no board knowledge. Driving a prompt needs both, so that half is
     /// drawn only on request.
@@ -366,9 +370,39 @@ impl Default for ConsoleForm {
             gadget_dev: "mmc:0".to_string(),
             targets: String::new(),
             command: String::new(),
+            capture_address: String::new(),
+            capture_length: String::new(),
             show_uboot: false,
         }
     }
+}
+
+/// What has been typed into the vendor flash section.
+///
+/// The section opens the vendor flash behind a Gemtek W1700K's stock loader and
+/// puts it in the target slot. Natively it can also prove the network route,
+/// where each block reaches the board's RAM by its own `tftpboot`.
+#[derive(Default)]
+pub struct EcntForm {
+    /// Whether the section is drawn open. It is shut until asked for, as the disk
+    /// section is.
+    pub show: bool,
+    /// What the port is called: a path natively, and the chosen adapter's name in
+    /// a tab.
+    pub port: String,
+    /// Whether each block goes to the board's RAM over the network. Native only:
+    /// a browser has no UDP.
+    pub network: bool,
+    /// The board's address for the network route, where it is not the loader's
+    /// own `ipaddr`.
+    pub board_ip: String,
+}
+
+/// A vendor flash being opened from a power-on: the boot log so far, and the flag
+/// that stops the wait.
+pub struct EcntOpening {
+    log: Shared<Vec<u8>>,
+    cancel: pyrographer_core::progress::Cancel,
 }
 
 /// What has been chosen in the terminal's pane.
@@ -680,6 +714,8 @@ pub enum PortField {
     Recovery,
     /// The serial console form's port.
     Console,
+    /// The vendor flash section's port.
+    Flash,
 }
 
 /// The application.
@@ -699,6 +735,8 @@ pub struct App {
     pub console: ConsoleForm,
     /// What has been chosen in the terminal's pane. See [`TerminalForm`].
     pub terminal: TerminalForm,
+    /// What has been typed into the vendor flash section. See [`EcntForm`].
+    pub ecnt: EcntForm,
     /// The serial ports this machine listed when somebody last asked, for the port
     /// rows' lists. Native only: a browser lists no ports for a page.
     #[cfg(not(target_arch = "wasm32"))]
@@ -758,6 +796,12 @@ pub struct App {
 
     opening_target: Option<Slot<Result<FlashAgent<Wire>>>>,
     opening_source: Option<Slot<Result<FlashAgent<Wire>>>>,
+    /// The vendor flash being opened into the target slot, where one is. The open
+    /// answers into [`opening_target`](Self::opening_target) like any other.
+    ecnt_opening: Option<EcntOpening>,
+    /// Where a RAM capture goes, being chosen, and the range it reads.
+    picking_capture: Option<Slot<Picked<PickedSink>>>,
+    capture_range: Option<(u64, u64)>,
     picking_image: Option<Slot<Picked<PickedImage>>>,
     picking_sink: Option<Slot<Picked<PickedSink>>>,
 
@@ -821,6 +865,11 @@ pub struct App {
     /// [`recover_port`](Self::recover_port).
     #[cfg(target_arch = "wasm32")]
     console_port: Option<platform::PortHandle>,
+
+    /// The port the vendor flash section names. Web only, like
+    /// [`recover_port`](Self::recover_port).
+    #[cfg(target_arch = "wasm32")]
+    flash_port: Option<platform::PortHandle>,
 
     /// A serial port being chosen from the browser's chooser. Web only, because
     /// natively a port is typed, and typing needs no task to come back through.
@@ -916,6 +965,7 @@ impl App {
             recover: RecoverForm::default(),
             console: ConsoleForm::default(),
             terminal: TerminalForm::default(),
+            ecnt: EcntForm::default(),
             #[cfg(not(target_arch = "wasm32"))]
             serial_ports: Ok(Vec::new()),
             ingenic: IngenicForm::default(),
@@ -930,6 +980,9 @@ impl App {
             ctx,
             opening_target: None,
             opening_source: None,
+            ecnt_opening: None,
+            picking_capture: None,
+            capture_range: None,
             picking_image: None,
             picking_sink: None,
             picking_layout: None,
@@ -948,6 +1001,8 @@ impl App {
             recover_port: None,
             #[cfg(target_arch = "wasm32")]
             console_port: None,
+            #[cfg(target_arch = "wasm32")]
+            flash_port: None,
             #[cfg(target_arch = "wasm32")]
             choosing_port: None,
             #[cfg(target_arch = "wasm32")]
@@ -1052,6 +1107,7 @@ impl App {
             || self.ingenic_picking.is_some()
             || self.picking_terminal_file.is_some()
             || self.saving_terminal.is_some()
+            || self.picking_capture.is_some()
     }
 
     /// Report a failure where the next frame will show it.
@@ -1083,6 +1139,7 @@ impl App {
         self.collect_serial(now);
         self.collect_terminal_file();
         self.collect_terminal_saved();
+        self.collect_capture_sink(now);
 
         self.collect_ingenic_stage();
         self.collect_ingenic_bootstrap(now);
@@ -1124,7 +1181,10 @@ impl App {
             };
 
             match which {
-                Which::Target => self.opening_target = None,
+                Which::Target => {
+                    self.opening_target = None;
+                    self.ecnt_opening = None;
+                }
                 Which::Source => self.opening_source = None,
             }
 
@@ -1360,7 +1420,125 @@ impl App {
         }
         match self.board(which).device.clone() {
             Some(Chosen::Block(disk)) => self.open_disk(which, &disk),
+            Some(Chosen::Ecnt(_)) => self.open_ecnt(),
             _ => self.open_board(which),
+        }
+    }
+
+    /// Point the target slot at the vendor flash on the section's port, and open it
+    /// from a power-on.
+    pub fn open_vendor_flash(&mut self) {
+        if !self.can_select(Which::Target) {
+            return;
+        }
+        let port = match self.port_handle(PortField::Flash) {
+            Ok(port) => port,
+            Err(error) => return self.failed(error),
+        };
+        let name = self.ecnt.port.trim().to_string();
+        if self.session.select_target_ecnt(port, name) {
+            self.open_ecnt();
+        }
+    }
+
+    /// The network route the section asks for, natively.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ecnt_network(
+        &self,
+    ) -> Result<
+        Option<(
+            <Wire as pyrographer_core::transport::Transport>::Net,
+            pyrographer_core::uboot::agent::PullRoute,
+        )>,
+    > {
+        if !self.ecnt.network {
+            return Ok(None);
+        }
+        let typed = self.ecnt.board_ip.trim();
+        let board = if typed.is_empty() {
+            None
+        } else {
+            Some(typed.parse().map_err(|_| {
+                Error::InvalidRequest(format!(
+                    "{typed:?} is not an address. Name the board's address, like 192.168.0.1, \
+                     or leave it empty for the loader's own ipaddr"
+                ))
+            })?)
+        };
+        Ok(Some((
+            pyrographer_core::transport::UdpTransport::new(),
+            pyrographer_core::uboot::agent::PullRoute { board },
+        )))
+    }
+
+    /// A browser has no UDP, so a tab's vendor flash uses its console.
+    #[cfg(target_arch = "wasm32")]
+    fn ecnt_network(
+        &self,
+    ) -> Result<
+        Option<(
+            <Wire as pyrographer_core::transport::Transport>::Net,
+            pyrographer_core::uboot::agent::PullRoute,
+        )>,
+    > {
+        Ok(None)
+    }
+
+    /// Open the vendor flash in the target slot, from a power-on, on a task of its
+    /// own.
+    ///
+    /// The open waits up to two minutes for the board to be powered on. Its boot log
+    /// streams into [`ecnt_log`](Self::ecnt_log), and
+    /// [`cancel_ecnt_open`](Self::cancel_ecnt_open) stops the wait. The agent
+    /// answers into the target's opening slot, as a board's does.
+    fn open_ecnt(&mut self) {
+        let Some(port) = self.session.target.port.clone() else {
+            return;
+        };
+        let network = match self.ecnt_network() {
+            Ok(network) => network,
+            Err(error) => return self.failed(error),
+        };
+        let slot: Slot<Result<FlashAgent<Wire>>> = share(None);
+        self.opening_target = Some(slot.clone());
+        let log: Shared<Vec<u8>> = share(Vec::new());
+        let cancel = pyrographer_core::progress::Cancel::new();
+        self.ecnt_opening = Some(EcntOpening {
+            log: log.clone(),
+            cancel: cancel.clone(),
+        });
+
+        let wake = self.wake();
+        let log_wake = self.wake();
+        platform::spawn_answering(
+            "opening the vendor flash",
+            &slot,
+            wake,
+            move || async move {
+                let serial =
+                    platform::open_serial_at(port, pyrographer_core::transport::DEFAULT_BAUD)
+                        .await?;
+                let mut sink = |bytes: &[u8]| {
+                    lock(&log).extend_from_slice(bytes);
+                    log_wake();
+                };
+                crate::state::open_ecnt::<Wire>(serial, network, &mut sink, &cancel).await
+            },
+        );
+    }
+
+    /// The boot log of a vendor flash being opened, rendered, or [`None`] when
+    /// none is opening.
+    pub fn ecnt_log(&self) -> Option<String> {
+        self.ecnt_opening
+            .as_ref()
+            .map(|opening| pyrographer_core::codec::console::text(&lock(&opening.log)))
+    }
+
+    /// Stop waiting for a vendor flash's board to be powered on.
+    pub fn cancel_ecnt_open(&mut self) {
+        if let Some(opening) = &self.ecnt_opening {
+            opening.cancel.cancel();
         }
     }
 
@@ -2054,10 +2232,23 @@ impl App {
     /// early on a `FlashAgent::Block`. A value that travels only to be ignored will
     /// eventually be read as meaning something.
     pub fn gate_soc(&self) -> Result<Option<Soc>> {
-        if self.target_is_disk() {
+        if self.target_has_no_loader() {
             return Ok(None);
         }
         self.named_soc()
+    }
+
+    /// Whether the target runs no USB loader to ask: a disk, or the vendor flash
+    /// behind a stock loader's prompt.
+    ///
+    /// Neither answers a vendor protocol command, and neither is gated on a SoC. A
+    /// disk is guarded by the exclusive open, and a vendor flash by its medium,
+    /// which the plan reads again before the first block.
+    pub fn target_has_no_loader(&self) -> bool {
+        matches!(
+            self.session.target.device,
+            Some(Chosen::Block(_) | Chosen::Ecnt(_))
+        )
     }
 
     /// The SoC to put on a plan, with an unparseable name treated as none named.
@@ -2165,6 +2356,7 @@ impl App {
         let (typed, what) = match which {
             PortField::Recovery => (&self.recover.port, "the board is on"),
             PortField::Console => (&self.console.port, "the board's console is on"),
+            PortField::Flash => (&self.ecnt.port, "the board's stock loader is on"),
         };
         let port = typed.trim().to_string();
         if port.is_empty() {
@@ -2184,6 +2376,7 @@ impl App {
         let (held, what) = match which {
             PortField::Recovery => (&self.recover_port, "the board is on"),
             PortField::Console => (&self.console_port, "the board's console is on"),
+            PortField::Flash => (&self.flash_port, "the board's stock loader is on"),
         };
         held.clone().ok_or_else(|| {
             Error::InvalidRequest(format!(
@@ -2640,6 +2833,89 @@ impl App {
             return;
         }
         self.start_console(ConsoleTask::Command(line), now);
+    }
+
+    /// Ask where to put a copy of the board's RAM, then capture it over the
+    /// console.
+    ///
+    /// It reads RAM and writes nothing on the board, so it needs no plan. Nothing
+    /// it reads reaches the transcript, because RAM can hold a board's secrets.
+    pub fn capture_ram(&mut self, _now: f64) {
+        if self.is_picking() || self.is_console_busy() || self.is_opening_port() {
+            return;
+        }
+        let hex = |typed: &str, what: &str| {
+            let typed = typed.trim();
+            let digits = typed
+                .strip_prefix("0x")
+                .or_else(|| typed.strip_prefix("0X"))
+                .unwrap_or(typed);
+            u64::from_str_radix(digits, 16).map_err(|_| {
+                Error::InvalidRequest(format!(
+                    "{what} is hexadecimal, as U-Boot writes it, like 0x81800000, and {typed:?} \
+                     is not"
+                ))
+            })
+        };
+        let range = hex(&self.console.capture_address, "the address")
+            .and_then(|address| Ok((address, hex(&self.console.capture_length, "the length")?)));
+        let (address, length) = match range {
+            Ok(range) => range,
+            Err(error) => return self.failed(error),
+        };
+        if length == 0 {
+            return self.failed(Error::InvalidRequest(
+                "a capture needs a length of at least one byte".to_string(),
+            ));
+        }
+        // The port is checked now, so a dialog is not asked for a capture that
+        // cannot start.
+        if let Err(error) = self
+            .console_line()
+            .and(self.port_handle(PortField::Console))
+        {
+            return self.failed(error);
+        }
+
+        let slot: Slot<Picked<PickedSink>> = share(None);
+        self.picking_capture = Some(slot.clone());
+        self.capture_range = Some((address, length));
+        let suggested = format!("ram-{address:x}.bin");
+        let wake = self.wake();
+        platform::spawn_answering(
+            "choosing where to put the capture",
+            &slot,
+            wake,
+            move || async move { platform::ask_for_sink(suggested).await },
+        );
+    }
+
+    /// Where a capture goes, once somebody has chosen, and the capture started.
+    fn collect_capture_sink(&mut self, now: f64) {
+        let Some(picked) = self
+            .picking_capture
+            .as_ref()
+            .and_then(|slot| lock(slot).take())
+        else {
+            return;
+        };
+        self.picking_capture = None;
+        let Some((address, length)) = self.capture_range.take() else {
+            return;
+        };
+        match picked {
+            Ok(Some(sink)) => self.start_console(
+                ConsoleTask::Capture {
+                    address,
+                    length,
+                    sink: sink.writer,
+                    name: sink.name,
+                },
+                now,
+            ),
+            Ok(None) => {}
+            Err(error) => self.failed(error),
+        }
     }
 
     /// Ask the board what it boots from, and what an override would set: the dry
@@ -3166,6 +3442,10 @@ impl App {
                 // board. `planned_port` rests on this.
                 self.session.dismiss_boot_plan();
             }
+            PortField::Flash => {
+                self.ecnt.port = name;
+                self.flash_port = Some(port);
+            }
         }
     }
 
@@ -3305,6 +3585,20 @@ impl App {
     /// pre-select a row in it, and cannot open it without a real user gesture.
     pub fn repick(&mut self) {
         if self.is_choosing() {
+            return;
+        }
+        // A vendor flash is confirmed by its port, picked again, as a recovery is.
+        if let Some(port) = self.session.target.port.clone() {
+            let slot: Slot<Result<bool>> = share(None);
+            self.repicking = Some(slot.clone());
+            self.repick_missed = false;
+            let wake = self.wake();
+            platform::spawn_answering("confirming the port", &slot, wake, move || async move {
+                platform::ask_for_port().await.map(|picked| match picked {
+                    Some(picked) => platform::same_port(&picked, &port),
+                    None => false,
+                })
+            });
             return;
         }
         let Some(destination) = self.session.target.handle.clone() else {

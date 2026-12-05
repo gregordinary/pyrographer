@@ -26,7 +26,11 @@ use pyrographer_core::testing::{
     scripted_gpt, scripted_holdings, scripted_info, scripted_info_of, scripted_plan,
     scripted_plan_with_gpt, scripted_read, scripted_storage_medium, sector,
 };
-use pyrographer_core::transport::testing::{ScriptedSerial, ScriptedTransport, SerialStep, Step};
+use pyrographer_core::transport::testing::{
+    ScriptedNetwork, ScriptedSerial, ScriptedTransport, SerialStep, Step,
+};
+use pyrographer_core::uboot::agent::PullRoute;
+use pyrographer_core::uboot::agent::testing::{BLOCK, Boot, EcntBoard, Faults, LOADADDR};
 use pyrographer_core::uboot::{Gadget, GadgetDevice, INTERRUPT, InterruptAt};
 use pyrographer_core::verbs::{MediumAnswer, TableAction, Touches, WritePlan};
 
@@ -3343,4 +3347,167 @@ fn a_loader_watch_is_satisfied_by_a_listed_loader() {
     assert!(!LoaderWatch::satisfied_by(std::slice::from_ref(&maskrom)));
     assert!(!LoaderWatch::satisfied_by(&[]));
     assert!(LoaderWatch::satisfied_by(&[maskrom, a_device("", 0)]));
+}
+
+/// The vendor flash opens through the window's own open, from a power-on, and its
+/// boot log reaches the sink as it arrives.
+fn open_unit(board: &EcntBoard, log: &mut Vec<u8>) -> FlashAgent<ScriptedTransport> {
+    pollster::block_on(open_ecnt::<ScriptedTransport>(
+        ScriptedSerial::far_end(board.clone()),
+        None,
+        &mut |bytes: &[u8]| log.extend_from_slice(bytes),
+        &pyrographer_core::progress::Cancel::new(),
+    ))
+    .expect("the board opens")
+}
+
+/// The vendor flash goes into the target slot like a board or a disk, and a dump
+/// runs over it as a job, its block read back over the console.
+#[test]
+fn a_vendor_flash_opens_into_the_slot_and_dumps_through_a_job() {
+    let board = EcntBoard::unit1().with_flash(0x60_0000, &[0x42; 16]);
+    let mut log = Vec::new();
+    let agent = open_unit(&board, &mut log);
+    assert!(
+        String::from_utf8_lossy(&log).contains("Detected SPI NAND Flash"),
+        "the boot log streamed out"
+    );
+
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    assert!(session.select_target_ecnt("/dev/ttyUSB0".to_string(), "/dev/ttyUSB0".to_string()));
+    session.target.opened(agent);
+    assert_eq!(
+        session.target.caps.as_ref().map(|caps| caps.has_partitions),
+        Some(false)
+    );
+    assert_eq!(
+        coordinate(session.target.device.as_ref().expect("chosen")),
+        "ecnt@/dev/ttyUSB0"
+    );
+
+    let (sink, landed) = a_sink();
+    run(
+        &mut session,
+        Task::Dump {
+            lba: 24,
+            sectors: 1,
+            sink,
+            name: "block.bin".to_string(),
+        },
+    );
+    assert!(
+        matches!(session.last, Some(Ok(Report::Dumped { bytes, .. })) if bytes == BLOCK),
+        "a block was dumped"
+    );
+    let landed = lock(&landed);
+    assert_eq!(&landed[..16], &[0x42; 16]);
+    assert!(landed[16..].iter().all(|&byte| byte == 0xff));
+    assert!(session.target.connection.is_idle(), "the agent came back");
+}
+
+/// A route over the network is proved at the open, and the plan names it.
+#[test]
+fn a_vendor_flash_opened_over_the_network_names_its_route() {
+    let board = EcntBoard::unit1();
+    let agent = pollster::block_on(open_ecnt::<ScriptedTransport>(
+        ScriptedSerial::far_end(board.clone()),
+        Some((
+            ScriptedNetwork::far_end(board.network()),
+            PullRoute::default(),
+        )),
+        &mut |_| {},
+        &pyrographer_core::progress::Cancel::new(),
+    ))
+    .expect("the route is proved");
+    let route = agent.route().expect("a vendor flash names its route");
+    assert!(route.contains("by its own tftpboot"), "{route}");
+    assert!(
+        board
+            .commands()
+            .iter()
+            .any(|command| command == "tftpboot 0x81840000 pyrographer-probe.bin")
+    );
+}
+
+/// A network route that cannot be proved fails the open, rather than leaving a
+/// console route nobody chose.
+#[test]
+fn a_network_route_that_does_not_answer_fails_the_open() {
+    let board = EcntBoard::unit1().with_faults(Faults {
+        unasked_pulls: 1,
+        ..Faults::default()
+    });
+    let opened = pollster::block_on(open_ecnt::<ScriptedTransport>(
+        ScriptedSerial::far_end(board.clone()),
+        Some((
+            ScriptedNetwork::far_end(board.network()),
+            PullRoute::default(),
+        )),
+        &mut |_| {},
+        &pyrographer_core::progress::Cancel::new(),
+    ));
+    assert!(
+        matches!(opened, Err(Error::NoRequest { .. })),
+        "{:?}",
+        opened.err()
+    );
+}
+
+/// A capture reads RAM into its file, reports the SHA-256 of what it wrote, and
+/// puts none of the bytes in the transcript.
+#[test]
+fn a_capture_reads_ram_into_its_file_and_shows_none_of_it() {
+    let ram: Vec<u8> = (0..0x300u32).map(|i| (i * 13 + 7) as u8).collect();
+    let board = EcntBoard::unit1()
+        .booting(Boot::AtPrompt)
+        .with_ram(LOADADDR, &ram);
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let line = ConsoleLine {
+        prompt: "ECNT> ".to_string(),
+        ..a_console_line()
+    };
+    let (sink, landed) = a_sink();
+
+    let work = session
+        .start_console(
+            ScriptedSerial::far_end(board.clone()),
+            &line,
+            ConsoleTask::Capture {
+                address: LOADADDR,
+                length: 0x300,
+                sink,
+                name: "ram.bin".to_string(),
+            },
+            0.0,
+            no_wake(),
+        )
+        .expect("nothing else is running");
+    pollster::block_on(work.run());
+    assert!(session.harvest_console());
+
+    assert_eq!(*lock(&landed), ram);
+    let Some(Ok(Report::Console(ConsoleReport::Captured {
+        name,
+        captured,
+        sha256,
+    }))) = &session.last
+    else {
+        panic!("a capture reports what it read");
+    };
+    assert_eq!(name, "ram.bin");
+    assert_eq!(captured.bytes, 0x300);
+    let mut hasher = pyrographer_core::codec::sha256::Sha256::new();
+    hasher.update(&ram);
+    assert_eq!(*sha256, hasher.finish());
+    assert!(
+        !session.console.transcript.contains("81800000:"),
+        "md.b's rows are not shown: {}",
+        session.console.transcript
+    );
+    assert!(
+        board
+            .commands()
+            .iter()
+            .any(|command| command.starts_with("md.b"))
+    );
 }
