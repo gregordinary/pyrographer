@@ -384,7 +384,7 @@ pub async fn dump<T: Transport>(
             "{sectors} sectors of {sector_size} bytes is more bytes than a byte count can hold"
         ))
     })?;
-    let window_sectors = (WINDOW_BYTES / sector_size).max(1);
+    let window_sectors = agent.window_sectors(WINDOW_BYTES);
 
     progress(Progress::Started { total_bytes });
 
@@ -764,11 +764,13 @@ pub struct WritePlan {
     pub lba: u64,
     /// How many bytes of the image are written.
     pub image_bytes: u64,
-    /// How many zero bytes pad the final sector out to a whole one.
+    /// How many bytes pad the final sector out to a whole one.
     ///
     /// The protocol addresses sectors, so an image that does not end on a sector
     /// boundary still occupies the whole of its last one.
     pub padding_bytes: u64,
+    /// The byte the padding is made of, as [`FlashAgent::pad_byte`] gives it.
+    pub pad_byte: u8,
     /// How many sectors the write touches, image and padding together.
     pub sectors: u64,
     /// The geometry of the flash that contains the range, as the device reports it.
@@ -1072,6 +1074,7 @@ pub async fn plan_write<T: Transport>(
         ceiling,
     )?;
     planned.medium = medium;
+    planned.pad_byte = agent.pad_byte();
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
     planned.unpartitioned = read_unpartitioned(agent, &planned, &table, ceiling).await?;
     planned.fit = read_fit(agent, &planned, ceiling).await?;
@@ -1112,6 +1115,7 @@ pub async fn plan_write_partition<T: Transport>(
         ceiling,
     )?;
     planned.medium = medium;
+    planned.pad_byte = agent.pad_byte();
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
     // A partition's first sector lies inside it, so this reads nothing. It is asked
     // all the same, so both ways of aiming a write build the same plan.
@@ -1244,6 +1248,8 @@ fn plan(
         lba,
         image_bytes,
         padding_bytes,
+        // Set by the caller, which holds the agent. Zero is every backend's but one.
+        pad_byte: 0,
         sectors,
         flash,
         chip_version,
@@ -1550,6 +1556,10 @@ pub fn write_refusal<T: Transport>(agent: &FlashAgent<T>, soc: Option<Soc>) -> O
         // opened for, and answers here in the sentence `block::write_refusal`
         // produced, which is what grays the button out and says why.
         FlashAgent::Block(agent) => agent.write_refusal(),
+        // A medium gated on itself: the open pinned the part from the banner and
+        // found both of the vendor's tables, and the write compares them again
+        // before its first window. There is no SoC to name.
+        FlashAgent::UBoot(agent) => agent.write_refusal(),
     }
 }
 
@@ -1579,6 +1589,11 @@ pub fn erase_refusal<T: Transport>(agent: &FlashAgent<T>) -> Option<&'static str
             "block erase: the block layer presents storage that is always writable, with no erase \
              to drive. A write overwrites the data directly. A device that erases internally, \
              such as an SSD or an SD card, manages its own erasure.",
+        ),
+        FlashAgent::UBoot(_) => Some(
+            "vendor flash erase: a block is erased only inside a write, just before the same \
+             block is programmed and read back. An erase on its own would leave a block that \
+             reads like one the vendor retired.",
         ),
     }
 }
@@ -1633,6 +1648,13 @@ pub fn flash_agent_refusal(mode: crate::discovery::Mode) -> Option<&'static str>
 /// The refusal a partition-table write meets on a device with no device-wide LBA
 /// space, as [`raw_lba_refusal`] answers it.
 fn table_without_raw_lba<T: Transport>(agent: &FlashAgent<T>) -> Result<()> {
+    if !agent.caps().has_partitions {
+        return Err(Error::InvalidRequest(
+            "this board keeps no partition table on its flash. Its layout is in its kernel's \
+             command line, so there is no table to repair or write"
+                .to_string(),
+        ));
+    }
     match raw_lba_refusal(agent) {
         Some(why) => Err(Error::InvalidRequest(format!(
             "{why}. A partition table sits at fixed sectors of a device-wide LBA space, so this \
@@ -1761,6 +1783,12 @@ fn loader_refusal<T: Transport>(
     if let FlashAgent::Block(block) = agent {
         return block.write_refusal().map(Error::InvalidRequest);
     }
+    // A U-Boot prompt runs the board's own loader, which is not the one at risk of
+    // being wrong. Its medium is gated on itself, as the write's re-check of the
+    // vendor's tables does.
+    if let FlashAgent::UBoot(uboot) = agent {
+        return uboot.write_refusal().map(Error::InvalidRequest);
+    }
     match soc {
         None => write_refusal(agent, None).map(Error::InvalidRequest),
         Some(soc) if soc.matches(chip_version) => None,
@@ -1797,7 +1825,27 @@ fn plan_match<T: Transport>(agent: &FlashAgent<T>, plan: &WritePlan) -> Result<(
 /// named. This costs one read command, and proves that the loader that answers is
 /// the loader that will write. It also covers the time between plan and write, in
 /// which a board can re-enumerate or a loader can be swapped.
+///
+/// On a U-Boot prompt, the answer is the medium's identity, read again from the
+/// vendor's tables. It must be the one the plan recorded, or the write is refused.
 async fn reverify_loader<T: Transport>(agent: &mut FlashAgent<T>, plan: &WritePlan) -> Result<()> {
+    if let FlashAgent::UBoot(_) = agent {
+        let answered = agent.chip_version().await?;
+        if answered != plan.chip_version {
+            return Err(Error::InvalidRequest(format!(
+                "the vendor flash no longer reads as the plan described it. The plan read: {}. \
+                 Now it reads: {}. Nothing was written",
+                String::from_utf8_lossy(&plan.chip_version),
+                String::from_utf8_lossy(&answered)
+            )));
+        }
+        // Asked once: the tables were just read, and the gate's own question has
+        // no SoC in it for this backend.
+        return match loader_refusal(agent, plan.soc, &answered) {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
+        };
+    }
     reverify_loader_soc(agent, plan.soc).await
 }
 
@@ -1873,10 +1921,10 @@ impl<'a, S: Transport> ImageSource<'a, S> {
     ///
     /// `taken` is how many bytes the write has consumed so far, and `total` is how
     /// many the plan says there are. Past the end of the source, the buffer is
-    /// zero padding. The protocol addresses sectors, so an image that does not end
+    /// padding of `pad`, the destination's [`pad_byte`](FlashAgent::pad_byte). The protocol addresses sectors, so an image that does not end
     /// on a sector boundary still occupies the whole of its last sector. The tail
     /// of that sector is zeroed rather than left holding the buffer's old contents.
-    async fn fill(&mut self, taken: u64, total: u64, buf: &mut [u8]) -> Result<usize> {
+    async fn fill(&mut self, taken: u64, total: u64, buf: &mut [u8], pad: u8) -> Result<usize> {
         let wanted = (total - taken).min(buf.len() as u64) as usize;
 
         match self {
@@ -1903,7 +1951,7 @@ impl<'a, S: Transport> ImageSource<'a, S> {
             }
         }
 
-        buf[wanted..].fill(0);
+        buf[wanted..].fill(pad);
         Ok(wanted)
     }
 
@@ -2164,7 +2212,8 @@ async fn write_windows_inner<T: Transport, S: Transport>(
     }
 
     let sector_size = u64::from(agent.sector_size());
-    let window_sectors = (WINDOW_BYTES / sector_size).max(1);
+    let window_sectors = agent.window_sectors(WINDOW_BYTES);
+    let pad = agent.pad_byte();
 
     // Two buffers, one window each: what we mean to write, and what the flash
     // says it holds. Never an image, at either end.
@@ -2193,7 +2242,7 @@ async fn write_windows_inner<T: Transport, S: Transport>(
         // The source's bytes for this window, and then the padding. Only the
         // final sector of the final window can be short, so `done_bytes` is the
         // count of image bytes and the offset into the write alike.
-        let from_image = source.fill(done_bytes, image_bytes, out).await?;
+        let from_image = source.fill(done_bytes, image_bytes, out, pad).await?;
 
         agent.write(at, out).await?;
 
@@ -2220,6 +2269,19 @@ async fn write_windows_inner<T: Transport, S: Transport>(
             // buffers above do. The comparison happens below, once the device has
             // committed.
             ReadBack::AfterCommit => sent_digests.push(crc32(out)),
+            // The board reads the window back and compares it there. Only the
+            // verdict crosses the line, and a difference comes back as its offset
+            // and the byte found, as the comparison above reports one.
+            ReadBack::PerWindowOnBoard => {
+                if let Some(difference) = agent.compare_on_board(at, out).await? {
+                    let offset = difference.offset as usize;
+                    return Err(Error::VerifyMismatch {
+                        offset: done_bytes + difference.offset,
+                        found: difference.found,
+                        expected: out[offset],
+                    });
+                }
+            }
             // Refused before the loop.
             ReadBack::Impossible(_) => unreachable!("refused before any byte went out"),
         }
@@ -2317,6 +2379,11 @@ fn mismatch(
 ///
 /// A mismatch returns before the report is finished, because the verify has already
 /// failed.
+///
+/// A backend whose read-back is [`ReadBack::PerWindowOnBoard`] compares each window
+/// on the board, as its write does. Only the verdict crosses the line, so a verify
+/// over a slow console takes as long as the flash takes to read. Nothing comes back
+/// to scan for fill, and its report is empty.
 pub async fn verify<T: Transport>(
     agent: &mut FlashAgent<T>,
     lba: u64,
@@ -2326,7 +2393,8 @@ pub async fn verify<T: Transport>(
     cancel: &Cancel,
 ) -> Result<FillReport> {
     let sector_size = u64::from(agent.sector_size());
-    let window_bytes = (WINDOW_BYTES / sector_size).max(1) * sector_size;
+    let window_bytes = agent.window_sectors(WINDOW_BYTES) * sector_size;
+    let on_board = agent.read_back() == ReadBack::PerWindowOnBoard;
 
     progress(Progress::Started {
         total_bytes: image_bytes,
@@ -2346,6 +2414,32 @@ pub async fn verify<T: Transport>(
         // The image's bytes in this window, and the whole sectors that hold them.
         let want = (image_bytes - done_bytes).min(window_bytes);
         let sectors = want.div_ceil(sector_size);
+
+        if on_board {
+            let expected = &mut from_image[..want as usize];
+            image.read_exact(expected).await.map_err(|e| {
+                Error::Io(format!(
+                    "cannot read the image at byte {done_bytes}: {}. It is shorter than the \
+                     {image_bytes} bytes it was said to hold",
+                    cause(e)
+                ))
+            })?;
+            if let Some(difference) = agent.compare_on_board(at, expected).await? {
+                return Err(Error::VerifyMismatch {
+                    offset: done_bytes + difference.offset,
+                    found: difference.found,
+                    expected: expected[difference.offset as usize],
+                });
+            }
+            at += sectors;
+            done_bytes += want;
+            progress(Progress::Advanced {
+                done_bytes,
+                total_bytes: image_bytes,
+            });
+            continue;
+        }
+
         let read = &mut from_flash[..(sectors * sector_size) as usize];
         agent.read(at, read).await?;
         scanner.observe(at, read);
@@ -5509,6 +5603,7 @@ mod tests {
             lba,
             image_bytes,
             padding_bytes: image_bytes.div_ceil(512) * 512 - image_bytes,
+            pad_byte: 0,
             sectors: image_bytes.div_ceil(512),
             flash: FlashInfo {
                 size_bytes: FLASH_SECTORS * 512,

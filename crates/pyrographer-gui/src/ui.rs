@@ -6221,8 +6221,12 @@ fn write_plan(app: &App, plan: &WritePlan, ui: &mut egui::Ui) {
 
             if plan.padding_bytes > 0 {
                 ui.label("padding");
+                let pad = match plan.pad_byte {
+                    0 => "zeros".to_string(),
+                    byte => format!("{byte:#04x}"),
+                };
                 ui.monospace(format!(
-                    "{} of zeros, out to the end of the last sector",
+                    "{} of {pad}, out to the end of the last sector",
                     human_bytes(plan.padding_bytes)
                 ));
                 ui.end_row();
@@ -8334,6 +8338,7 @@ mod tests {
             lba: 16384,
             image_bytes: 4_194_304,
             padding_bytes: 0,
+            pad_byte: 0,
             sectors: 8192,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,

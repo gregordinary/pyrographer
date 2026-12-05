@@ -12,6 +12,7 @@ use crate::codec::dfu_alt::{self, AltSetting};
 use crate::codec::ingenic_boot::BootRomIdentity;
 use crate::codec::rockusb::{self, Opcode, ResetMode};
 use crate::transport::{Control, Transport};
+use crate::uboot::agent::UBootAgent;
 use crate::{Error, Result};
 use std::time::Duration;
 
@@ -45,6 +46,15 @@ pub enum ReadBack {
     /// flash can therefore be overwritten before the mismatch is found. A write plan
     /// states this before a person confirms it.
     AfterCommit,
+    /// Each window is read back on the board and compared there with the file,
+    /// before the next one is written.
+    ///
+    /// A U-Boot prompt works this way. Bringing a window back to the host over the
+    /// console costs more than writing it. So the board reads the window back into
+    /// RAM, and compares its own CRC-32 with the host's. The board's copy of the window
+    /// is checked the same way before it is written. A mismatch stops the write at
+    /// that window, and the error names the first byte that differs.
+    PerWindowOnBoard,
     /// The device cannot be read back after a write, so a write cannot be checked.
     /// The string gives the reason, in the backend's own words.
     ///
@@ -75,6 +85,11 @@ impl ReadBack {
                 "This device can be read back only after the write is committed. The whole \
                  range is written, then read back and compared. The comparison cannot be skipped, \
                  and a mismatch is found with the whole range already written."
+            }
+            ReadBack::PerWindowOnBoard => {
+                "Each window is checked by the board's own CRC-32 when it arrives in RAM, and \
+                 again after it is read back from the flash, before the next one is written. A \
+                 mismatch stops the write at that window."
             }
             ReadBack::Impossible(why) => why,
         }
@@ -146,6 +161,16 @@ pub struct Caps {
     /// serve. A raw LBA or a whole-device clone names nothing it can serve. When this
     /// is false, a front-end therefore disables both.
     pub can_address_raw_lba: bool,
+}
+
+/// Where a comparison made on the board found the flash differing from what was
+/// expected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Difference {
+    /// The first byte that differs, from the start of the bytes compared.
+    pub offset: u64,
+    /// The byte the flash holds there.
+    pub found: u8,
 }
 
 /// Flash geometry reported by a backend.
@@ -1845,6 +1870,16 @@ pub enum FlashAgent<T: Transport> {
     /// device is a file. Only its constructor is native, so on `wasm32` the variant
     /// adds only a branch that is never taken.
     Block(BlockAgent),
+    /// A bootloader prompt on a serial line, driven as a flash agent.
+    ///
+    /// Its commands are typed at the prompt, and the board's own `crc32` checks what
+    /// they moved. Its one medium is the vendor `flash` command of a Gemtek W1700K's
+    /// stock loader. [`UBootAgent`] describes it. Its line is the serial transport of
+    /// `T`'s platform, [`Transport::Line`].
+    ///
+    /// It is boxed. It holds the console's transcript and the medium's tables, and
+    /// is several times the size of every other variant.
+    UBoot(Box<UBootAgent<T::Line>>),
 }
 
 impl<T: Transport> FlashAgent<T> {
@@ -1859,6 +1894,33 @@ impl<T: Transport> FlashAgent<T> {
             // A property of the device rather than a constant of the protocol:
             // a 4Kn disk addresses in 4096-byte blocks and a 512e one in 512.
             FlashAgent::Block(agent) => agent.sector_size(),
+            // An erase block: a write starts on one and fills it.
+            FlashAgent::UBoot(agent) => agent.sector_size(),
+        }
+    }
+
+    /// How many sectors one window of a verb's loop covers, where the loop's own
+    /// window is `window_bytes`.
+    ///
+    /// A window is what a verb reads, writes and checks at a time. It is the loop's
+    /// window rounded down to whole sectors, and at least one. A U-Boot prompt moves
+    /// about 2.3 KiB a second back to the host, so its window is one sector, an erase
+    /// block. Progress then moves every block rather than every four.
+    pub fn window_sectors(&self, window_bytes: u64) -> u64 {
+        match self {
+            FlashAgent::UBoot(_) => 1,
+            _ => (window_bytes / u64::from(self.sector_size())).max(1),
+        }
+    }
+
+    /// The byte a write pads its last sector with.
+    ///
+    /// It is `0xff` on the vendor flash, the value an erased NAND page reads as, and
+    /// zero everywhere else.
+    pub fn pad_byte(&self) -> u8 {
+        match self {
+            FlashAgent::UBoot(_) => 0xff,
+            _ => 0,
         }
     }
 
@@ -1877,6 +1939,7 @@ impl<T: Transport> FlashAgent<T> {
             FlashAgent::Rockusb(agent) => agent.is_desynchronized(),
             FlashAgent::Dfu(agent) => agent.is_desynchronized(),
             FlashAgent::Block(agent) => agent.is_desynchronized(),
+            FlashAgent::UBoot(agent) => agent.is_desynchronized(),
         }
     }
 
@@ -1890,6 +1953,8 @@ impl<T: Transport> FlashAgent<T> {
             // Read from sysfs before the device was opened, unprivileged. The
             // open would have failed if it had gone stale underneath.
             FlashAgent::Block(agent) => Ok(agent.info()),
+            // Read from the banner and the tables at the open.
+            FlashAgent::UBoot(agent) => Ok(agent.info()),
         }
     }
 
@@ -1912,6 +1977,9 @@ impl<T: Transport> FlashAgent<T> {
     /// bootstrap, where a front-end carried that to it
     /// ([`DfuAgent::carry_identity`]). Otherwise it answers no bytes. A block device
     /// has no loader to ask, and returns no bytes.
+    ///
+    /// A U-Boot prompt answers with its medium's identity, read again from the
+    /// vendor's tables each time it is asked, as [`UBootAgent::identity`] describes.
     pub async fn chip_version(&mut self) -> Result<Vec<u8>> {
         match self {
             FlashAgent::Rockusb(agent) => agent.chip_version().await,
@@ -1936,6 +2004,9 @@ impl<T: Transport> FlashAgent<T> {
             // device the running system rests on, made before the device is
             // opened and with no override; see [`crate::block::write_refusal`].
             FlashAgent::Block(_) => Ok(Vec::new()),
+            // No SoC to gate on: the medium is gated on itself. The write
+            // compares this answer with the plan's before the first window.
+            FlashAgent::UBoot(agent) => agent.identity().await,
         }
     }
 
@@ -1951,7 +2022,7 @@ impl<T: Transport> FlashAgent<T> {
             // descriptor, not through a capability command. What is knowable is
             // already known by the time an agent exists.
             FlashAgent::Dfu(_) => Ok(None),
-            FlashAgent::Block(_) => Ok(None),
+            FlashAgent::Block(_) | FlashAgent::UBoot(_) => Ok(None),
         }
     }
 
@@ -1968,6 +2039,8 @@ impl<T: Transport> FlashAgent<T> {
             // The medium is the device, and the operating system has already
             // named it. There is no second one to be pointed at.
             FlashAgent::Block(_) => Ok(None),
+            // One medium, named by the banner the open read.
+            FlashAgent::UBoot(_) => Ok(None),
         }
     }
 
@@ -1989,6 +2062,9 @@ impl<T: Transport> FlashAgent<T> {
             FlashAgent::Block(_) => Err(Error::NotImplemented(
                 "a block device has no storage medium to switch: the device is the medium",
             )),
+            FlashAgent::UBoot(_) => Err(Error::NotImplemented(
+                "the stock loader's flash command addresses one medium, and has none to switch",
+            )),
         }
     }
 
@@ -1999,7 +2075,9 @@ impl<T: Transport> FlashAgent<T> {
     pub fn known_medium(&self) -> KnownMedium {
         match self {
             FlashAgent::Rockusb(agent) => agent.medium,
-            FlashAgent::Dfu(_) | FlashAgent::Block(_) => KnownMedium::NotAsked,
+            FlashAgent::Dfu(_) | FlashAgent::Block(_) | FlashAgent::UBoot(_) => {
+                KnownMedium::NotAsked
+            }
         }
     }
 
@@ -2013,6 +2091,7 @@ impl<T: Transport> FlashAgent<T> {
             FlashAgent::Rockusb(agent) => agent.read(lba, buf).await,
             FlashAgent::Dfu(agent) => agent.read(lba, buf).await,
             FlashAgent::Block(agent) => agent.read_at(lba, buf),
+            FlashAgent::UBoot(agent) => agent.read(lba, buf).await,
         }
     }
 
@@ -2037,6 +2116,29 @@ impl<T: Transport> FlashAgent<T> {
             // [`ReadBack::AfterCommit`], which is the consequence for the verb.
             FlashAgent::Dfu(agent) => agent.write(lba, data).await,
             FlashAgent::Block(agent) => agent.write_at(lba, data),
+            // Into RAM, checked by the board's crc32, then erased and programmed.
+            // The read-back is `compare_on_board`, which the write loop calls next.
+            FlashAgent::UBoot(agent) => agent.write(lba, data).await,
+        }
+    }
+
+    /// Compare the sectors from `lba` with `expected` on the board, and say where
+    /// they first differ, or [`None`].
+    ///
+    /// It is the read-back of [`ReadBack::PerWindowOnBoard`]. Only a backend that
+    /// answers so implements it, and every other one refuses with
+    /// [`Error::NotImplemented`]. The flash's bytes stay on the board, and only the
+    /// verdict crosses the line.
+    pub async fn compare_on_board(
+        &mut self,
+        lba: u64,
+        expected: &[u8],
+    ) -> Result<Option<Difference>> {
+        match self {
+            FlashAgent::UBoot(agent) => agent.compare_on_board(lba, expected).await,
+            _ => Err(Error::NotImplemented(
+                "this backend reads back to the host, and compares nothing on the device",
+            )),
         }
     }
 
@@ -2062,6 +2164,9 @@ impl<T: Transport> FlashAgent<T> {
             // submitted -- and it returns no region, because the read-back
             // already happened window by window.
             FlashAgent::Block(agent) => agent.flush().map(|()| None),
+            // Each block is on the flash, and read back, by the time its window
+            // ends.
+            FlashAgent::UBoot(_) => Ok(None),
         }
     }
 
@@ -2076,7 +2181,7 @@ impl<T: Transport> FlashAgent<T> {
     /// partway. [`abandon_write`](Self::abandon_write) handles the second case.
     pub fn holds_uncommitted_write(&self) -> bool {
         match self {
-            FlashAgent::Rockusb(_) | FlashAgent::Block(_) => false,
+            FlashAgent::Rockusb(_) | FlashAgent::Block(_) | FlashAgent::UBoot(_) => false,
             FlashAgent::Dfu(agent) => agent.has_open_download(),
         }
     }
@@ -2093,7 +2198,7 @@ impl<T: Transport> FlashAgent<T> {
     /// successful write.
     pub async fn abandon_write(&mut self) -> Result<()> {
         match self {
-            FlashAgent::Rockusb(_) | FlashAgent::Block(_) => Ok(()),
+            FlashAgent::Rockusb(_) | FlashAgent::Block(_) | FlashAgent::UBoot(_) => Ok(()),
             FlashAgent::Dfu(agent) => agent.abandon_download().await,
         }
     }
@@ -2130,6 +2235,9 @@ impl<T: Transport> FlashAgent<T> {
             // without them a read-back here would confirm a write that a
             // mounted filesystem later overwrites -- measured, not feared.
             FlashAgent::Block(_) => ReadBack::PerWindow,
+            // Over the console a window costs more to bring back than to write, so
+            // the board compares it, by its own crc32, against the host's.
+            FlashAgent::UBoot(_) => ReadBack::PerWindowOnBoard,
         }
     }
 
@@ -2163,6 +2271,9 @@ impl<T: Transport> FlashAgent<T> {
                 past_last: u64::MAX,
                 why: "no sector address can name it",
             },
+            // Past the logical end, two addresses name one block and the pool,
+            // where the vendor keeps its tables, is reachable.
+            FlashAgent::UBoot(agent) => agent.address_ceiling(),
         }
     }
 
@@ -2179,6 +2290,10 @@ impl<T: Transport> FlashAgent<T> {
             FlashAgent::Block(_) => Err(Error::NotImplemented(
                 "a block device has no erase to drive: the block layer presents storage that is \
                  always writable, and a write overwrites it directly",
+            )),
+            FlashAgent::UBoot(_) => Err(Error::NotImplemented(
+                "the stock loader's flash erase runs only inside a write, just before the same \
+                 block is programmed and read back",
             )),
         }
     }
@@ -2199,6 +2314,10 @@ impl<T: Transport> FlashAgent<T> {
             FlashAgent::Block(_) => Err(Error::NotImplemented(
                 "a block device has no reset: it is storage, not a board in a bootstrap mode, and \
                  there is no session to end",
+            )),
+            FlashAgent::UBoot(_) => Err(Error::NotImplemented(
+                "pyrographer does not reset a board at its prompt. Power-cycle it, or type reset at \
+                 a terminal",
             )),
         }
     }
@@ -2245,6 +2364,9 @@ impl<T: Transport> FlashAgent<T> {
             // carries its ordinary meaning here only because the open held the
             // device exclusively and uncached; see [`crate::block`].
             FlashAgent::Block(agent) => agent.caps(),
+            // It reads, so it verifies, and it addresses the logical flash by
+            // block. It keeps no partition table on the flash.
+            FlashAgent::UBoot(agent) => agent.caps(),
         }
     }
 
@@ -2266,6 +2388,7 @@ impl<T: Transport> FlashAgent<T> {
             FlashAgent::Dfu(agent) => Some(agent.alt_settings()),
             // Its table is on the device, where the probe belongs.
             FlashAgent::Block(_) => None,
+            FlashAgent::UBoot(_) => None,
         }
     }
 }

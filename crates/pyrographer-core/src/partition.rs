@@ -379,10 +379,20 @@ impl Overlap {
 /// the parameter search runs. A damaged primary is reported only while its
 /// signature survives. The MBR probe that follows finds the disk's protective MBR,
 /// which is not an MBR table, so such a disk reads as having no table.
+///
+/// # A flash with no table
+///
+/// A backend whose [`Caps::has_partitions`](crate::agent::Caps::has_partitions) is
+/// false keeps no table on its flash, and nothing is read. The vendor flash behind
+/// a Gemtek W1700K's stock loader is one. Its layout is in its kernel's command
+/// line, and every sector read over its console takes minutes.
 pub async fn read<T: Transport>(
     agent: &mut FlashAgent<T>,
     flash: &FlashInfo,
 ) -> Result<Option<PartitionTable>> {
+    if !agent.caps().has_partitions {
+        return Ok(None);
+    }
     // A DFU board hands its partitions over as alt-settings in its descriptors, not
     // as a table on the flash, so there is nothing to probe: the table is built
     // from what the agent already knows, and no read command is sent. This is the

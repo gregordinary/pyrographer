@@ -66,6 +66,8 @@ pyrographer info --device 003:14
 
 The bus and address distinguish two identical boards, which share a product ID.
 
-`--device` also names a block device by its node, as in `--device /dev/sdb`. The leading slash
-distinguishes the two forms. pyrographer never chooses a block device by default, so `--device`
-is the only way to select one.
+`--device` also names a block device by its node, as in `--device /dev/sdb`. It names a flash
+behind a bootloader prompt by its medium and its serial port, as in `--device ecnt@/dev/ttyUSB0`,
+which [Serial lines](serial.md#the-vendor-flash-behind-a-stock-loader) describes. A bus and
+address begins with a digit, a node with a slash, and a medium with a letter. pyrographer never
+chooses a block device or a medium by default, so `--device` is the only way to select one.

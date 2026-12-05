@@ -37,6 +37,7 @@ use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::recovery::{self, RecoveryPlan, RecoveryRequest};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UsbTransport, Wiretap};
+use pyrographer_core::uboot::agent::UBootAgent;
 use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, InterruptAt, UBoot};
 use pyrographer_core::verbs::{
     ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer, ParamAuthorSource,
@@ -869,9 +870,14 @@ fn cmd_info(mut args: pico_args::Arguments) -> Run {
         verbs::info(&mut agent).await
     })?;
 
-    if let Some(id) = &info.chip_id {
-        let hex: Vec<String> = id.iter().map(|b| format!("{b:02x}")).collect();
-        println!("Flash ID:     {}", hex.join(" "));
+    match (&device, &info.chip_id) {
+        // The stock loader names its chip in words, and the open printed it whole.
+        (Chosen::Ecnt(_), Some(id)) => println!("Flash chip:   {}", String::from_utf8_lossy(id)),
+        (_, Some(id)) => {
+            let hex: Vec<String> = id.iter().map(|b| format!("{b:02x}")).collect();
+            println!("Flash ID:     {}", hex.join(" "));
+        }
+        (_, None) => {}
     }
     println!(
         "Flash size:   {} ({} sectors of {} bytes)",
@@ -1518,6 +1524,12 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
                 disk.node
             )));
         }
+        (Chosen::Ecnt(port), Some(_)) => {
+            return Err(CliError::Usage(format!(
+                "--stage1 bootstraps an Ingenic board in its boot ROM before the write, and \
+                 ecnt@{port} is a bootloader prompt"
+            )));
+        }
         (device, None) => (device, None),
     };
 
@@ -1711,14 +1723,18 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
     let last_byte = ((plan.lba + plan.sectors) * sector_size).saturating_sub(1);
     let total = plan.image_bytes + plan.padding_bytes;
 
-    let padding = if plan.padding_bytes == 0 {
-        String::new()
-    } else {
-        format!(
+    let padding = match (plan.padding_bytes, plan.pad_byte) {
+        (0, _) => String::new(),
+        (bytes, 0) => format!(
             ", padded with {} to {}",
-            human_bytes(plan.padding_bytes),
+            human_bytes(bytes),
             human_bytes(total)
-        )
+        ),
+        (bytes, pad) => format!(
+            ", padded with {} of {pad:#04x} to {}",
+            human_bytes(bytes),
+            human_bytes(total)
+        ),
     };
 
     format!(
@@ -1766,6 +1782,7 @@ impl Chosen {
             // would be the one line of the plan a person reads to check they are
             // pointed at the right thing.
             Chosen::Block(device) => device.node.clone(),
+            Chosen::Ecnt(port) => format!("the vendor flash behind {port}"),
         }
     }
 
@@ -1785,6 +1802,13 @@ impl Chosen {
                  opened. Drop --soc.",
                 soc.name(),
                 device.node
+            ))),
+            (Chosen::Ecnt(port), Some(soc)) => Err(CliError::Usage(format!(
+                "--soc {} gates a write on the answer a loader gives, and ecnt@{port} runs the \
+                 board's own loader. This write is gated instead on the medium: the part the \
+                 banner names, and both of the vendor's tables, read again before the first \
+                 block. Drop --soc.",
+                soc.name()
             ))),
             _ => Ok(()),
         }
@@ -1807,6 +1831,7 @@ impl Chosen {
                 Some(model) => format!("{} ({model})", device.node),
                 None => device.node.clone(),
             },
+            Chosen::Ecnt(port) => format!("the stock loader's vendor flash on {port}"),
         }
     }
 
@@ -1820,6 +1845,7 @@ impl Chosen {
         match self {
             Chosen::Usb(device) => format!("{}:{}", device.bus_id, device.device_address),
             Chosen::Block(device) => device.node.clone(),
+            Chosen::Ecnt(port) => format!("ecnt@{port}"),
         }
     }
 
@@ -1831,13 +1857,14 @@ impl Chosen {
                 format!("{:04x}:{:04x}", device.vendor_id, device.product_id)
             }
             Chosen::Block(device) => device.node.clone(),
+            Chosen::Ecnt(port) => format!("ecnt@{port}"),
         }
     }
 
     /// The label on the geometry line: what the sectors belong to.
     fn medium_word(&self) -> &'static str {
         match self {
-            Chosen::Usb(_) => "flash",
+            Chosen::Usb(_) | Chosen::Ecnt(_) => "flash",
             Chosen::Block(_) => "device",
         }
     }
@@ -1867,6 +1894,15 @@ impl Chosen {
                  nothing else\n               holding it. No disk the running system rests on \
                  can be opened.\n",
                 device.name
+            ),
+            // The medium's identity stands where a loader's answer would. The
+            // write reads both tables again before its first block, and refuses
+            // one that changed since this plan.
+            Chosen::Ecnt(_) => format!(
+                "  medium       {}\n  gated        on the medium. The write reads both tables \
+                 again before its first\n               block, and refuses one that changed \
+                 since this plan.\n",
+                String::from_utf8_lossy(chip_version)
             ),
         }
     }
@@ -5126,15 +5162,18 @@ fn render_boot_plan(port: &str, plan: &BootPlan) -> String {
 
 /// How a person names the device to act on.
 ///
-/// There are two spellings, for two kinds of device. A board is named by the bus
-/// and address the operating system gave it, exactly as `list` prints them.
+/// There are three spellings, for three kinds of device. A board is named by the
+/// bus and address the operating system gave it, exactly as `list` prints them.
 /// Naming one is copying a column, not composing it. It is deliberately not named
 /// by product ID, because two identical boards share one, and telling them apart
 /// is why the selector exists. A block device is named by its node, such as
-/// `/dev/sdb`, the name the rest of the machine already uses for it.
+/// `/dev/sdb`, the name the rest of the machine already uses for it. A flash
+/// behind a bootloader prompt is named by the medium and the serial port the
+/// prompt is on, `ecnt@/dev/ttyUSB0`, because a serial line does not say what is
+/// on its far end.
 ///
-/// The leading slash separates the two spellings, and nothing else is needed. A
-/// bus and address never begins with one, and a device node always does.
+/// A medium's name begins with a letter and carries an `@`. A bus and address
+/// begins with a digit, and a device node with a slash.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DeviceSelector {
     /// A board on the USB bus, by bus and address.
@@ -5146,6 +5185,9 @@ enum DeviceSelector {
     },
     /// A block device the host operating system also owns, by its node path.
     Block(String),
+    /// The vendor flash behind an EcoNet stock loader's `ECNT> ` prompt, by the
+    /// serial port the prompt is on.
+    Ecnt(String),
 }
 
 impl DeviceSelector {
@@ -5156,7 +5198,7 @@ impl DeviceSelector {
                 bus_id,
                 device_address,
             } => device.bus_id == *bus_id && device.device_address == *device_address,
-            DeviceSelector::Block(_) => false,
+            DeviceSelector::Block(_) | DeviceSelector::Ecnt(_) => false,
         }
     }
 }
@@ -5167,6 +5209,17 @@ impl std::str::FromStr for DeviceSelector {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         if s.starts_with('/') {
             return Ok(DeviceSelector::Block(s.to_string()));
+        }
+        if let Some((medium, port)) = s.split_once('@') {
+            return match medium {
+                "ecnt" if !port.is_empty() => Ok(DeviceSelector::Ecnt(port.to_string())),
+                "ecnt" => Err(format!("'{s}' names no serial port after the @")),
+                _ => Err(format!(
+                    "'{medium}' is not a medium pyrographer drives at a bootloader prompt. It \
+                     drives ecnt, the vendor flash behind an EcoNet stock loader, as in \
+                     ecnt@/dev/ttyUSB0"
+                )),
+            };
         }
         let (bus_id, address) = s.split_once(':').ok_or_else(|| {
             format!(
@@ -5193,6 +5246,7 @@ impl fmt::Display for DeviceSelector {
                 device_address,
             } => write!(f, "{bus_id}:{device_address}"),
             DeviceSelector::Block(node) => write!(f, "{node}"),
+            DeviceSelector::Ecnt(port) => write!(f, "ecnt@{port}"),
         }
     }
 }
@@ -5205,8 +5259,12 @@ impl fmt::Display for DeviceSelector {
 fn device_option(
     args: &mut pico_args::Arguments,
 ) -> std::result::Result<Option<DeviceSelector>, CliError> {
-    args.opt_value_from_str("--device")
-        .map_err(|e| CliError::Usage(format!("--device names a device as bus:address: {e}")))
+    args.opt_value_from_str("--device").map_err(|e| {
+        CliError::Usage(format!(
+            "--device names a board as bus:address, a disk as /dev/sdb, or a flash behind a \
+             bootloader prompt as ecnt@<port>: {e}"
+        ))
+    })
 }
 
 /// The device a verb acts on, once it has been chosen.
@@ -5217,14 +5275,20 @@ fn device_option(
 /// its sectors. It is the only target on which a mistake destroys the machine
 /// pyrographer is running on, rather than the board.
 ///
-/// The two share the agent. [`FlashAgent::Block`] carries no transport, so both
-/// open into the same `FlashAgent<UsbTransport>`, and every verb in this file is
-/// written once for both.
+/// The three share the agent. [`FlashAgent::Block`] carries no transport, and
+/// [`FlashAgent::UBoot`] carries the native serial line, so all three open into the
+/// same `FlashAgent<UsbTransport>`. Every verb in this file is written once for
+/// all of them.
+///
+/// The third is a flash behind a bootloader prompt, which pyrographer reaches by
+/// typing at the prompt. Like a disk, it is never chosen by default.
 enum Chosen {
     /// A board on the USB bus.
     Usb(DeviceInfo),
     /// A block device the host operating system also owns.
     Block(BlockDevice),
+    /// The vendor flash behind an EcoNet stock loader, by its serial port.
+    Ecnt(String),
 }
 
 impl Chosen {
@@ -5258,6 +5322,9 @@ impl Chosen {
                 }
                 out
             }
+            Chosen::Ecnt(port) => {
+                format!("Device:       the vendor flash behind the stock loader on {port}\n")
+            }
         }
     }
 
@@ -5284,6 +5351,7 @@ impl Chosen {
             // Not async, and not awaited: opening a file is a syscall that
             // returns. The seam is async because a USB device's is.
             Chosen::Block(device) => Ok(FlashAgent::Block(blockcli::open(device)?)),
+            Chosen::Ecnt(port) => open_ecnt(port).await,
         }
     }
 
@@ -5308,8 +5376,29 @@ impl Chosen {
                  operating system owns. There is no loader on it to ask.",
                 device.node
             ))),
+            Chosen::Ecnt(port) => Err(CliError::Usage(format!(
+                "`{verb}` speaks a USB protocol to a board, and ecnt@{port} is a bootloader \
+                 prompt on a serial line"
+            ))),
         }
     }
+}
+
+/// Open the vendor flash behind the stock loader on `port`, from a power-on.
+///
+/// The loader names its flash only in its boot banner, so the board is powered on
+/// while this waits. Its boot log is shown as it arrives. Nothing typed after the
+/// prompt is shown, because what `md.b` prints is the flash's contents.
+async fn open_ecnt(port: &str) -> Result<FlashAgent<UsbTransport>> {
+    let serial = SerialTransport::open_at(port, DEFAULT_BAUD)?;
+    eprintln!(
+        "Power the board on now. pyrographer waits for the stock loader's boot banner on \
+         {port} and stops its countdown."
+    );
+    let agent = UBootAgent::open_vendor_flash(serial, &mut echo_console, &Cancel::new()).await?;
+    eprintln!();
+    eprintln!("Opened: {}", agent.vendor_flash().identity());
+    Ok(FlashAgent::UBoot(Box::new(agent)))
 }
 
 /// The block layer, where there is one.
@@ -5369,10 +5458,12 @@ mod blockcli {
 /// disk the system is running from. Only a block device a person names is acted
 /// on.
 fn choose_target(selector: Option<&DeviceSelector>) -> std::result::Result<Chosen, CliError> {
-    if let Some(DeviceSelector::Block(node)) = selector {
-        return choose_block(node).map(Chosen::Block);
+    match selector {
+        Some(DeviceSelector::Block(node)) => choose_block(node).map(Chosen::Block),
+        // A port is opened, not listed: what answers on it is found out at the open.
+        Some(DeviceSelector::Ecnt(port)) => Ok(Chosen::Ecnt(port.clone())),
+        _ => choose_device(selector).map(Chosen::Usb),
     }
-    choose_device(selector).map(Chosen::Usb)
 }
 
 /// The block device with this node, out of the ones the kernel lists.
@@ -6510,6 +6601,7 @@ mod tests {
             lba: 64,
             image_bytes: (43648 - 64) * 512,
             padding_bytes: 0,
+            pad_byte: 0,
             sectors: 43648 - 64,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
@@ -6583,6 +6675,7 @@ mod tests {
                 lba: 0,
                 image_bytes: 8 * 512,
                 padding_bytes: 0,
+                pad_byte: 0,
                 sectors: 8,
                 flash: FlashInfo {
                     size_bytes: 122_142_720 * 512,
@@ -6853,6 +6946,7 @@ mod tests {
             lba: 2048,
             image_bytes: 4096,
             padding_bytes: 0,
+            pad_byte: 0,
             sectors: 8,
             flash: FlashInfo {
                 size_bytes: 31_914_983_424,
@@ -6892,6 +6986,79 @@ mod tests {
         );
     }
 
+    /// A flash behind a bootloader prompt is named by its medium and its port, and
+    /// a medium pyrographer does not drive is refused by name.
+    #[test]
+    fn a_flash_behind_a_prompt_is_named_by_its_medium_and_port() {
+        let selector: DeviceSelector = "ecnt@/dev/ttyUSB0".parse().expect("a medium and a port");
+        assert_eq!(selector, DeviceSelector::Ecnt("/dev/ttyUSB0".to_string()));
+        assert_eq!(selector.to_string(), "ecnt@/dev/ttyUSB0");
+        assert_eq!(
+            "ecnt@COM3".parse::<DeviceSelector>(),
+            Ok(DeviceSelector::Ecnt("COM3".to_string()))
+        );
+
+        assert!("ecnt@".parse::<DeviceSelector>().is_err(), "no port");
+        let error = "emmc0@/dev/ttyUSB0".parse::<DeviceSelector>().unwrap_err();
+        assert!(error.contains("ecnt"), "{error}");
+        // The other two spellings are untouched.
+        assert!(matches!(
+            "/dev/sdb".parse::<DeviceSelector>(),
+            Ok(DeviceSelector::Block(_))
+        ));
+        assert!(matches!(
+            "003:12".parse::<DeviceSelector>(),
+            Ok(DeviceSelector::Usb { .. })
+        ));
+    }
+
+    /// A write to the vendor flash says what the medium is, what pads it, and how
+    /// it is read back, and refuses a SoC it has no loader answer for.
+    #[test]
+    fn a_vendor_flash_plan_names_its_medium_and_its_padding() {
+        let identity = "_SPI_NAND_DEVICE_ID_W25N04L, 512 MiB in 256 KiB blocks; pool of 163 \
+                        blocks; factory bad-block table in block 1885 lists 1: 1024; remap table \
+                        in block 2047 maps 0";
+        let plan = WritePlan {
+            lba: 24,
+            image_bytes: 306_812,
+            padding_bytes: 217_476,
+            pad_byte: 0xff,
+            sectors: 2,
+            flash: FlashInfo {
+                size_bytes: 0x1d70_0000,
+                sector_size: 0x4_0000,
+                chip_id: Some(b"_SPI_NAND_DEVICE_ID_W25N04L".to_vec()),
+            },
+            medium: MediumAnswer::NotAsked,
+            chip_version: identity.as_bytes().to_vec(),
+            soc: None,
+            touches: Touches::NoTable,
+            read_back: ReadBack::PerWindowOnBoard,
+            unpartitioned: None,
+            fit: None,
+        };
+        let device = Chosen::Ecnt("/dev/ttyUSB0".to_string());
+
+        let rendered = render_plan(&device, "chainloader.itb", &plan);
+        assert!(
+            rendered.contains("the vendor flash behind /dev/ttyUSB0"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("of 0xff"), "{rendered}");
+        assert!(rendered.contains(identity), "{rendered}");
+        assert!(rendered.contains("board's own CRC-32"), "{rendered}");
+        assert!(!rendered.contains("named SoC"), "{rendered}");
+        assert_eq!(device.selector_form(), "ecnt@/dev/ttyUSB0");
+
+        let soc = Soc::parse("rk3576").expect("pinned");
+        let CliError::Usage(message) = device.reject_soc(Some(soc)).unwrap_err() else {
+            panic!("naming a SoC for the vendor flash is a usage problem");
+        };
+        assert!(message.contains("Drop --soc"), "{message}");
+        assert!(device.usb("chipver").is_err());
+    }
+
     /// A clone onto a block device names both ends in full, so a person can catch
     /// a swapped source and destination.
     #[test]
@@ -6908,6 +7075,7 @@ mod tests {
                 lba: 0,
                 image_bytes: 8 * 512,
                 padding_bytes: 0,
+                pad_byte: 0,
                 sectors: 8,
                 flash: FlashInfo {
                     size_bytes: 31_914_983_424,
@@ -7030,6 +7198,7 @@ mod tests {
             lba: 64,
             image_bytes: 1000,
             padding_bytes: 24,
+            pad_byte: 0,
             sectors: 2,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
@@ -7098,6 +7267,7 @@ mod tests {
             lba: 64,
             image_bytes: 1000,
             padding_bytes: 24,
+            pad_byte: 0,
             sectors: 2,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
@@ -7138,6 +7308,7 @@ mod tests {
             lba: 0,
             image_bytes: 1024,
             padding_bytes: 0,
+            pad_byte: 0,
             sectors: 2,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,
@@ -7172,6 +7343,7 @@ mod tests {
             lba: 0,
             image_bytes: 1024,
             padding_bytes: 0,
+            pad_byte: 0,
             sectors: 2,
             flash: FlashInfo {
                 size_bytes: 122_142_720 * 512,

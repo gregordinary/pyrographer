@@ -270,6 +270,21 @@ pub enum Error {
         transcript: String,
     },
 
+    /// A vendor's flash layer reported that it changed its own bad-block tables, and
+    /// the agent stopped.
+    ///
+    /// A NAND loader's flash command can retire a worn block, or move one that
+    /// failed to program, during an ordinary read or write. The block's bytes are
+    /// then out of the command's reach, though they are still on the chip. Nothing
+    /// more was sent after the line appeared, and the agent refuses every command
+    /// after it.
+    FlashRemapped {
+        /// The command that was running.
+        command: String,
+        /// The line the vendor layer printed.
+        said: String,
+    },
+
     /// A partition table was found on the flash, and it fails its own CRC or
     /// structural validation.
     ///
@@ -578,8 +593,16 @@ impl Error {
                     .to_string(),
             ),
             Error::LoadMismatch { .. } => Some(
-                "the board received other bytes than the file holds. TFTP carries no checksum \
-                 U-Boot checks, so a damaged datagram can arrive unnoticed. Send the file again."
+                "the board received other bytes than the file holds. U-Boot checks neither a TFTP \
+                 load nor a YMODEM one end to end, so damage on the way arrives unnoticed. Nothing \
+                 was written to the board's storage. Send the file again."
+                    .to_string(),
+            ),
+            Error::FlashRemapped { .. } => Some(
+                "stop here. A block the vendor retires reads as erased through its flash command \
+                 from now on, and its own bytes stay on the chip. Take a physical backup before \
+                 anything else reads or writes this flash, from an OpenWrt initramfs's nanddump or \
+                 with a programmer. Power-cycle the board to open it again."
                     .to_string(),
             ),
             Error::Internal(_) => Some(
@@ -764,6 +787,11 @@ impl fmt::Display for Error {
             Error::AgentWriteFailed { stage, said } => write!(
                 f,
                 "the recovery agent reported that writing the {stage} failed. It said: {said}"
+            ),
+            Error::FlashRemapped { command, said } => write!(
+                f,
+                "the vendor's flash layer changed its own tables during `{command}`, and \
+                 pyrographer sent nothing more. It said: {said}"
             ),
             Error::FuseMenuOpened { transcript } => write!(
                 f,

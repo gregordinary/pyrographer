@@ -740,6 +740,7 @@ fn a_plan_awaiting_a_coordinate(destination: &DeviceInfo) -> Pending {
             lba: 0,
             image_bytes: 4096,
             padding_bytes: 0,
+            pad_byte: 0,
             sectors: 8,
             flash: FlashInfo {
                 size_bytes: FLASH_SECTORS * 512,

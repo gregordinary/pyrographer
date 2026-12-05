@@ -90,7 +90,11 @@ impl<S: Serial> Serial for Wiretap<'_, S> {
     }
 }
 
+/// A tapped transport's agent line is the untapped line. A wire log taps the
+/// transport it is handed, and a serial agent's line is opened apart from it.
 impl<T: Transport> Transport for Wiretap<'_, T> {
+    type Line = T::Line;
+
     async fn control_within(&mut self, req: Control<'_>, deadline: Duration) -> Result<Vec<u8>> {
         self.line.control_within(req, deadline).await
     }

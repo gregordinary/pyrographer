@@ -514,6 +514,57 @@ board's flash, load it into RAM first with `--cmd`, using the command the board'
 its flash. Read what that command prints before the capture. On some vendor loaders, a flash read
 that meets a worn block rewrites the bad-block table.
 
+## The vendor flash behind a stock loader
+
+`--device ecnt@<port>` names the vendor flash behind the stock loader of a Gemtek W1700K, an
+Airoha AN7581 router. `info`, `dump`, `flash` and `verify` then work on it. They type the
+loader's own `flash` command at its `ECNT> ` prompt:
+
+```sh
+pyrographer dump 16 8 dsd.bin --device ecnt@/dev/ttyUSB0
+```
+
+The loader names its flash only at power-on, so each command opens the board from a power-on.
+Run the command, then power the board on. pyrographer sends nothing while the board boots, and
+stops the countdown with one Ctrl-C. It refuses a board already at its prompt.
+
+The open reads the boot banner and pins the part it names. The W25N04LV is the one part pinned.
+It runs `help`, which must list `flash`, `crc32`, `md` and `loady`. It then finds the vendor's
+two tables, the factory bad-block table and the remap table, with `flash read` and `md.b`.
+
+| | |
+|---|---|
+| Sector | One erase block, 256 KiB. LBA 24 is byte 0x600000 |
+| Last sector | The logical end: the blocks below the pool, less one for each factory-bad block |
+| Partition table | None on the flash. The stock layout is in the kernel's command line |
+
+Past the logical end, the loader's command reaches the chip itself, where the vendor keeps its
+tables. A range that reaches past it is refused.
+
+**A write goes one block at a time.** `loady` puts the block in the board's RAM, and the board's
+`crc32` of it must equal the file's. A block that arrives wrong is sent again, three times at
+most. Nothing on the flash changes until the two agree. Then `flash erase` and `flash write`, and
+`flash read` into a second buffer for `crc32` again.
+
+A short image is padded to its last block with `0xff`. A difference stops the write, and the
+error names the first byte that differs.
+
+`verify` compares on the board, by `crc32`, and brings no block back. `dump` brings each block
+back with `md.b`, about two minutes a block at 115200 baud. A `dsd` dump holds the unit's MAC
+addresses, its serial number and its stock credentials, so keep it as a secret.
+
+**The vendor's layer can change its own tables during a read or a write.** A page with too many
+bit flips makes it retire the block to its pool, and a failed program moves a block. pyrographer
+stops at the first line that says so, sends nothing more, and refuses every command after it.
+Take a physical backup before anything else reads or writes the flash.
+
+`--soc` is refused, because the write is gated on the medium. It reads both tables again before
+its first block, and refuses a table that changed since the plan. pyrographer types no
+`saveenv` here.
+
+The vendor flash is `[UNVERIFIED]` against hardware. Each line it reads is one that unit 1's
+loader printed, and its tests run against a simulated loader.
+
 ## Typing at a serial console
 
 `term` hands a board's serial console to you, as a terminal program such as tio or picocom does:

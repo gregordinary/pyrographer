@@ -177,6 +177,15 @@ pub enum Control<'a> {
 /// the set: rockusb and Ingenic stage2 each use one pair, and DFU uses control
 /// transfers alone.
 pub trait Transport {
+    /// The serial line on the same platform as this transport.
+    ///
+    /// A [`FlashAgent`](crate::agent::FlashAgent) is generic over its transport,
+    /// and the transport type names the platform it runs on. Most backends speak
+    /// USB, and one types at a bootloader prompt over a serial line. That backend's
+    /// line is `T::Line`. The native serial transport goes with the native USB one,
+    /// Web Serial with WebUSB, and the scripted serial with the scripted transport.
+    type Line: Serial;
+
     /// Issue a control transfer, waiting up to [`CONTROL_DEADLINE`].
     ///
     /// Returns the data-phase bytes for an [`In`](Control::In) transfer, and no
@@ -266,6 +275,8 @@ pub trait Transport {
 /// layer holds and keeps. A front-end's wire log holds the tapped transport this
 /// way, and hands the driver a borrow of it.
 impl<T: Transport + ?Sized> Transport for &mut T {
+    type Line = T::Line;
+
     async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>> {
         (**self).control(req).await
     }
@@ -742,6 +753,8 @@ pub mod testing {
     }
 
     impl Transport for ScriptedTransport {
+        type Line = ScriptedSerial;
+
         async fn control_within(
             &mut self,
             req: Control<'_>,
@@ -941,8 +954,29 @@ pub mod testing {
     /// [`ScriptedTransport`] models a rockusb device. The sequence covers the `C`
     /// handshake and per-block `ACK`, a scripted `NAK` burst, and the agent's menu
     /// prompts.
+    ///
+    /// It can also drive a [`FarEnd`] in place of a script. A far end answers what
+    /// it is sent, where a script of every byte would be too long to write.
     pub struct ScriptedSerial {
         steps: VecDeque<SerialStep>,
+        far_end: Option<Box<dyn FarEnd>>,
+    }
+
+    /// A far end that answers what it is sent, in place of a script.
+    ///
+    /// A [`ScriptedSerial`] made with [`ScriptedSerial::far_end`] hands it every
+    /// read and write, and asserts nothing itself. A simulated board is one:
+    /// [`EcntBoard`](crate::uboot::agent::testing::EcntBoard) is the stock loader of
+    /// a Gemtek W1700K, which answers commands, holds RAM and flash, and receives
+    /// YMODEM.
+    pub trait FarEnd: Send {
+        /// Fill `buf` with what the far end has said since the last read. A far end
+        /// with nothing to say returns [`Timeout`](crate::Error::Timeout), as a
+        /// quiet line does.
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+
+        /// Take what the host wrote.
+        fn write(&mut self, data: &[u8]);
     }
 
     /// A line typed at a prompt that echoes it: the text, its echo, and the carriage
@@ -964,6 +998,17 @@ pub mod testing {
         pub fn new(steps: Vec<SerialStep>) -> Self {
             Self {
                 steps: steps.into(),
+                far_end: None,
+            }
+        }
+
+        /// Create a serial whose far end answers for itself.
+        ///
+        /// Rate changes, control lines and breaks are accepted and change nothing.
+        pub fn far_end(far_end: impl FarEnd + 'static) -> Self {
+            Self {
+                steps: VecDeque::new(),
+                far_end: Some(Box::new(far_end)),
             }
         }
 
@@ -987,6 +1032,9 @@ pub mod testing {
         /// read was given, and reports that one. The script says what the far end
         /// does, and the deadline is the host's.
         async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
+            if let Some(far_end) = &mut self.far_end {
+                return far_end.read(buf);
+            }
             match self.steps.front_mut() {
                 Some(SerialStep::Rx(bytes)) => {
                     // A serial read takes up to the buffer's length. Draining the
@@ -1019,6 +1067,10 @@ pub mod testing {
         }
 
         async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+            if let Some(far_end) = &mut self.far_end {
+                far_end.write(data);
+                return Ok(());
+            }
             match self.steps.pop_front() {
                 Some(SerialStep::ExpectTx(expected)) => {
                     assert_eq!(
@@ -1034,6 +1086,9 @@ pub mod testing {
         }
 
         async fn set_baud(&mut self, baud: u32) -> Result<()> {
+            if self.far_end.is_some() {
+                return Ok(());
+            }
             match self.steps.pop_front() {
                 Some(SerialStep::SetBaud(expected)) => {
                     assert_eq!(
@@ -1052,6 +1107,9 @@ pub mod testing {
         }
 
         async fn set_signal(&mut self, signal: Signal, asserted: bool) -> Result<()> {
+            if self.far_end.is_some() {
+                return Ok(());
+            }
             match self.steps.pop_front() {
                 Some(SerialStep::Signal(expected, state)) => {
                     assert_eq!(
@@ -1069,6 +1127,9 @@ pub mod testing {
         }
 
         async fn send_break(&mut self, hold: Duration) -> Result<()> {
+            if self.far_end.is_some() {
+                return Ok(());
+            }
             match self.steps.pop_front() {
                 Some(SerialStep::Break(expected)) => {
                     assert_eq!(

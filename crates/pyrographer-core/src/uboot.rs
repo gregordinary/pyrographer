@@ -133,6 +133,8 @@ use crate::progress::{Cancel, Progress, ProgressSink};
 use crate::transport::Serial;
 use crate::{Error, Result};
 
+pub mod agent;
+
 /// The prompt mainline U-Boot presents unless a board's config says otherwise.
 pub const DEFAULT_PROMPT: &str = "=> ";
 
