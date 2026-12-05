@@ -125,9 +125,10 @@
 
 use crate::codec::console::{Console, Pattern, text};
 use crate::codec::crc::{crc32, crc32_update};
-use crate::codec::uboot_reply;
+use crate::codec::{uboot_reply, xmodem};
 use crate::console::{self, ConsoleSink, DEFAULT_READS, LINE_END, MAX_BYTES, Patience};
 use crate::image::ImageWriter;
+use crate::modem::{self, ModemSink, Receiver};
 use crate::progress::{Cancel, Progress, ProgressSink};
 use crate::transport::Serial;
 use crate::{Error, Result};
@@ -1005,6 +1006,260 @@ impl<S: Serial> UBoot<S> {
         let output = trim_ends(self.console.before(&found)).to_vec();
         self.console.consume(&found);
         Ok(output)
+    }
+
+    /// Wait for a board being powered on to reach its countdown, a boot menu or its
+    /// prompt, sending nothing.
+    ///
+    /// It suits a caller that needs the board's boot log, which is printed once, at
+    /// power-on. The person powers the board on while this waits. The wait allows
+    /// `quiet_reads` quiet reads in a row, which can be longer than any command's.
+    /// Nothing is consumed: [`interrupt_autoboot`](Self::interrupt_autoboot) finds
+    /// what arrived and answers it. At [`InterruptAt::Countdown`] it then sends its
+    /// first Ctrl-C to the countdown, and never to a line still booting.
+    ///
+    /// A line that stays silent returns [`Error::Protocol`] saying to power the board
+    /// on with the command waiting.
+    pub async fn wait_for_boot(
+        &mut self,
+        quiet_reads: u32,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let start = self.console.stream_len();
+        let found = console::look_for_patiently(
+            &mut self.serial,
+            &mut self.console,
+            &interrupt_patterns(&self.prompt),
+            Patience::quiet_for(quiet_reads),
+            sink,
+            cancel,
+        )
+        .await?;
+        if found.is_some() {
+            return Ok(());
+        }
+        let received = self.console.stream_len() - start;
+        Err(Error::Protocol(if received == 0 {
+            format!(
+                "nothing arrived on the console in {quiet_reads} quiet reads. Power the board on \
+                 with this command waiting, so its boot log is read from the start."
+            )
+        } else {
+            format!(
+                "the board printed neither U-Boot's countdown nor its prompt {}. Recent console \
+                 output:\n{}\n{}",
+                Patience::quiet_for(quiet_reads).why_it_ended(received),
+                self.console.tail_text(),
+                self.prompt_hint()
+            )
+        }))
+    }
+
+    /// Run one command whose prompt can follow a row of progress dots on the same
+    /// line, and return what it printed.
+    ///
+    /// It is [`run`](Self::run) for a command that prints dots while it works and no
+    /// line break before the prompt. The vendor `flash write` on a Gemtek W1700K's
+    /// stock loader prints `.............ECNT> `. The prompt is matched where it
+    /// begins a line, or right after a dot, and nowhere else. The dot is part of the
+    /// output returned.
+    pub async fn run_dotted(
+        &mut self,
+        command: &str,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<Vec<u8>> {
+        if command.trim().is_empty() {
+            return Err(Error::InvalidRequest(
+                "a console command cannot be empty. An empty line only produces another prompt"
+                    .to_string(),
+            ));
+        }
+        self.send(command, sink, cancel).await?;
+
+        let dotted = [b".".as_slice(), self.prompt.as_bytes()].concat();
+        let found = console::wait_for(
+            &mut self.serial,
+            &mut self.console,
+            &[
+                Pattern::line_start(self.prompt.as_bytes()),
+                Pattern::anywhere(&dotted),
+            ],
+            Patience::quiet_for(self.reads),
+            sink,
+            cancel,
+        )
+        .await
+        .map_err(|err| self.no_prompt(err))?;
+
+        let mut output = self.console.before(&found).to_vec();
+        if found.pattern == 1 {
+            output.push(b'.');
+        }
+        self.console.consume(&found);
+        Ok(trim_ends(&output).to_vec())
+    }
+
+    /// The board's own CRC-32 of the `len` bytes of RAM at `address`.
+    ///
+    /// It runs `crc32` and reads the line it prints, which must cover exactly that
+    /// range. A board without `crc32`, or an answer that is not a checksum of the
+    /// range, returns [`Error::Protocol`].
+    pub async fn crc32(
+        &mut self,
+        address: u64,
+        len: u64,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<u32> {
+        if len == 0 {
+            return Err(Error::InvalidRequest(
+                "a checksum needs a length of at least one byte".to_string(),
+            ));
+        }
+        let command = format!("crc32 {address:#x} {len:#x}");
+        let printed = self.run(&command, sink, cancel).await?;
+        match uboot_reply::crc32(&printed) {
+            Some(sum) if sum.covers(address, len) => Ok(sum.value),
+            Some(sum) => Err(Error::Protocol(format!(
+                "`{command}` answered for {:#x} to {:#x}, not the range it was asked for",
+                sum.first, sum.last
+            ))),
+            None => Err(Error::Protocol(format!(
+                "`{command}` printed something pyrographer does not read as a checksum: {}",
+                text(&printed)
+            ))),
+        }
+    }
+
+    /// Put `data` in the board's RAM at `address` with `loady`, over the console.
+    ///
+    /// It types `loady <address>`, waits for the receiver to ask with `C`, and sends
+    /// `data` as a one-file YMODEM batch named `name`. It then reads to the prompt,
+    /// and refuses a `## Total Size` that is not the length sent. It does not check
+    /// what landed: the caller asks the board's [`crc32`](Self::crc32) for that.
+    ///
+    /// A transfer that fails leaves U-Boot's receiver waiting for blocks, and the
+    /// next command would be read as one. So it sends `CAN` until the receiver gives
+    /// up, then Ctrl-C, and waits for the prompt before it returns the error.
+    // A load takes the address and the bytes, and the three things a front-end
+    // watches it through, which each go somewhere different, as the modem senders
+    // do.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_ymodem(
+        &mut self,
+        address: u64,
+        name: &str,
+        data: &[u8],
+        progress: ProgressSink<'_>,
+        events: ModemSink<'_>,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        if data.is_empty() {
+            return Err(Error::InvalidRequest(
+                "an empty file loads nothing, and leaves crc32 nothing to check".to_string(),
+            ));
+        }
+        let command = format!("loady {address:#x}");
+        self.send(&command, sink, cancel).await?;
+
+        // The receiver says it is ready on a line of its own, then asks with a `C`
+        // at the start of the next. A prompt instead means the command returned.
+        let found = console::look_for_patiently(
+            &mut self.serial,
+            &mut self.console,
+            &[
+                Pattern::line_start(b"C"),
+                Pattern::line_start(self.prompt.as_bytes()),
+            ],
+            Patience::quiet_for(self.reads),
+            sink,
+            cancel,
+        )
+        .await?;
+        match found {
+            Some(found) if found.pattern == 0 => self.console.consume(&found),
+            Some(found) => {
+                let said = text(trim_ends(self.console.before(&found)));
+                self.console.consume(&found);
+                return Err(Error::Protocol(format!(
+                    "`{command}` came back to the prompt without asking for the file. It said: {}",
+                    if said.is_empty() {
+                        "nothing at all".to_string()
+                    } else {
+                        said
+                    }
+                )));
+            }
+            None => {
+                return Err(Error::Protocol(format!(
+                    "`{command}` did not ask for the file. Recent console output:\n{}",
+                    self.console.tail_text()
+                )));
+            }
+        }
+
+        let sent = modem::send_ymodem(
+            &mut self.serial,
+            &mut self.console,
+            name,
+            data,
+            Receiver::Command,
+            progress,
+            events,
+            sink,
+            cancel,
+        )
+        .await;
+        if let Err(err) = sent {
+            self.abandon_transfer(sink).await;
+            return Err(err);
+        }
+
+        let found = console::wait_for(
+            &mut self.serial,
+            &mut self.console,
+            &[Pattern::line_start(self.prompt.as_bytes())],
+            Patience::quiet_for(self.reads),
+            sink,
+            cancel,
+        )
+        .await
+        .map_err(|err| self.no_prompt(err))?;
+        let printed = self.console.before(&found).to_vec();
+        self.console.consume(&found);
+        match uboot_reply::total_size(&printed) {
+            Some(size) if size != data.len() as u64 => Err(Error::Protocol(format!(
+                "`{command}` took {size} bytes, and {} were sent",
+                data.len()
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// End a YMODEM receiver left waiting by a failed transfer, and find the
+    /// prompt again.
+    ///
+    /// U-Boot's receiver ends its transfer on a run of `CAN`. Ctrl-C then discards
+    /// anything left on the command line. A board that does not come back is found
+    /// out by the next command.
+    async fn abandon_transfer(&mut self, sink: ConsoleSink<'_>) {
+        let _ = self.serial.write_all(&[xmodem::CAN; 5]).await;
+        let _ = self.serial.write_all(INTERRUPT).await;
+        if let Ok(Some(found)) = console::look_for_patiently(
+            &mut self.serial,
+            &mut self.console,
+            &[Pattern::line_start(self.prompt.as_bytes())],
+            Patience::quiet_for(self.reads),
+            sink,
+            &Cancel::new(),
+        )
+        .await
+        {
+            self.console.consume(&found);
+        }
     }
 
     /// Ask the board for its current boot order, and report what an override would
@@ -2093,6 +2348,99 @@ mod tests {
         let output = pollster::block_on(uboot.run("echo hello", &mut |_| {}, &Cancel::new()))
             .expect("it ran");
         assert_eq!(output, b"hello MT7986> world");
+    }
+
+    /// The vendor `flash write` on a W1700K's stock loader prints its dots and then
+    /// the prompt, with no line break between (log D).
+    #[test]
+    fn a_prompt_after_a_row_of_dots_ends_the_command() {
+        let steps = script![
+            typed("flash write 0x600000 0x100000 0x89000000"),
+            SerialStep::Rx(
+                b"\nwrite: src=0x89000000, len=0x100000, dst=0x600000\r\n.............ECNT> "
+                    .to_vec()
+            ),
+            typed("flash erase 0x600000 0x40000"),
+            SerialStep::Rx(b"\nerase: addr=0x600000, len=0x40000\r\nECNT> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_prompt("ECNT> ");
+        let output = pollster::block_on(uboot.run_dotted(
+            "flash write 0x600000 0x100000 0x89000000",
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("it ran");
+        assert_eq!(
+            output,
+            b"write: src=0x89000000, len=0x100000, dst=0x600000\r\n.............".as_slice()
+        );
+        // A prompt at the start of a line ends it too.
+        let output = pollster::block_on(uboot.run_dotted(
+            "flash erase 0x600000 0x40000",
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("it ran");
+        assert_eq!(output, b"erase: addr=0x600000, len=0x40000".as_slice());
+    }
+
+    #[test]
+    fn a_board_without_loady_says_so_and_stays_at_its_prompt() {
+        let steps = script![
+            typed("loady 0x81800000"),
+            answered("Unknown command 'loady' - try 'help'\r\n"),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let error = pollster::block_on(uboot.load_ymodem(
+            0x8180_0000,
+            "f.bin",
+            b"data",
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .unwrap_err();
+        let Error::Protocol(message) = error else {
+            panic!("{error:?}");
+        };
+        assert!(message.contains("Unknown command 'loady'"), "{message}");
+    }
+
+    /// A receiver that cancels leaves U-Boot reading blocks. The driver ends the
+    /// transfer and finds the prompt, so the next command is read as one.
+    #[test]
+    fn a_failed_load_ends_the_transfer_and_finds_the_prompt() {
+        let header = xmodem::ymodem_header(&xmodem::ymodem_name("f.bin"), 4);
+        let steps = script![
+            typed("loady 0x81800000"),
+            SerialStep::Rx(
+                b"\r\n## Ready for binary (ymodem) download to 0x81800000 at 115200 bps...\r\nC"
+                    .to_vec()
+            ),
+            SerialStep::ExpectTx(header),
+            SerialStep::Rx(vec![xmodem::CAN, xmodem::CAN]),
+            SerialStep::ExpectTx(vec![xmodem::CAN; 5]),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"\r\n## Binary (ymodem) download aborted\r\n=> ".to_vec()),
+            typed("version"),
+            answered("U-Boot 2026.10\r\n"),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let error = pollster::block_on(uboot.load_ymodem(
+            0x8180_0000,
+            "f.bin",
+            b"data",
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .unwrap_err();
+        assert!(matches!(error, Error::Protocol(_)), "{error:?}");
+        let output = pollster::block_on(uboot.run("version", &mut |_| {}, &Cancel::new()))
+            .expect("the board is at its prompt again");
+        assert_eq!(output, b"U-Boot 2026.10");
     }
 
     /// The plan asks the board rather than assuming, and reports the board's answer
