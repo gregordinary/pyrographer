@@ -84,8 +84,8 @@ pyrographer works up to the bootloader prompt. A login prompt is outside its sco
 
 Three commands move a file over a board's network port with TFTP. `tftp push` sends a file to a
 board's server. `tftp serve` serves one file to a board that pulls it, and `tftp receive` takes a
-file a board writes. Through a U-Boot prompt, a push checks what landed with U-Boot's `crc32`.
-With no console, a push or a serve says the transfer is not read back.
+file a board writes. Through a U-Boot prompt, a push or a serve checks what landed with U-Boot's
+`crc32`. With no console, a push or a serve says the transfer is not read back.
 [TFTP](reference/cli/tftp.md) covers each command.
 
 ## How this book is organized
