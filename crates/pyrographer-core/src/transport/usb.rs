@@ -510,6 +510,7 @@ fn transfer_error(err: TransferError, what: &'static str, waited: Duration) -> E
 
 impl Transport for UsbTransport {
     type Line = super::SerialTransport;
+    type Net = super::UdpTransport;
 
     async fn control_within(&mut self, req: Control<'_>, deadline: Duration) -> Result<Vec<u8>> {
         match req {

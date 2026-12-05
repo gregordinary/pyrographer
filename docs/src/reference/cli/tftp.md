@@ -13,7 +13,7 @@ what it runs:
 
 These commands, and every result on this page, are `[UNVERIFIED]` against hardware. They run
 against mainline U-Boot 2026.10 in QEMU on every run of the bench under `bench/`, in all three
-directions. Every transfer there is checked with U-Boot's own `crc32`.
+directions and through U-Boot's prompt. Every transfer there is checked with U-Boot's own `crc32`.
 
 ## The network
 
@@ -170,6 +170,54 @@ Served "recovery.itb" to 192.168.1.1:1625: 3.00 MiB in 1468-byte blocks in windo
 | `--as <name>` | The name the board asks for. |
 | `--yes` | Confirm without asking. |
 | `--dry-run` | Bind the port, print the plan, and stop. |
+
+## Serving through a U-Boot prompt
+
+Name the serial port U-Boot's console is on, as a push through the prompt does:
+
+```sh
+pyrographer tftp serve openwrt.itb --port /dev/ttyUSB0
+```
+
+`tftp serve` binds port 69 first, so a missing privilege is refused before anything is typed. It
+stops autoboot, and sets U-Boot's `serverip` for this session to the address this machine faces the
+board from. Then it types `tftpboot`, serves the file U-Boot asks for, and checks what landed with
+U-Boot's `crc32`, as a push does:
+
+```text
+Loaded openwrt.itb into the board's RAM at 0x40400000: 3.00 MiB in 1468-byte blocks in windows
+of 16. U-Boot's crc32 agrees with the file's, bae51297.
+Nothing was written to the board's storage. U-Boot's serverip is 192.168.1.254 for this session,
+and nothing was saved.
+```
+
+This is the direction for a U-Boot built without `tftpsrv`, which is the common build. The file
+goes to RAM only, so the command asks for no confirmation. A request for any other name is refused
+and printed.
+
+| Option | What it does |
+|---|---|
+| `--to <address>` | Sets U-Boot's `ipaddr` to this address for this session, where it differs. Without it, U-Boot's own `ipaddr` is used, and a U-Boot with none is refused. |
+| `--addr <hex>` | Where U-Boot loads the file. The default is U-Boot's `loadaddr`. |
+| `--bind <address>` | Where to listen. U-Boot asks port 69. With the default, every address, `serverip` is set to the one that faces the board. |
+| `--as <name>` | The name U-Boot is told to fetch. |
+| `--baud`, `--prompt`, `--reads`, `--interrupt-at`, `--wire-log` | As for `uboot`. |
+
+A board that never asks within about twenty seconds is stopped with Ctrl-C, which ends its
+`tftpboot`, and the error names where this machine listened:
+
+```text
+error: no board asked 192.168.1.254:69 for "openwrt.itb" within 20s
+```
+
+Three causes look alike from this end:
+
+- No cable in the board's network port
+- No address on the board's subnet, on the port wired to the board
+- A firewall that drops the request
+
+A machine whose Wi-Fi is on the same subnet as the board can send its replies out the wrong port.
+Take that port off the subnet for the transfer.
 
 ## Receiving a file a board writes
 

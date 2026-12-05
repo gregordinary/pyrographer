@@ -1321,6 +1321,36 @@ impl<S: Serial> UBoot<S> {
         self.send("boot", sink, cancel).await
     }
 
+    /// Stop the command that is running with Ctrl-C, and find the prompt again.
+    ///
+    /// It sends one Ctrl-C at once, whatever [`InterruptAt`] says, because the board
+    /// is past its boot and running a command. A network command ends its transfer
+    /// on Ctrl-C, and `md` stops at its next line. Then it waits for the prompt at
+    /// the start of a line, counting quiet reads. A board that does not come back is
+    /// [`Error::Protocol`], with the transcript.
+    pub async fn stop(&mut self, sink: ConsoleSink<'_>) -> Result<()> {
+        self.serial.write_all(INTERRUPT).await?;
+        let found = console::look_for_patiently(
+            &mut self.serial,
+            &mut self.console,
+            &[Pattern::line_start(self.prompt.as_bytes())],
+            Patience::quiet_for(self.reads),
+            sink,
+            &Cancel::new(),
+        )
+        .await?;
+        match found {
+            Some(found) => {
+                self.console.consume(&found);
+                Ok(())
+            }
+            None => Err(Error::Protocol(format!(
+                "U-Boot did not come back to its prompt after Ctrl-C. Recent console output:\n{}",
+                self.console.tail_text()
+            ))),
+        }
+    }
+
     /// Read whatever the board says next for `reads` reads, streaming it to `sink`.
     ///
     /// A caller uses this to watch a `boot` start. It matches nothing and waits for

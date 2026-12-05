@@ -351,6 +351,24 @@ pub enum Error {
         waited: Duration,
     },
 
+    /// No board asked the host's TFTP server for the file a U-Boot prompt was told
+    /// to fetch.
+    ///
+    /// U-Boot sends its request to its `serverip`, from its `ipaddr`, out of its
+    /// own network port. The causes look alike from the host's side:
+    ///
+    /// - A cable that is not in the board's network port, or a port with no link
+    /// - A host with no address on the board's subnet, on the port wired to it
+    /// - A firewall on the host that drops the request
+    NoRequest {
+        /// The file name U-Boot was told to fetch.
+        name: String,
+        /// Where the host listened.
+        listening: SocketAddr,
+        /// How long the host listened, in all.
+        waited: Duration,
+    },
+
     /// Binding a socket to a port needs a privilege this program does not have.
     ///
     /// On Linux, a port below the first unprivileged one (1024 unless a sysctl
@@ -573,6 +591,14 @@ impl Error {
                  board's replies."
                     .to_string(),
             ),
+            Error::NoRequest { listening, .. } => Some(format!(
+                "check that a cable joins the board's network port to this machine, and that \
+                 this machine has an address on the board's subnet on that port. pyrographer \
+                 told U-Boot to ask {listening}. A firewall here can drop the request. Where \
+                 another of this machine's ports, such as its Wi-Fi, is on the same subnet, the \
+                 replies can leave by that port and never reach the board: take that port off \
+                 the subnet for the transfer. The board is back at its prompt."
+            )),
             Error::PrivilegedPort(addr) => Some(privileged_port_hint(*addr)),
             Error::AddressMissing(ip) => Some(format!(
                 "a board in a recovery mode talks to a fixed address, so this machine needs \
@@ -817,6 +843,15 @@ impl fmt::Display for Error {
             Error::Unanswered { peer, waited } => write!(
                 f,
                 "nothing answered from {peer} within {:.0}s",
+                waited.as_secs_f64()
+            ),
+            Error::NoRequest {
+                name,
+                listening,
+                waited,
+            } => write!(
+                f,
+                "no board asked {listening} for {name:?} within {:.0}s",
                 waited.as_secs_f64()
             ),
             Error::PrivilegedPort(addr) => write!(

@@ -641,6 +641,7 @@ fn bulk_pair(device: &UsbDevice, wanted: Option<InterfaceClass>) -> Option<BulkP
 
 impl Transport for WebUsbTransport {
     type Line = super::WebSerialTransport;
+    type Net = super::NoNetwork;
 
     async fn control_within(&mut self, req: Control<'_>, deadline: Duration) -> Result<Vec<u8>> {
         match req {

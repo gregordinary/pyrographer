@@ -7,7 +7,7 @@
 //! | Direction | The board | This module |
 //! |---|---|---|
 //! | Push | is the server, and takes a write request | [`push`], or [`push_through_uboot`] at a U-Boot prompt |
-//! | Pull | is the client, and asks to read | [`serve`] |
+//! | Pull | is the client, and asks to read | [`serve`], or [`pull_through_uboot`] at a U-Boot prompt |
 //! | Upload | is the client, and asks to write | [`receive`] |
 //!
 //! # Sockets
@@ -34,8 +34,8 @@
 //! TFTP carries only UDP's checksum, which is optional on IPv4, and U-Boot checks
 //! nothing it receives. Every transfer here reports the CRC-32 of the bytes it
 //! carried, for a caller to compare with the board's own `crc32`.
-//! [`push_through_uboot`] does that itself, and refuses a load whose checksums
-//! disagree. A push or a serve with no console has no checksum to compare with. It
+//! [`push_through_uboot`] and [`pull_through_uboot`] do that themselves, and refuse
+//! a load whose checksums disagree. A push or a serve with no console has no checksum to compare with. It
 //! is not read back, and its plan says so in [`NOT_READ_BACK`].
 //!
 //! A file can carry checksums of its own, and [`check_uimage`] reads a U-Boot
@@ -94,6 +94,15 @@ pub const ASK_EVERY: Duration = Duration::from_secs(1);
 /// How many requests a push to a running `tftpsrv` sends before it stops. The
 /// server is already listening, so the first is answered. **\[WEAK\]**
 pub const UBOOT_ATTEMPTS: u32 = 5;
+
+/// How many quiet reads a pull through U-Boot listens for the board's request
+/// before it stops. Each read waits one second. U-Boot asks again every five
+/// seconds while nothing answers. **\[WEAK\]**
+pub const PULL_WAIT_READS: u32 = 20;
+
+/// How many transfers a pull through U-Boot lets fail before it stops. U-Boot asks
+/// again from the start once a transfer times out. **\[WEAK\]**
+pub const PULL_TRANSFERS: u32 = 3;
 
 /// What a transfer with no console says about what the board received.
 ///
@@ -629,7 +638,7 @@ pub async fn push_through_uboot<S: Serial, N: Datagram>(
         Err(err) => {
             // tftpsrv is still listening, and Ctrl-C ends it. The push's own failure
             // is the one reported, whether or not the prompt comes back.
-            let _ = uboot.interrupt_autoboot(console, &Cancel::new()).await;
+            let _ = uboot.stop(console).await;
             return Err(err);
         }
     };
@@ -668,6 +677,272 @@ pub async fn push_through_uboot<S: Serial, N: Datagram>(
     Ok(Loaded { address, transfer })
 }
 
+/// A pull through a U-Boot prompt: where U-Boot puts the file, and how long it is.
+///
+/// The name U-Boot is told is the listener's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UBootPull {
+    /// The board's address. With none, U-Boot's own `ipaddr`. With one, U-Boot's
+    /// `ipaddr` is set to it for this session first, in RAM, and nothing is saved.
+    pub board: Option<IpAddr>,
+    /// Where U-Boot puts the file. With none, U-Boot's own `loadaddr`.
+    pub address: Option<u64>,
+    /// The file's length.
+    pub bytes: u64,
+}
+
+/// Load `file` into a board's RAM by its own `tftpboot`, served from `listener`,
+/// and check what landed.
+///
+/// U-Boot is the client here, and asks this machine for the file:
+///
+/// 1. U-Boot's `ipaddr` is the board's address, set for the session where
+///    `request` names one. A board with none is refused, because U-Boot sends
+///    nothing without it.
+/// 2. Its `serverip` is set for the session to the listener's address, or, for a
+///    listener bound to every address, to the one that faces the board. `setenv`
+///    changes RAM only, and nothing is saved.
+/// 3. It types `tftpboot <address> <name>`, and serves the listener's name to the
+///    request that follows. Any other request is refused and reported. A transfer
+///    that fails is served again when U-Boot asks again, [`PULL_TRANSFERS`] times
+///    at most.
+/// 4. When the prompt returns, `Bytes transferred` must be the file's length, and
+///    the board's `crc32` of the range must be the file's. A difference is
+///    [`Error::LoadMismatch`].
+///
+/// The board's storage is not touched, so nothing here needs a confirmation. A
+/// board that never asks is [`Error::NoRequest`] after [`PULL_WAIT_READS`] quiet
+/// reads. A pull that fails sends Ctrl-C, which ends U-Boot's transfer, and finds
+/// the prompt before it reports the failure. The prompt is found already, so the
+/// caller has interrupted autoboot first.
+///
+/// U-Boot asks port 69, so the listener must be bound there.
+// It takes the prompt and the network it drives, the listener it serves from, what
+// it loads, and the three things a front-end watches it through, as the push does.
+#[allow(clippy::too_many_arguments)]
+pub async fn pull_through_uboot<S: Serial, N: Datagram>(
+    uboot: &mut UBoot<S>,
+    net: &mut N,
+    listener: &mut Listener<N::Socket>,
+    request: &UBootPull,
+    file: &mut dyn ReadAt,
+    progress: ProgressSink<'_>,
+    events: EventSink<'_>,
+    console: ConsoleSink<'_>,
+    cancel: &Cancel,
+) -> Result<Loaded> {
+    if request.bytes == 0 {
+        return Err(Error::InvalidRequest(
+            "an empty file loads nothing, and leaves crc32 nothing to check".to_string(),
+        ));
+    }
+    if listener.local.port() != tftp::PORT {
+        return Err(Error::InvalidRequest(format!(
+            "U-Boot's tftpboot asks port {}, and the listener is on port {}",
+            tftp::PORT,
+            listener.local.port()
+        )));
+    }
+
+    let board = match request.board {
+        Some(board) => {
+            set_for_session(uboot, "ipaddr", &board.to_string(), console, cancel).await?;
+            board
+        }
+        None => {
+            let said = uboot.variable("ipaddr", console, cancel).await?;
+            let Some(said) = said else {
+                return Err(Error::InvalidRequest(
+                    "U-Boot has no ipaddr, so its tftpboot sends nothing. Name the board's \
+                     address, on this machine's subnet"
+                        .to_string(),
+                ));
+            };
+            said.trim().parse::<IpAddr>().map_err(|_| {
+                Error::Protocol(format!(
+                    "U-Boot's ipaddr is {said:?}, which is not an address"
+                ))
+            })?
+        }
+    };
+    let server = if listener.local.ip().is_unspecified() {
+        facing(net, SocketAddr::new(board, tftp::PORT)).await?
+    } else {
+        listener.local.ip()
+    };
+    set_for_session(uboot, "serverip", &server.to_string(), console, cancel).await?;
+
+    let address = match request.address {
+        Some(address) => address,
+        None => {
+            let said = uboot.variable("loadaddr", console, cancel).await?;
+            said.as_deref()
+                .and_then(|value| {
+                    let value = value.trim();
+                    u64::from_str_radix(value.strip_prefix("0x").unwrap_or(value), 16).ok()
+                })
+                .ok_or_else(|| {
+                    Error::InvalidRequest(format!(
+                        "U-Boot's loadaddr is {}, which is not an address to load into. Name \
+                         one",
+                        said.as_deref().unwrap_or("not set")
+                    ))
+                })?
+        }
+    };
+
+    let command = format!("tftpboot {address:#x} {}", listener.name);
+    let started = uboot.begin(&command, b"Loading: ", console, cancel).await?;
+    if let Some(said) = uboot_reply::load_address(&started)
+        && said != address
+    {
+        let _ = uboot.stop(console).await;
+        return Err(Error::Protocol(format!(
+            "`{command}` said it loads to {said:#x}, which is not the address it was given"
+        )));
+    }
+
+    let mut watch = Watch {
+        progress,
+        events,
+        cancel,
+    };
+    let transfer = match serve_pull(net, listener, request.bytes, file, &mut watch).await {
+        Ok(transfer) => transfer,
+        Err(err) => {
+            // tftpboot is still asking, and Ctrl-C ends it. The pull's own failure
+            // is the one reported once the prompt is back.
+            uboot.stop(console).await?;
+            return Err(err);
+        }
+    };
+
+    let ended = uboot.conclude(console, cancel).await?;
+    let Some(transferred) = uboot_reply::bytes_transferred(&ended) else {
+        return Err(Error::Protocol(format!(
+            "`{command}` returned without saying how many bytes it took. It said: {}",
+            crate::codec::console::text(&ended)
+        )));
+    };
+    if transferred != request.bytes {
+        return Err(Error::Protocol(format!(
+            "U-Boot took {transferred} bytes, and the file is {} bytes",
+            request.bytes
+        )));
+    }
+
+    let check = format!("crc32 {address:x} {:x}", request.bytes);
+    let printed = uboot.run(&check, console, cancel).await?;
+    let Some(sum) = uboot_reply::crc32(&printed).filter(|sum| sum.covers(address, request.bytes))
+    else {
+        return Err(Error::Protocol(format!(
+            "`{check}` did not print the checksum of that range. It said: {}",
+            crate::codec::console::text(&printed)
+        )));
+    };
+    if sum.value != transfer.crc32 {
+        return Err(Error::LoadMismatch {
+            address,
+            bytes: request.bytes,
+            board: sum.value,
+            file: transfer.crc32,
+        });
+    }
+    Ok(Loaded { address, transfer })
+}
+
+/// Set U-Boot's `name` to `value` for this session, where it differs. `setenv`
+/// changes RAM only.
+async fn set_for_session<S: Serial>(
+    uboot: &mut UBoot<S>,
+    name: &str,
+    value: &str,
+    console: ConsoleSink<'_>,
+    cancel: &Cancel,
+) -> Result<()> {
+    let now = uboot.variable(name, console, cancel).await?;
+    if now.as_deref().map(str::trim) != Some(value) {
+        uboot
+            .run(&format!("setenv {name} {value}"), console, cancel)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Serve the listener's name to the board that asks for it, within the patience
+/// of a pull through U-Boot.
+async fn serve_pull<N: Datagram>(
+    net: &mut N,
+    listener: &mut Listener<N::Socket>,
+    bytes: u64,
+    file: &mut dyn ReadAt,
+    watch: &mut Watch<'_, '_>,
+) -> Result<Transferred> {
+    let local = listener.local;
+    (watch.events)(Event::Listening { on: local });
+    let mut buf = vec![0u8; MAX_DATAGRAM];
+    let mut quiet = 0;
+    let mut failed = 0;
+    let mut last_failure = None;
+    loop {
+        if quiet >= PULL_WAIT_READS {
+            return Err(last_failure.unwrap_or_else(|| Error::NoRequest {
+                name: listener.name.clone(),
+                listening: local,
+                waited: READ_DEADLINE * PULL_WAIT_READS,
+            }));
+        }
+        let Some((from, request)) = next_request(&mut listener.socket, &mut buf, watch).await?
+        else {
+            quiet += 1;
+            continue;
+        };
+        quiet = 0;
+        if let Some((code, why)) = read_refusal(&request, &listener.name) {
+            refuse(net, local.ip(), from, code, &why, &request, watch).await?;
+            continue;
+        }
+        match serve_one(net, local.ip(), from, &request, bytes, file, watch).await {
+            Ok(transfer) => return Ok(transfer),
+            Err(err) if ends_one_transfer(&err) => {
+                (watch.events)(Event::Failed {
+                    with: from,
+                    why: err.to_string(),
+                });
+                failed += 1;
+                if failed >= PULL_TRANSFERS {
+                    return Err(err);
+                }
+                last_failure = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Why a server that serves `name` refuses `request`, or [`None`] when it serves
+/// it.
+fn read_refusal(request: &Heard, name: &str) -> Option<(ErrorCode, String)> {
+    if request.write {
+        Some((
+            ErrorCode::AccessViolation,
+            format!("this server takes no writes. It serves {name:?} and nothing else"),
+        ))
+    } else if request.name != name.as_bytes() {
+        Some((
+            ErrorCode::FileNotFound,
+            format!("this server serves {name:?} and nothing else"),
+        ))
+    } else if !request.octet {
+        Some((
+            ErrorCode::IllegalOperation,
+            "this server sends octet mode only".to_string(),
+        ))
+    } else {
+        None
+    }
+}
+
 /// A server's or a receiver's bound listener, and the one name it answers for.
 ///
 /// [`listen`] makes one. It is bound before anything is planned or confirmed, so a
@@ -688,6 +963,19 @@ impl<S> Listener<S> {
     /// The one file name it answers for.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Answer for `name` from now on, in place of the name it was bound for.
+    ///
+    /// A listener held across several pulls names each one, so a request left over
+    /// from one pull is refused by the next. A name TFTP cannot carry is
+    /// [`Error::InvalidRequest`], and the listener keeps its name.
+    pub fn serve_as(&mut self, name: &str) -> Result<()> {
+        if let Some(why) = tftp::name_refusal(name, &Options::default()) {
+            return Err(Error::InvalidRequest(why));
+        }
+        self.name = name.to_string();
+        Ok(())
     }
 }
 
@@ -793,25 +1081,7 @@ pub async fn serve<N: Datagram>(
         else {
             continue;
         };
-        let refusal = if request.write {
-            Some((
-                ErrorCode::AccessViolation,
-                format!("this server takes no writes. It serves {name:?} and nothing else"),
-            ))
-        } else if request.name != name.as_bytes() {
-            Some((
-                ErrorCode::FileNotFound,
-                format!("this server serves {name:?} and nothing else"),
-            ))
-        } else if !request.octet {
-            Some((
-                ErrorCode::IllegalOperation,
-                "this server sends octet mode only".to_string(),
-            ))
-        } else {
-            None
-        };
-        if let Some((code, why)) = refusal {
+        if let Some((code, why)) = read_refusal(&request, &name) {
             refuse(net, local.ip(), from, code, &why, &request, &mut watch).await?;
             continue;
         }
@@ -2623,6 +2893,212 @@ mod tests {
         let (result, line) = run_uboot_push(ScriptedSerial::new(serial), &mut net, &file, None);
         assert!(
             matches!(result, Err(Error::Unanswered { .. })),
+            "{result:?}"
+        );
+        line.assert_drained();
+        net.assert_drained();
+    }
+
+    /// What `tftpboot` prints as it starts, once Enter follows the echo of the
+    /// command.
+    fn tftpboot_started(name: &str) -> SerialStep {
+        SerialStep::Rx(
+            format!(
+                "\r\nUsing virtio-net#32 device\r\n\
+                 TFTP from server 192.168.1.254; our IP address is 192.168.1.1\r\n\
+                 Filename '{name}'.\r\nLoad address: 0x40400000\r\nLoading: *\x08"
+            )
+            .into_bytes(),
+        )
+    }
+
+    fn run_uboot_pull(
+        line: ScriptedSerial,
+        net: &mut ScriptedNetwork,
+        bind: SocketAddr,
+        file: &[u8],
+    ) -> (Result<Loaded>, Vec<Event>, ScriptedSerial) {
+        let mut uboot = UBoot::new(line);
+        let mut events = Vec::new();
+        let result = pollster::block_on(async {
+            let mut listener = listen(net, bind, "payload.bin").await?;
+            let mut image = file.to_vec();
+            pull_through_uboot(
+                &mut uboot,
+                net,
+                &mut listener,
+                &UBootPull {
+                    board: None,
+                    address: Some(0x4040_0000),
+                    bytes: file.len() as u64,
+                },
+                &mut image,
+                &mut |_| {},
+                &mut |event| events.push(event),
+                &mut |_| {},
+                &Cancel::new(),
+            )
+            .await
+        });
+        (result, events, uboot.into_serial())
+    }
+
+    /// The pull through U-Boot: `serverip` set for the session to the address that
+    /// faces the board, `tftpboot` typed, the request served, its size read back,
+    /// and `crc32` over the range compared with the file's.
+    #[test]
+    fn a_pull_through_uboot_is_checked_with_its_crc32() {
+        let file = payload(3000);
+        let sum = crc32(&file);
+        let mut serial = answered("printenv ipaddr", "ipaddr=192.168.1.1\r\n");
+        serial.extend(answered(
+            "printenv serverip",
+            "## Error: \"serverip\" not defined\r\n",
+        ));
+        serial.extend(answered("setenv serverip 192.168.1.254", ""));
+        serial.extend(typed_line("tftpboot 0x40400000 payload.bin"));
+        serial.push(tftpboot_started("payload.bin"));
+        serial.push(SerialStep::Rx(
+            format!(
+                "#\r\n\t 2.2 MiB/s\r\ndone\r\nBytes transferred = 3000 (bb8 hex)\r\n\
+                 {DEFAULT_PROMPT}"
+            )
+            .into_bytes(),
+        ));
+        serial.extend(answered(
+            "crc32 40400000 bb8",
+            &format!("crc32 for 40400000 ... 40400bb7 ==> {sum:08x}\r\n"),
+        ));
+
+        let client = at(BOARD, 1600);
+        let mut steps = listening();
+        steps.extend(probe(1, at(BOARD, 69)));
+        steps.push(arrive(0, client, uboot_read("payload.bin", None)));
+        steps.extend(transfer_socket(2, client));
+        let oack = Options {
+            block_size: Some(1468),
+            timeout: Some(5),
+            transfer_size: Some(3000),
+            window_size: None,
+        };
+        steps.push(send(2, client, tftp::option_ack(&oack)));
+        steps.push(arrive(2, client, tftp::ack(0)));
+        steps.extend(lock_step(2, client, &file, 1468));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events, line) = run_uboot_pull(
+            ScriptedSerial::new(serial),
+            &mut net,
+            at([0, 0, 0, 0], 69),
+            &file,
+        );
+        let loaded = result.expect("the load is checked and agrees");
+        assert_eq!(loaded.address, 0x4040_0000);
+        assert_eq!(loaded.transfer.crc32, sum);
+        assert!(events.contains(&Event::Requested {
+            from: client,
+            name: "payload.bin".to_string(),
+            write: false,
+        }));
+        line.assert_drained();
+        net.assert_drained();
+    }
+
+    /// A request for another name is refused from a socket bound for the answer, and
+    /// the right name that follows is served.
+    #[test]
+    fn a_pull_through_uboot_refuses_a_name_it_was_not_told() {
+        let file = payload(100);
+        let sum = crc32(&file);
+        let mut serial = answered("printenv ipaddr", "ipaddr=192.168.1.1\r\n");
+        serial.extend(answered("printenv serverip", "serverip=192.168.1.254\r\n"));
+        serial.extend(typed_line("tftpboot 0x40400000 payload.bin"));
+        serial.push(tftpboot_started("payload.bin"));
+        serial.push(SerialStep::Rx(
+            format!("done\r\nBytes transferred = 100 (64 hex)\r\n{DEFAULT_PROMPT}").into_bytes(),
+        ));
+        serial.extend(answered(
+            "crc32 40400000 64",
+            &format!("crc32 for 40400000 ... 40400063 ==> {sum:08x}\r\n"),
+        ));
+
+        let stale = at(BOARD, 1500);
+        let client = at(BOARD, 1600);
+        let mut steps = vec![bind(at(HOST, 69), at(HOST, 69))];
+        steps.push(arrive(0, stale, uboot_read("block7.bin", None)));
+        steps.push(bind(at(HOST, 0), at(HOST, 52_000)));
+        steps.push(send(
+            1,
+            stale,
+            tftp::error(
+                ErrorCode::FileNotFound,
+                "this server serves \"payload.bin\" and nothing else",
+            ),
+        ));
+        steps.push(arrive(0, client, b"\0\x01payload.bin\0octet\0".to_vec()));
+        steps.push(bind(at(HOST, 0), at(HOST, 51_000)));
+        steps.push(connect(2, client, at(HOST, 51_000)));
+        steps.extend(lock_step(2, client, &file, 512));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events, line) =
+            run_uboot_pull(ScriptedSerial::new(serial), &mut net, at(HOST, 69), &file);
+        result.expect("the right name is served after the wrong one is refused");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Refused { name, .. } if name == "block7.bin"))
+        );
+        line.assert_drained();
+        net.assert_drained();
+    }
+
+    /// A board that never asks is stopped with Ctrl-C, which ends its `tftpboot`,
+    /// and the error says nobody asked and where the host listened.
+    #[test]
+    fn a_pull_nobody_asks_for_returns_the_board_to_its_prompt() {
+        let file = payload(10);
+        let mut serial = answered("printenv ipaddr", "ipaddr=192.168.1.1\r\n");
+        serial.extend(answered("printenv serverip", "serverip=192.168.1.254\r\n"));
+        serial.extend(typed_line("tftpboot 0x40400000 payload.bin"));
+        serial.push(tftpboot_started("payload.bin"));
+        serial.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
+        serial.push(SerialStep::Rx(
+            format!("T T T \r\nAbort\r\n{DEFAULT_PROMPT}").into_bytes(),
+        ));
+        let mut steps = vec![bind(at(HOST, 69), at(HOST, 69))];
+        for _ in 0..PULL_WAIT_READS {
+            steps.push(NetStep::Silence { socket: 0 });
+        }
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, _, line) =
+            run_uboot_pull(ScriptedSerial::new(serial), &mut net, at(HOST, 69), &file);
+        let Err(Error::NoRequest {
+            name, listening, ..
+        }) = result
+        else {
+            panic!("a board that never asks is no request: {result:?}");
+        };
+        assert_eq!(name, "payload.bin");
+        assert_eq!(listening, at(HOST, 69));
+        line.assert_drained();
+        net.assert_drained();
+    }
+
+    /// U-Boot asks port 69, so a listener anywhere else is refused before anything
+    /// is typed.
+    #[test]
+    fn a_pull_through_uboot_needs_a_listener_on_port_69() {
+        let mut net = ScriptedNetwork::new(vec![bind(at(HOST, 6969), at(HOST, 6969))]);
+        let (result, _, line) = run_uboot_pull(
+            ScriptedSerial::new(vec![]),
+            &mut net,
+            at(HOST, 6969),
+            &[1, 2],
+        );
+        assert!(
+            matches!(&result, Err(Error::InvalidRequest(why)) if why.contains("port 6969")),
             "{result:?}"
         );
         line.assert_drained();

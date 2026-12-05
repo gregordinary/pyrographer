@@ -441,16 +441,19 @@ TERM OPTIONS (type at a serial console):
 TFTP OPTIONS (a board's network port):
     --to <address>[:<port>]       For push: the board's TFTP server, on port 69
                                   unless a port is named
-    --port <path>                 For push: a U-Boot prompt on this serial port
-                                  instead. push types tftpsrv at it, sends the
-                                  file, and checks what landed with U-Boot's
+    --port <path>                 For push and serve: a U-Boot prompt on this
+                                  serial port instead. push types tftpsrv at it
+                                  and sends the file. serve sets U-Boot's
+                                  serverip to this machine for the session,
+                                  types tftpboot, and serves the file it asks
+                                  for. Either checks what landed with U-Boot's
                                   crc32. Nothing is written to the board's
-                                  storage, so it asks no confirmation. --to then
-                                  sets U-Boot's ipaddr for this session, and
-                                  --baud, --prompt, --reads, --interrupt-at and
-                                  --wire-log work as they do for uboot.
-    --addr <hex>                  For push with --port: where U-Boot loads the
-                                  file (default its loadaddr)
+                                  storage, so neither asks a confirmation. --to
+                                  then sets U-Boot's ipaddr for this session,
+                                  and --baud, --prompt, --reads, --interrupt-at
+                                  and --wire-log work as they do for uboot.
+    --addr <hex>                  For push and serve with --port: where U-Boot
+                                  loads the file (default its loadaddr)
     --as <name>                   For push and serve: the name the board is told
                                   or asks for (default the file's own name)
     --wait <seconds>              For push with no console: how long to keep
@@ -464,9 +467,9 @@ TFTP OPTIONS (a board's network port):
                                   as the one U-Boot's crc32 printed for the range
                                   it sends
     --sha256 <hex>                For receive: the SHA-256 the file must have
-    --yes                         For push with no console, and serve: confirm
+    --yes                         For push and serve with no console: confirm
                                   without asking
-    --dry-run                     For push with no console, and serve: print the
+    --dry-run                     For push and serve with no console: print the
                                   plan and stop
     --verbose                     Print each block, acknowledgment and silence
 

@@ -16,7 +16,7 @@ use pyrographer_core::codec::tftp::{Agreed, PORT};
 use pyrographer_core::console;
 use pyrographer_core::image::{FileAt, SyncWriter};
 use pyrographer_core::progress::{Cancel, Progress};
-use pyrographer_core::tftp::{self, Event, PushPlan, ServePlan, UBootPush};
+use pyrographer_core::tftp::{self, Event, PushPlan, ServePlan, UBootPull, UBootPush};
 use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UdpTransport};
 use pyrographer_core::uboot::{self, InterruptAt, UBoot};
 use pyrographer_core::verbs;
@@ -190,25 +190,93 @@ enum PushRoute {
     },
     /// A U-Boot prompt on a serial line, which types `tftpsrv` and checks the load
     /// with `crc32`.
-    Console {
-        /// The serial port.
-        port: String,
-        /// Its rate.
-        baud: u32,
-        /// U-Boot's prompt.
-        prompt: String,
-        /// How many quiet reads in a row each wait allows.
-        reads: u32,
-        /// When the first Ctrl-C goes out.
-        interrupt_at: InterruptAt,
-        /// The board's address, set for this session when it differs.
-        board: Option<IpAddr>,
-        /// Where U-Boot loads the file, where it is not `loadaddr`.
-        address: Option<u64>,
-        /// Where to write the wire log, if anywhere.
-        wire_log: Option<String>,
-    },
+    Console(UBootLine),
 }
+
+/// A U-Boot prompt on a serial line, as `--port` and the options that go with it
+/// name it, for a load through the prompt.
+#[derive(Debug, PartialEq, Eq)]
+struct UBootLine {
+    /// The serial port.
+    port: String,
+    /// Its rate.
+    baud: u32,
+    /// U-Boot's prompt.
+    prompt: String,
+    /// How many quiet reads in a row each wait allows.
+    reads: u32,
+    /// When the first Ctrl-C goes out.
+    interrupt_at: InterruptAt,
+    /// The board's address, set for this session when it differs.
+    board: Option<IpAddr>,
+    /// Where U-Boot loads the file, where it is not `loadaddr`.
+    address: Option<u64>,
+    /// Where to write the wire log, if anywhere.
+    wire_log: Option<String>,
+}
+
+/// Read the options of a load through a U-Boot prompt on `port`. `to` is `--to`,
+/// which names the board's address here, and `how` says which command listens on
+/// port 69, for the refusal of a port in `--to`.
+fn uboot_line(
+    args: &mut pico_args::Arguments,
+    port: String,
+    to: Option<String>,
+    how: &str,
+) -> std::result::Result<UBootLine, CliError> {
+    let board = match to {
+        Some(text) => Some(text.parse::<IpAddr>().map_err(|_| {
+            CliError::Usage(format!(
+                "with --port, --to takes the board's address alone, like 192.168.1.1. {how}, \
+                 and {text:?} is not an address"
+            ))
+        })?),
+        None => None,
+    };
+    let address: Option<u64> = args
+        .opt_value_from_fn("--addr", hex_address)
+        .map_err(|e| CliError::Usage(format!("--addr: {e}")))?;
+    let baud: u32 = args
+        .opt_value_from_str("--baud")
+        .map_err(|e| CliError::Usage(format!("--baud takes a rate, like 115200: {e}")))?
+        .unwrap_or(DEFAULT_BAUD);
+    let prompt: String = args
+        .opt_value_from_str("--prompt")
+        .map_err(|e| CliError::Usage(format!("--prompt takes the prompt to match: {e}")))?
+        .unwrap_or_else(|| uboot::DEFAULT_PROMPT.to_string());
+    let reads: u32 = args
+        .opt_value_from_str("--reads")
+        .map_err(|e| CliError::Usage(format!("--reads takes a count: {e}")))?
+        .unwrap_or(console::DEFAULT_READS);
+    if reads == 0 {
+        return Err(CliError::Usage(
+            "--reads must be at least 1. With 0, the command waits for no output".to_string(),
+        ));
+    }
+    let wire_log = wire_log_option(args)?;
+    let interrupt_at = interrupt_at_option(args)?;
+    Ok(UBootLine {
+        port,
+        baud,
+        prompt,
+        reads,
+        interrupt_at,
+        board,
+        address,
+        wire_log,
+    })
+}
+
+/// The flags of a load through a U-Boot prompt, which the form with no console
+/// refuses.
+const UBOOT_LINE_FLAGS: [&str; 6] = [
+    "--addr",
+    "--baud",
+    "--prompt",
+    "--reads",
+    "--interrupt-at",
+    "--wire-log",
+];
 
 /// Read a hexadecimal address, with or without `0x`, as U-Boot writes one.
 pub(super) fn hex_address(text: &str) -> std::result::Result<u64, String> {
@@ -245,61 +313,10 @@ fn parse_push(args: &mut pico_args::Arguments) -> std::result::Result<PushArgs, 
             &["--wait"],
             "is for a push with no console. tftpsrv is listening before the push starts",
         )?;
-        let board = match to {
-            Some(text) => Some(text.parse::<IpAddr>().map_err(|_| {
-                CliError::Usage(format!(
-                    "with --port, --to takes the board's address alone, like 192.168.1.1. \
-                     tftpsrv listens on port 69, and {text:?} is not an address"
-                ))
-            })?),
-            None => None,
-        };
-        let address: Option<u64> = args
-            .opt_value_from_fn("--addr", hex_address)
-            .map_err(|e| CliError::Usage(format!("--addr: {e}")))?;
-        let baud: u32 = args
-            .opt_value_from_str("--baud")
-            .map_err(|e| CliError::Usage(format!("--baud takes a rate, like 115200: {e}")))?
-            .unwrap_or(DEFAULT_BAUD);
-        let prompt: String = args
-            .opt_value_from_str("--prompt")
-            .map_err(|e| CliError::Usage(format!("--prompt takes the prompt to match: {e}")))?
-            .unwrap_or_else(|| uboot::DEFAULT_PROMPT.to_string());
-        let reads: u32 = args
-            .opt_value_from_str("--reads")
-            .map_err(|e| CliError::Usage(format!("--reads takes a count: {e}")))?
-            .unwrap_or(console::DEFAULT_READS);
-        if reads == 0 {
-            return Err(CliError::Usage(
-                "--reads must be at least 1. With 0, the command waits for no output".to_string(),
-            ));
-        }
-        let wire_log = wire_log_option(args)?;
-        let interrupt_at = interrupt_at_option(args)?;
-        PushRoute::Console {
-            port,
-            baud,
-            prompt,
-            reads,
-            interrupt_at,
-            board,
-            address,
-            wire_log,
-        }
+        PushRoute::Console(uboot_line(args, port, to, "tftpsrv listens on port 69")?)
     } else {
         let why = "is for a push through U-Boot's prompt, which --port names";
-        refuse_flags(
-            args,
-            &[
-                "--addr",
-                "--baud",
-                "--prompt",
-                "--reads",
-                "--interrupt-at",
-                "--wire-log",
-            ],
-            why,
-        )?;
+        refuse_flags(args, &UBOOT_LINE_FLAGS, why)?;
         let Some(to) = to else {
             return Err(CliError::Usage(
                 "tftp push needs --to <address>, the board's TFTP server, or --port <path>, a \
@@ -392,7 +409,7 @@ fn tftp_push(mut args: pico_args::Arguments) -> Run {
             println!("{}", verbs::LEAVE_POWERED);
             Ok(())
         }
-        PushRoute::Console {
+        PushRoute::Console(UBootLine {
             port,
             baud,
             prompt,
@@ -401,7 +418,7 @@ fn tftp_push(mut args: pico_args::Arguments) -> Run {
             board,
             address,
             wire_log,
-        } => {
+        }) => {
             let line = SerialTransport::open_at(&port, baud)?;
             let loaded = tapped(line, wire_log.as_deref(), |serial| {
                 let mut uboot = UBoot::new(serial)
@@ -482,19 +499,62 @@ struct ServeArgs {
     path: String,
     name: Option<String>,
     bind: SocketAddr,
-    yes: bool,
-    dry_run: bool,
+    route: ServeRoute,
     verbose: bool,
 }
 
+/// The two forms of a serve.
+#[derive(Debug, PartialEq, Eq)]
+enum ServeRoute {
+    /// A board with no console behind it: a recovery mode that fetches a file.
+    Recovery {
+        /// Skip the confirmation.
+        yes: bool,
+        /// Print the plan and stop.
+        dry_run: bool,
+    },
+    /// A U-Boot prompt on a serial line, which types `tftpboot` and checks the load
+    /// with `crc32`.
+    Console(UBootLine),
+}
+
 fn parse_serve(args: &mut pico_args::Arguments) -> std::result::Result<ServeArgs, CliError> {
-    let yes = args.contains("--yes");
-    let dry_run = args.contains("--dry-run");
     let verbose = args.contains("--verbose");
     let name: Option<String> = args
         .opt_value_from_str("--as")
         .map_err(|e| CliError::Usage(format!("--as names the file the board asks for: {e}")))?;
     let bind = bind_option(args)?;
+    let port: Option<String> = args
+        .opt_value_from_str("--port")
+        .map_err(|e| CliError::Usage(format!("--port names a serial port: {e}")))?;
+    let route = match port {
+        Some(port) => {
+            refuse_switches(
+                args,
+                &["--yes", "--dry-run"],
+                "is for a serve with no console. A serve through U-Boot's prompt loads RAM, \
+                 writes nothing, and asks no confirmation",
+            )?;
+            let to: Option<String> = args
+                .opt_value_from_str("--to")
+                .map_err(|e| CliError::Usage(format!("--to names the board's address: {e}")))?;
+            ServeRoute::Console(uboot_line(
+                args,
+                port,
+                to,
+                "tftpboot asks this machine's port 69",
+            )?)
+        }
+        None => {
+            let why = "is for a serve through U-Boot's prompt, which --port names";
+            refuse_flags(args, &UBOOT_LINE_FLAGS, why)?;
+            refuse_flags(args, &["--to"], why)?;
+            ServeRoute::Recovery {
+                yes: args.contains("--yes"),
+                dry_run: args.contains("--dry-run"),
+            }
+        }
+    };
     let path: String = args.free_from_str().map_err(|_| {
         CliError::Usage(
             "tftp serve needs the file to serve, as in `tftp serve recovery.itb`".into(),
@@ -504,8 +564,7 @@ fn parse_serve(args: &mut pico_args::Arguments) -> std::result::Result<ServeArgs
         path,
         name,
         bind,
-        yes,
-        dry_run,
+        route,
         verbose,
     })
 }
@@ -518,14 +577,14 @@ fn bind_option(args: &mut pico_args::Arguments) -> std::result::Result<SocketAdd
     socket_address(bind.as_deref().unwrap_or(DEFAULT_BIND), "--bind")
 }
 
-/// `tftp serve`: serve one file to the first board that asks for it by name.
+/// `tftp serve`: serve one file to the first board that asks for it by name, or
+/// load it through a U-Boot prompt that asks for it.
 fn tftp_serve(mut args: pico_args::Arguments) -> Run {
     let ServeArgs {
         path,
         name,
         bind,
-        yes,
-        dry_run,
+        route,
         verbose,
     } = parse_serve(&mut args)?;
     no_more(args)?;
@@ -533,9 +592,77 @@ fn tftp_serve(mut args: pico_args::Arguments) -> Run {
     let name = transfer_name(&path, name)?;
     let (mut file, len) = open_file(&path)?;
     let mut net = UdpTransport::new();
-    // The port is bound before the plan is shown, so a port this program cannot
-    // bind is refused before anybody agrees to anything.
-    let listener = pollster::block_on(tftp::listen(&mut net, bind, &name))?;
+    // The port is bound before the plan is shown, or before a console is typed
+    // at, so a port this program cannot bind is refused before anything else.
+    let mut listener = pollster::block_on(tftp::listen(&mut net, bind, &name))?;
+    let cancel = Cancel::new();
+
+    let (yes, dry_run) = match route {
+        ServeRoute::Recovery { yes, dry_run } => (yes, dry_run),
+        ServeRoute::Console(UBootLine {
+            port,
+            baud,
+            prompt,
+            reads,
+            interrupt_at,
+            board,
+            address,
+            wire_log,
+        }) => {
+            let mut render = ProgressRenderer::new("Serving", "Served");
+            let line = SerialTransport::open_at(&port, baud)?;
+            let loaded = tapped(line, wire_log.as_deref(), |serial| {
+                let mut uboot = UBoot::new(serial)
+                    .with_prompt(&prompt)
+                    .with_reads(reads)
+                    .with_interrupt_at(interrupt_at);
+                pollster::block_on(uboot.interrupt_autoboot(&mut echo_console, &cancel))?;
+                eprintln!("\nAt the prompt.");
+                Ok(pollster::block_on(tftp::pull_through_uboot(
+                    &mut uboot,
+                    &mut net,
+                    &mut listener,
+                    &UBootPull {
+                        board,
+                        address,
+                        bytes: len,
+                    },
+                    &mut file,
+                    &mut |event| {
+                        // The transfer starts while U-Boot's `Loading: ` line is
+                        // open in the transcript, so its first line starts a new
+                        // one.
+                        if matches!(event, Progress::Started { .. }) {
+                            eprintln!();
+                        }
+                        render.render(event)
+                    },
+                    &mut |event| show_tftp_event(verbose, event),
+                    &mut echo_console,
+                    &cancel,
+                ))?)
+            })?;
+            println!(
+                "\nLoaded {path} into the board's RAM at {:#x}: {} in {}. U-Boot's crc32 agrees \
+                 with the file's, {:08x}.",
+                loaded.address,
+                human_bytes(loaded.transfer.bytes),
+                blocks_words(&loaded.transfer.agreed),
+                loaded.transfer.crc32
+            );
+            println!(
+                "Nothing was written to the board's storage. U-Boot's serverip is {} for this \
+                 session, and nothing was saved.",
+                loaded.transfer.local.ip()
+            );
+            eprintln!(
+                "The board is at its prompt. `pyrographer term --port {port}{}` types at it.",
+                baud_flag(baud)
+            );
+            return Ok(());
+        }
+    };
+
     let plan = tftp::plan_serve(listener, len);
     print!("{}", render_serve_plan(&path, &plan));
     if dry_run {
@@ -551,7 +678,6 @@ fn tftp_serve(mut args: pico_args::Arguments) -> Run {
         "Waiting for a board to ask for {name:?} on {}. Press Ctrl-C to stop.",
         plan.listener().local()
     );
-    let cancel = Cancel::new();
     let mut render = ProgressRenderer::new("Serving", "Served");
     let served = pollster::block_on(tftp::serve(
         &mut net,
@@ -876,11 +1002,41 @@ mod tests {
             "payload.bin",
         ]);
         let parsed = parse_push(&mut args).unwrap();
-        let PushRoute::Console { board, address, .. } = parsed.route else {
+        let PushRoute::Console(line) = parsed.route else {
             panic!("a console push");
         };
-        assert_eq!(board, Some("192.168.1.1".parse().unwrap()));
-        assert_eq!(address, Some(0x4600_0000));
+        assert_eq!(line.board, Some("192.168.1.1".parse().unwrap()));
+        assert_eq!(line.address, Some(0x4600_0000));
+    }
+
+    #[test]
+    fn a_serve_through_a_console_takes_the_line_and_refuses_the_plan_flags() {
+        let mut args = arguments(&[
+            "--port",
+            "/dev/ttyUSB0",
+            "--bind",
+            "192.168.0.10",
+            "--to",
+            "192.168.0.1",
+            "--addr",
+            "0x81800000",
+            "chainloader.itb",
+        ]);
+        let parsed = parse_serve(&mut args).unwrap();
+        assert_eq!(parsed.bind, "192.168.0.10:69".parse().unwrap());
+        let ServeRoute::Console(line) = parsed.route else {
+            panic!("a console serve");
+        };
+        assert_eq!(line.port, "/dev/ttyUSB0");
+        assert_eq!(line.board, Some("192.168.0.1".parse().unwrap()));
+        assert_eq!(line.address, Some(0x8180_0000));
+
+        let mut console_yes = arguments(&["--port", "/dev/ttyUSB0", "--yes", "f.bin"]);
+        assert!(parse_serve(&mut console_yes).is_err());
+        let mut recovery_to = arguments(&["--to", "192.168.0.1", "f.bin"]);
+        assert!(parse_serve(&mut recovery_to).is_err());
+        let mut recovery_addr = arguments(&["--addr", "0x1000", "f.bin"]);
+        assert!(parse_serve(&mut recovery_addr).is_err());
     }
 
     /// A flag that belongs to the other form is refused, rather than dropped: a

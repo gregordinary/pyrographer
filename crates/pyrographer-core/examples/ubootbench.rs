@@ -274,7 +274,8 @@ const CAPTURED: &str = "captured.bin";
 /// line.
 const CAPTURE_LEN: usize = 4 * 64 * 1024 + 4321;
 
-/// Passes 7 to 10: TFTP in every direction, over a tap device in this namespace.
+/// Passes 7 to 10: TFTP in every direction, over a tap device in this namespace,
+/// and a pull through the prompt (9c).
 fn tftp_passes(args: &Args, bench: &mut Bench) -> Result<(), String> {
     println!();
     println!("== the network: tap0 at {HOST_IP}/24, the board at {BOARD_IP} ==");
@@ -438,6 +439,38 @@ fn tftp_passes(args: &Args, bench: &mut Bench) -> Result<(), String> {
         "every chunk was closed by U-Boot's own crc32",
         captured.stdout.contains("the board's own crc32"),
         line_with(&captured.stdout, "agreed"),
+    );
+
+    println!();
+    println!("== pass 9c: a pull through U-Boot's prompt, checked by its crc32 ==");
+    // serverip points elsewhere first, so the pass shows the serve setting it.
+    cli(
+        args,
+        &board.pty,
+        &["uboot", "--cmd", "setenv serverip 192.168.1.99"],
+    )?;
+    let pulled = cli(
+        args,
+        &board.pty,
+        &["tftp", "serve", PAYLOAD, "--addr", "0x40400000"],
+    )?;
+    bench.record(
+        "tftp serve --port types tftpboot, serves the file, and U-Boot's crc32 agrees",
+        pulled.status.success() && pulled.stdout.contains("U-Boot's crc32 agrees"),
+        pulled.verdict(),
+    );
+    bench.record(
+        "serverip is the address that faces the board, for the session",
+        pulled
+            .stdout
+            .contains(&format!("serverip is {HOST_IP} for this session")),
+        line_with(&pulled.stdout, "serverip"),
+    );
+    let loaded = board_crc32(args, &board.pty)?;
+    bench.record(
+        "and U-Boot's own crc32 of it is the file's",
+        loaded.as_deref() == Some(sum.as_str()),
+        crc_detail(&loaded, &sum),
     );
 
     println!();

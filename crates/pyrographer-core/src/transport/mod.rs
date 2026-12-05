@@ -12,7 +12,7 @@
 //! |---|---|---|
 //! | [`Transport`] | `UsbTransport`, over nusb | `WebUsbTransport`, over WebUSB |
 //! | [`Serial`] | `SerialTransport`, over serial2 | `WebSerialTransport`, over Web Serial |
-//! | [`Datagram`] | `UdpTransport`, over std's `UdpSocket` | none |
+//! | [`Datagram`] | `UdpTransport`, over std's `UdpSocket` | [`NoNetwork`], which has no value |
 //!
 //! nusb, serial2 and std's sockets call the operating system's own stacks, so they
 //! build on native targets only, not on `wasm32`. The module exports exactly the
@@ -186,6 +186,15 @@ pub trait Transport {
     /// Web Serial with WebUSB, and the scripted serial with the scripted transport.
     type Line: Serial;
 
+    /// The network on the same platform as this transport.
+    ///
+    /// A board with a network port can take a window into its RAM over the network.
+    /// The backend that types at a bootloader prompt uses that, and its network is
+    /// `T::Net`. The native one is UDP over std's sockets. A browser has none, so a
+    /// tab's is [`NoNetwork`], which has no value: a tab's agent uses its console by
+    /// its type.
+    type Net: Datagram;
+
     /// Issue a control transfer, waiting up to [`CONTROL_DEADLINE`].
     ///
     /// Returns the data-phase bytes for an [`In`](Control::In) transfer, and no
@@ -276,6 +285,7 @@ pub trait Transport {
 /// way, and hands the driver a borrow of it.
 impl<T: Transport + ?Sized> Transport for &mut T {
     type Line = T::Line;
+    type Net = T::Net;
 
     async fn control(&mut self, req: Control<'_>) -> Result<Vec<u8>> {
         (**self).control(req).await
@@ -563,6 +573,48 @@ pub trait DatagramSocket {
     fn local_addr(&self) -> Result<SocketAddr>;
 }
 
+/// The network of a platform that has none.
+///
+/// A browser has no UDP, so a tab's [`Transport::Net`] is this. It has no value,
+/// so nothing holding one can be made. Code that would use a network is
+/// unreachable by its type, rather than refused at run time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoNetwork {}
+
+impl Datagram for NoNetwork {
+    type Socket = NoNetwork;
+
+    async fn bind(&mut self, _local: SocketAddr) -> Result<NoNetwork> {
+        match *self {}
+    }
+}
+
+impl DatagramSocket for NoNetwork {
+    async fn send_to(&mut self, _datagram: &[u8], _peer: SocketAddr) -> Result<()> {
+        match *self {}
+    }
+
+    async fn send(&mut self, _datagram: &[u8]) -> Result<()> {
+        match *self {}
+    }
+
+    async fn recv_from_within(
+        &mut self,
+        _buf: &mut [u8],
+        _deadline: Duration,
+    ) -> Result<(usize, SocketAddr)> {
+        match *self {}
+    }
+
+    async fn connect(&mut self, _peer: SocketAddr) -> Result<()> {
+        match *self {}
+    }
+
+    fn local_addr(&self) -> Result<SocketAddr> {
+        match *self {}
+    }
+}
+
 /// The error a refused bind is, by what the system said.
 ///
 /// The native seam and the scripted one both read a refusal here, so a test that
@@ -610,11 +662,10 @@ pub mod testing {
 
     use super::{Control, Datagram, DatagramSocket, Serial, Signal, Transport, bind_refusal};
     use crate::{Error, Result};
-    use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::io;
     use std::net::SocketAddr;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex, MutexGuard};
     use std::time::Duration;
 
     /// One turn of a scripted conversation.
@@ -754,6 +805,7 @@ pub mod testing {
 
     impl Transport for ScriptedTransport {
         type Line = ScriptedSerial;
+        type Net = ScriptedNetwork;
 
         async fn control_within(
             &mut self,
@@ -1217,29 +1269,90 @@ pub mod testing {
         bound: usize,
     }
 
+    /// A network that answers for itself, in place of a script.
+    ///
+    /// A [`ScriptedNetwork`] made with [`ScriptedNetwork::far_end`] hands it every
+    /// bind, connect, send and receive, and asserts nothing itself. A simulated
+    /// board's network port is one. It takes the host's datagrams as they are sent.
+    /// It answers by queuing its own for the host's sockets to receive.
+    pub trait NetFarEnd: Send {
+        /// The host binds a socket at `local`. Returns the address the socket
+        /// reports, which names a port where `local` asked for port 0.
+        fn bind(&mut self, local: SocketAddr) -> Result<SocketAddr>;
+
+        /// The host connects the socket at `local` to `peer`. Returns the address the
+        /// socket reports from then on, which names an address where `local` was
+        /// unspecified.
+        fn connect(&mut self, local: SocketAddr, peer: SocketAddr) -> Result<SocketAddr>;
+
+        /// The host's socket at `from` sends `datagram` to `to`.
+        fn send(&mut self, from: SocketAddr, to: SocketAddr, datagram: &[u8]) -> Result<()>;
+
+        /// The next datagram waiting for the host's socket at `local`, and its
+        /// source, or [`None`] when nothing waits. [`delivers_to`] says which
+        /// datagrams a socket receives.
+        fn receive(&mut self, local: SocketAddr) -> Option<(Vec<u8>, SocketAddr)>;
+    }
+
+    /// Whether a datagram sent to `to` reaches a socket bound at `local`. It does at
+    /// the same address, and at the same port on a socket bound to every address.
+    pub fn delivers_to(to: SocketAddr, local: SocketAddr) -> bool {
+        to == local || (local.ip().is_unspecified() && to.port() == local.port())
+    }
+
+    /// What a [`ScriptedNetwork`] and its sockets play out: a script, or a far end.
+    #[derive(Clone)]
+    enum Played {
+        Script(Arc<Mutex<NetScript>>),
+        FarEnd(Arc<Mutex<Box<dyn NetFarEnd>>>),
+    }
+
     /// A [`Datagram`] network that asserts what the code under test binds and sends,
     /// and replays scripted datagrams for it to receive.
     ///
     /// It pins a TFTP transfer against a scripted peer with no network, as
     /// [`ScriptedSerial`] pins a serial transfer. Its sockets share its script.
+    ///
+    /// It can also drive a [`NetFarEnd`] in place of a script, as
+    /// [`ScriptedSerial::far_end`] drives a [`FarEnd`].
     pub struct ScriptedNetwork {
-        script: Rc<RefCell<NetScript>>,
+        played: Played,
+    }
+
+    impl std::fmt::Debug for ScriptedNetwork {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(match self.played {
+                Played::Script(_) => "ScriptedNetwork(script)",
+                Played::FarEnd(_) => "ScriptedNetwork(far end)",
+            })
+        }
     }
 
     impl ScriptedNetwork {
         /// Create a network that plays out `steps` in order.
         pub fn new(steps: Vec<NetStep>) -> Self {
             Self {
-                script: Rc::new(RefCell::new(NetScript {
+                played: Played::Script(Arc::new(Mutex::new(NetScript {
                     steps: steps.into(),
                     bound: 0,
-                })),
+                }))),
             }
         }
 
-        /// Panics unless every scripted step was used.
+        /// Create a network whose far end answers for itself.
+        pub fn far_end(far_end: impl NetFarEnd + 'static) -> Self {
+            Self {
+                played: Played::FarEnd(Arc::new(Mutex::new(Box::new(far_end)))),
+            }
+        }
+
+        /// Panics unless every scripted step was used. A far end has no script, and
+        /// passes.
         pub fn assert_drained(&self) {
-            let script = self.script.borrow();
+            let Played::Script(script) = &self.played else {
+                return;
+            };
+            let script = script.lock().expect("the network script's lock");
             assert!(
                 script.steps.is_empty(),
                 "{} scripted network steps were never reached: {:?}",
@@ -1253,7 +1366,20 @@ pub mod testing {
         type Socket = ScriptedSocket;
 
         async fn bind(&mut self, local: SocketAddr) -> Result<ScriptedSocket> {
-            let mut script = self.script.borrow_mut();
+            let script = match &self.played {
+                Played::Script(script) => script,
+                Played::FarEnd(far_end) => {
+                    let bound = far_end.lock().expect("the far end's lock").bind(local)?;
+                    return Ok(ScriptedSocket {
+                        played: self.played.clone(),
+                        id: 0,
+                        local: bound,
+                        connected: None,
+                        last_sent: None,
+                    });
+                }
+            };
+            let mut script = script.lock().expect("the network script's lock");
             match script.steps.pop_front() {
                 Some(NetStep::Bind {
                     local: expected,
@@ -1266,7 +1392,7 @@ pub mod testing {
                     let id = script.bound;
                     script.bound += 1;
                     Ok(ScriptedSocket {
-                        script: self.script.clone(),
+                        played: self.played.clone(),
                         id,
                         local: bound,
                         connected: None,
@@ -1291,7 +1417,7 @@ pub mod testing {
 
     /// A socket a [`ScriptedNetwork`] bound.
     pub struct ScriptedSocket {
-        script: Rc<RefCell<NetScript>>,
+        played: Played,
         id: usize,
         local: SocketAddr,
         connected: Option<SocketAddr>,
@@ -1309,11 +1435,22 @@ pub mod testing {
     }
 
     impl ScriptedSocket {
+        /// The far end this socket's network drives, where it drives one.
+        fn far_end(&self) -> Option<MutexGuard<'_, Box<dyn NetFarEnd>>> {
+            match &self.played {
+                Played::FarEnd(far_end) => Some(far_end.lock().expect("the far end's lock")),
+                Played::Script(_) => None,
+            }
+        }
+
         /// The next step, which must belong to this socket.
         fn next(&self, doing: &str) -> NetStep {
-            let step = self
-                .script
-                .borrow_mut()
+            let Played::Script(script) = &self.played else {
+                unreachable!("a far end's socket has no script");
+            };
+            let step = script
+                .lock()
+                .expect("the network script's lock")
                 .steps
                 .pop_front()
                 .unwrap_or_else(|| {
@@ -1348,6 +1485,10 @@ pub mod testing {
         }
 
         fn sent(&mut self, data: &[u8], to: SocketAddr) -> Result<()> {
+            let local = self.local;
+            if let Some(mut far_end) = self.far_end() {
+                return far_end.send(local, to, data);
+            }
             match self.next("sent") {
                 NetStep::Send {
                     to: expected,
@@ -1393,6 +1534,22 @@ pub mod testing {
             buf: &mut [u8],
             deadline: Duration,
         ) -> Result<(usize, SocketAddr)> {
+            let (local, connected) = (self.local, self.connected);
+            if let Some(mut far_end) = self.far_end() {
+                // A connected socket drops what comes from anyone but its peer.
+                while let Some((data, from)) = far_end.receive(local) {
+                    if connected.is_some_and(|peer| peer != from) {
+                        continue;
+                    }
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    return Ok((n, from));
+                }
+                return Err(Error::Timeout {
+                    what: "a UDP datagram",
+                    waited: deadline,
+                });
+            }
             match self.next("received") {
                 NetStep::Arrive { from, data, .. } => {
                     let n = data.len().min(buf.len());
@@ -1412,6 +1569,15 @@ pub mod testing {
         }
 
         async fn connect(&mut self, peer: SocketAddr) -> Result<()> {
+            let local = self.local;
+            let far_answer = self
+                .far_end()
+                .map(|mut far_end| far_end.connect(local, peer));
+            if let Some(answer) = far_answer {
+                self.local = answer?;
+                self.connected = Some(peer);
+                return Ok(());
+            }
             match self.next("connected") {
                 NetStep::Connect {
                     peer: expected,
