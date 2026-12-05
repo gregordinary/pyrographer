@@ -37,7 +37,7 @@ use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::recovery::{self, RecoveryPlan, RecoveryRequest};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UsbTransport, Wiretap};
-use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, UBoot};
+use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, InterruptAt, UBoot};
 use pyrographer_core::verbs::{
     ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer, ParamAuthorSource,
     ParamMedium, SegmentedPlan, TableAction, Touches, Unpartitioned, WritePlan,
@@ -386,10 +386,22 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   whatever you type, `saveenv` included, with no
                                   plan and no confirmation.
 
+    --interrupt-at start|countdown
+                                  When the first Ctrl-C goes out (default start,
+                                  at once). countdown sends nothing until the
+                                  board prints its autoboot countdown or a boot
+                                  menu, for a loader that hangs on a key pressed
+                                  during its boot. A line silent from the start
+                                  gets one Ctrl-C, for a board already at its
+                                  prompt.
+
     uboot takes exactly one of --gadget, --boot-from, and --cmd. Every form first
     sends Ctrl-C to interrupt autoboot, and sends nothing else until the prompt
     appears. Ctrl-C stops a countdown and closes a boot menu without running an
-    entry. On a board already at a prompt it only produces another prompt.
+    entry. On a board already at a prompt it only produces another prompt. A
+    command is typed and its echo checked before Enter is pressed. A line that
+    comes back different is discarded with Ctrl-C and typed again one byte at a
+    time, so a loader that drops bytes never runs a command nobody typed.
 
 TERM OPTIONS (type at a serial console):
     --port <path>                 The serial port, e.g. /dev/ttyUSB0 or COM3
@@ -423,8 +435,8 @@ TFTP OPTIONS (a board's network port):
                                   crc32. Nothing is written to the board's
                                   storage, so it asks no confirmation. --to then
                                   sets U-Boot's ipaddr for this session, and
-                                  --baud, --prompt, --reads and --wire-log work
-                                  as they do for uboot.
+                                  --baud, --prompt, --reads, --interrupt-at and
+                                  --wire-log work as they do for uboot.
     --addr <hex>                  For push with --port: where U-Boot loads the
                                   file (default its loadaddr)
     --as <name>                   For push and serve: the name the board is told
@@ -4652,6 +4664,19 @@ fn parse_line(args: &mut pico_args::Arguments) -> std::result::Result<LineArgs, 
     })
 }
 
+/// Read `--interrupt-at`, the moment the first Ctrl-C goes out.
+fn interrupt_at_option(
+    args: &mut pico_args::Arguments,
+) -> std::result::Result<InterruptAt, CliError> {
+    let word: Option<String> = args
+        .opt_value_from_str("--interrupt-at")
+        .map_err(|e| CliError::Usage(format!("--interrupt-at takes start or countdown: {e}")))?;
+    match word {
+        Some(word) => Ok(InterruptAt::parse(&word)?),
+        None => Ok(InterruptAt::default()),
+    }
+}
+
 /// What `console` reads off the command line.
 struct ConsoleArgs {
     line: LineArgs,
@@ -4741,6 +4766,8 @@ struct UbootArgs {
     line: LineArgs,
     /// The prompt to match. Boards use different prompts, so this is a parameter.
     prompt: String,
+    /// When the first Ctrl-C goes out.
+    interrupt_at: InterruptAt,
     action: UbootAction,
     /// Skip the confirmation a boot override asks for.
     yes: bool,
@@ -4802,10 +4829,12 @@ fn parse_uboot(args: &mut pico_args::Arguments) -> std::result::Result<UbootArgs
         UbootAction::Command(command.expect("exactly one form was named"))
     };
 
+    let interrupt_at = interrupt_at_option(args)?;
     let line = parse_line(args)?;
     Ok(UbootArgs {
         line,
         prompt,
+        interrupt_at,
         action,
         yes,
         dry_run,
@@ -4828,6 +4857,7 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
     let UbootArgs {
         line,
         prompt,
+        interrupt_at,
         action,
         yes,
         dry_run,
@@ -4839,7 +4869,8 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
     tapped(port, line.wire_log.as_deref(), |serial| {
         let mut uboot = UBoot::new(serial)
             .with_prompt(&prompt)
-            .with_reads(line.reads);
+            .with_reads(line.reads)
+            .with_interrupt_at(interrupt_at);
 
         pollster::block_on(uboot.interrupt_autoboot(&mut echo_console, &cancel))?;
         eprintln!("\nAt the prompt.");

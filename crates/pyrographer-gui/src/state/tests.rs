@@ -27,7 +27,7 @@ use pyrographer_core::testing::{
     scripted_plan_with_gpt, scripted_read, scripted_storage_medium, sector,
 };
 use pyrographer_core::transport::testing::{ScriptedSerial, ScriptedTransport, SerialStep, Step};
-use pyrographer_core::uboot::{Gadget, GadgetDevice, INTERRUPT};
+use pyrographer_core::uboot::{Gadget, GadgetDevice, INTERRUPT, InterruptAt};
 use pyrographer_core::verbs::{MediumAnswer, TableAction, Touches, WritePlan};
 
 use super::*;
@@ -2274,6 +2274,7 @@ fn a_console_line() -> ConsoleLine {
         baud: 115_200,
         prompt: pyrographer_core::uboot::DEFAULT_PROMPT.to_string(),
         reads: 8,
+        interrupt_at: InterruptAt::Start,
     }
 }
 
@@ -2299,10 +2300,10 @@ fn run_console(
     );
 }
 
-/// The bytes a console puts back for a typed `command`: the echo, the output, and
-/// the next prompt.
-fn echoed(command: &str, output: &str) -> SerialStep {
-    SerialStep::Rx(format!("{command}\r\n{output}=> ").into_bytes())
+/// What a console puts back once Enter follows the echo of a typed command: the
+/// line end, the output, and the next prompt.
+fn answered(output: &str) -> SerialStep {
+    SerialStep::Rx(format!("\r\n{output}=> ").into_bytes())
 }
 
 /// The passive watch, end to end, with neither a board nor a window.
@@ -2389,8 +2390,10 @@ fn a_boot_override_plans_confirms_and_sets_the_order_without_saving_it() {
         vec![
             SerialStep::ExpectTx(INTERRUPT.to_vec()),
             SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
-            SerialStep::ExpectTx(b"printenv boot_targets\r".to_vec()),
-            echoed("printenv boot_targets", "boot_targets=mmc1 usb0\r\n"),
+            SerialStep::ExpectTx(b"printenv boot_targets".to_vec()),
+            SerialStep::Rx(b"printenv boot_targets".to_vec()),
+            SerialStep::ExpectTx(b"\r".to_vec()),
+            answered("boot_targets=mmc1 usb0\r\n"),
         ],
         ConsoleTask::PlanBoot("mmc0".to_string()),
     );
@@ -2424,10 +2427,14 @@ fn a_boot_override_plans_confirms_and_sets_the_order_without_saving_it() {
         vec![
             SerialStep::ExpectTx(INTERRUPT.to_vec()),
             SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
-            SerialStep::ExpectTx(b"setenv boot_targets mmc0\r".to_vec()),
-            echoed("setenv boot_targets mmc0", ""),
-            SerialStep::ExpectTx(b"boot\r".to_vec()),
-            SerialStep::Rx(b"boot\r\nstarting USB...\r\n".to_vec()),
+            SerialStep::ExpectTx(b"setenv boot_targets mmc0".to_vec()),
+            SerialStep::Rx(b"setenv boot_targets mmc0".to_vec()),
+            SerialStep::ExpectTx(b"\r".to_vec()),
+            answered(""),
+            SerialStep::ExpectTx(b"boot".to_vec()),
+            SerialStep::Rx(b"boot".to_vec()),
+            SerialStep::ExpectTx(b"\r".to_vec()),
+            SerialStep::Rx(b"\r\nstarting USB...\r\n".to_vec()),
             // The drain that follows a `boot`, spent on a line that has gone quiet.
             SerialStep::Timeout,
             SerialStep::Timeout,
@@ -2467,8 +2474,10 @@ fn a_boot_override_that_is_dismissed_mints_nothing() {
         vec![
             SerialStep::ExpectTx(INTERRUPT.to_vec()),
             SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
-            SerialStep::ExpectTx(b"printenv boot_targets\r".to_vec()),
-            echoed("printenv boot_targets", "boot_targets=mmc1 usb0\r\n"),
+            SerialStep::ExpectTx(b"printenv boot_targets".to_vec()),
+            SerialStep::Rx(b"printenv boot_targets".to_vec()),
+            SerialStep::ExpectTx(b"\r".to_vec()),
+            answered("boot_targets=mmc1 usb0\r\n"),
         ],
         ConsoleTask::PlanBoot("mmc0".to_string()),
     );
@@ -2492,8 +2501,10 @@ fn starting_the_gadget_reports_the_line_it_typed() {
         vec![
             SerialStep::ExpectTx(INTERRUPT.to_vec()),
             SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
-            SerialStep::ExpectTx(b"rockusb 0 mmc 0\r".to_vec()),
-            SerialStep::Rx(b"rockusb 0 mmc 0\r\n".to_vec()),
+            SerialStep::ExpectTx(b"rockusb 0 mmc 0".to_vec()),
+            SerialStep::Rx(b"rockusb 0 mmc 0".to_vec()),
+            SerialStep::ExpectTx(b"\r".to_vec()),
+            SerialStep::Rx(b"\r\n".to_vec()),
             SerialStep::Timeout,
             SerialStep::Timeout,
             SerialStep::Timeout,
@@ -2525,8 +2536,10 @@ fn starting_mass_storage_reports_which_gadget_it_was() {
         vec![
             SerialStep::ExpectTx(INTERRUPT.to_vec()),
             SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
-            SerialStep::ExpectTx(b"ums 0 mmc 0\r".to_vec()),
-            SerialStep::Rx(b"ums 0 mmc 0\r\nUMS: LUN 0, dev mmc 0, hwpart 0\r\n".to_vec()),
+            SerialStep::ExpectTx(b"ums 0 mmc 0".to_vec()),
+            SerialStep::Rx(b"ums 0 mmc 0".to_vec()),
+            SerialStep::ExpectTx(b"\r".to_vec()),
+            SerialStep::Rx(b"\r\nUMS: LUN 0, dev mmc 0, hwpart 0\r\n".to_vec()),
             SerialStep::Timeout,
             SerialStep::Timeout,
             SerialStep::Timeout,

@@ -48,7 +48,7 @@ use pyrographer_core::partition::PartitionTable;
 use pyrographer_core::recovery::{self, ConfirmedRecovery, RecoveryPlan};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{Serial, Transport};
-use pyrographer_core::uboot::{BootPlan, ConfirmedBoot};
+use pyrographer_core::uboot::{BootPlan, ConfirmedBoot, InterruptAt};
 use pyrographer_core::verbs::{
     self, ClonePlan, ConfirmedClone, ConfirmedFirmwareWrite, ConfirmedSegmentedWrite,
     ConfirmedWrite, FirmwarePlan, SegmentedPlan, WritePlan,
@@ -837,6 +837,8 @@ pub struct ConsoleLine {
     pub prompt: String,
     /// How many quiet reads in a row each wait allows.
     pub reads: u32,
+    /// When the first Ctrl-C goes out.
+    pub interrupt_at: InterruptAt,
 }
 
 /// A boot override waiting for a person to agree to it.
@@ -1510,8 +1512,7 @@ impl<T: Transport> Session<T> {
         }
         self.console.transcript.clear();
         self.console.line = Some(line.clone());
-        let (work, job) =
-            ConsoleWork::new(serial, line.prompt.clone(), line.reads, task, now, wake);
+        let (work, job) = ConsoleWork::new(serial, line.clone(), task, now, wake);
         self.console.job = Some(job);
         Some(work)
     }

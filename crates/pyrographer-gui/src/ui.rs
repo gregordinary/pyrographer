@@ -26,7 +26,7 @@ use pyrographer_core::fill::FillReport;
 use pyrographer_core::partition::{Partition, PartitionTable, TableFormat};
 use pyrographer_core::progress::Progress;
 use pyrographer_core::soc::Soc;
-use pyrographer_core::uboot::Gadget;
+use pyrographer_core::uboot::{Gadget, InterruptAt};
 use pyrographer_core::verbs::{
     ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer, ParamMedium,
     SegmentedPlan, TableAction, Touches, Unpartitioned, WritePlan,
@@ -3644,6 +3644,14 @@ fn author_tools(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, no
     }
 }
 
+/// What the U-Boot form calls each moment to interrupt at.
+fn interrupt_words(at: InterruptAt) -> &'static str {
+    match at {
+        InterruptAt::Start => "At once",
+        InterruptAt::Countdown => "At the countdown",
+    }
+}
+
 /// The range a dump reads: the partition's own extent, or the numbers on the
 /// form.
 fn dump_range(app: &App) -> Option<(u64, u64)> {
@@ -4941,7 +4949,8 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
         ui,
         "Every action here first interrupts the autoboot with Ctrl-C, and sends nothing else \
          until the prompt appears. Ctrl-C stops a countdown and closes a boot menu without running \
-         an entry. On a board already at a prompt, it only produces another prompt.",
+         an entry. On a board already at a prompt, it only produces another prompt. Each command \
+         is typed and its echo checked before Enter is pressed.",
     );
 
     column
@@ -4962,6 +4971,28 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
              seconds. pyrographer's core reads no clock, because Instant::now() panics in a \
              browser. Each read waits about one second on an idle line. A board that is printing \
              keeps the wait open.",
+        );
+    let interrupt_at = app.console.interrupt_at;
+    column
+        .field(ui, "Interrupt at", |ui| {
+            egui::ComboBox::from_id_salt("interrupt at")
+                .selected_text(interrupt_words(interrupt_at))
+                .show_ui(ui, |ui| {
+                    for candidate in InterruptAt::ALL {
+                        ui.selectable_value(
+                            &mut app.console.interrupt_at,
+                            candidate,
+                            interrupt_words(candidate),
+                        );
+                    }
+                })
+                .response
+        })
+        .explain(
+            "When the first Ctrl-C goes out. The countdown sends nothing until the board prints \
+             its autoboot countdown or a boot menu, for a loader that hangs on a key pressed \
+             during its boot. A line silent from the start gets one Ctrl-C, for a board already \
+             at its prompt.",
         );
 
     let has_port = !app.console.port.trim().is_empty();
@@ -9227,6 +9258,7 @@ mod tests {
                 baud: 115_200,
                 prompt: "=> ".to_string(),
                 reads: 30,
+                interrupt_at: InterruptAt::Start,
             },
         });
 
@@ -11064,6 +11096,7 @@ mod tests {
                 baud: 115_200,
                 prompt: "=> ".to_string(),
                 reads: 30,
+                interrupt_at: InterruptAt::Start,
             },
         });
 
@@ -11775,6 +11808,7 @@ mod tests {
                     baud: 115_200,
                     prompt: pyrographer_core::uboot::DEFAULT_PROMPT.to_string(),
                     reads: 8,
+                    interrupt_at: InterruptAt::Start,
                 },
                 crate::state::ConsoleTask::Watch {
                     expect: vec![b"PASS".to_vec()],
@@ -11889,6 +11923,7 @@ mod tests {
                     baud: 115_200,
                     prompt: pyrographer_core::uboot::DEFAULT_PROMPT.to_string(),
                     reads: 8,
+                    interrupt_at: InterruptAt::Start,
                 },
                 crate::state::ConsoleTask::Watch {
                     expect: vec![b"PASS".to_vec()],

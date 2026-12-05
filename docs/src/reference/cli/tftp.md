@@ -71,7 +71,7 @@ option, so a push to it always runs at 512-byte blocks, one at a time.
 | `--to <address>` | Sets U-Boot's `ipaddr` to this address for this session, where it differs. Nothing is saved. Without it, the push goes to U-Boot's own `ipaddr`. |
 | `--addr <hex>` | Where U-Boot loads the file. The default is U-Boot's `loadaddr`. |
 | `--as <name>` | The name U-Boot is told. The default is the file's own name. |
-| `--baud`, `--prompt`, `--reads`, `--wire-log` | As for `uboot`. The wire log holds the console, not the network. |
+| `--baud`, `--prompt`, `--reads`, `--interrupt-at`, `--wire-log` | As for `uboot`. The wire log holds the console, not the network. |
 
 A load whose checksum disagrees with the file is refused:
 

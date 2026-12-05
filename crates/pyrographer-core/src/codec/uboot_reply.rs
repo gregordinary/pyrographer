@@ -53,9 +53,16 @@ impl Crc32 {
 /// U-Boot prints both addresses and the value in hexadecimal, with no `0x`. Its
 /// `crc32` is the standard CRC-32, the one [`crc32`](super::crc::crc32) computes:
 /// over the first 4 KiB of the bench's SD card, both give `176031ac`.
+///
+/// The line opens with `CRC32 for` in capitals where U-Boot is built with one hash
+/// algorithm, as U-Boot 2014.04 prints it from its fallback path. Both read.
+/// **\[DOC\]** (`common/hash.c` at v2014.04.)
 pub fn crc32(printed: &[u8]) -> Option<Crc32> {
     text(printed).lines().find_map(|line| {
-        let rest = line.trim().strip_prefix("crc32 for ")?;
+        let line = line.trim();
+        let rest = line
+            .strip_prefix("crc32 for ")
+            .or_else(|| line.strip_prefix("CRC32 for "))?;
         let (range, value) = rest.split_once(" ==> ")?;
         let (first, last) = range.split_once(" ... ")?;
         Some(Crc32 {
@@ -145,6 +152,16 @@ mod tests {
         assert!(!sum.covers(0x4040_0000, 3_150_048));
         assert!(!sum.covers(0x4040_0001, 3_150_049));
         assert_eq!(crc32(b"crc32 for 40000000 ... 400000ff =="), None);
+    }
+
+    /// U-Boot 2014.04 built with one hash algorithm prints the same line with the
+    /// name in capitals.
+    #[test]
+    fn the_2014_capitalized_crc32_line_reads_too() {
+        let sum = crc32(b"CRC32 for 81800000 ... 81800fff ==> 1c2d3e4f\r\n").expect("it reads");
+        assert_eq!(sum.value, 0x1c2d_3e4f);
+        assert!(sum.covers(0x8180_0000, 0x1000));
+        assert_eq!(crc32(b"Crc32 for 81800000 ... 81800fff ==> 1c2d3e4f"), None);
     }
 
     #[test]

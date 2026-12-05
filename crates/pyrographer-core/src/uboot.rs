@@ -50,6 +50,31 @@
 //! notice of its own in place of the countdown banner. The driver names that in its
 //! error too. **\[DOC\]** (U-Boot's source, from 2016.01 to 2026.10.)
 //!
+//! **When** the first Ctrl-C goes out is the caller's choice, an [`InterruptAt`].
+//! By default it goes out at once, so a board with `bootdelay=0`, which looks for a
+//! key only once, finds one already waiting. Some vendor loaders hang on a key that
+//! arrives during their boot, before the countdown. The stock loader of a Gemtek
+//! W1700K stopped twice that way, and only a power cycle brought it back
+//! **\[UNVERIFIED\]** (two runs on one unit). [`InterruptAt::Countdown`] sends
+//! nothing while the board prints, and Ctrl-C once the countdown banner appears.
+//!
+//! # Typing a line
+//!
+//! **A line is checked before it runs.** The driver writes a command's text, waits
+//! for the console to echo it, and only then writes the line end. A console echoes
+//! what it read, so an echo that matches the text is the far end holding exactly
+//! the command typed. An echo that does not match means a byte was lost or altered
+//! on the way. The driver then sends Ctrl-C, which discards the line unrun.
+//!
+//! It types the text again one byte at a time, and each byte waits for its own
+//! echo. Some vendor loaders drop bytes from a line sent in one burst
+//! **\[COMMUNITY\]**, and a byte at a time is how a person types. A second mismatch
+//! is Ctrl-C and an error, and the line end is never sent.
+//!
+//! A command is therefore printable ASCII. A control character would act on the
+//! line rather than join it, and the echo of any other byte is the console's to
+//! choose.
+//!
 //! # Exit status
 //!
 //! U-Boot's hush shell sets `$?`. Whether a given build has hush or the simple
@@ -81,7 +106,7 @@
 
 use crate::codec::console::{Console, Pattern, text};
 use crate::codec::uboot_reply;
-use crate::console::{self, ConsoleSink, DEFAULT_READS, MAX_BYTES, Patience};
+use crate::console::{self, ConsoleSink, DEFAULT_READS, LINE_END, MAX_BYTES, Patience};
 use crate::progress::Cancel;
 use crate::transport::Serial;
 use crate::{Error, Result};
@@ -128,6 +153,70 @@ const GADGET_SETTLE: Patience = Patience {
     silent_reads: 3,
     max_bytes: 64 * 1024,
 };
+
+/// How long to wait for a console to echo what was typed.
+///
+/// A prompt echoes as it reads, within milliseconds, so a few quiet reads in a row
+/// mean the echo is not coming. It counts quiet reads, so a long command arriving
+/// over several reads is waited through.
+const ECHO: Patience = Patience {
+    silent_reads: 3,
+    max_bytes: 64 * 1024,
+};
+
+/// How many quiet reads [`InterruptAt::Countdown`] waits, from the start, before it
+/// asks a silent line whether a prompt is already waiting.
+///
+/// A board that is booting prints. A line silent this long from the moment the
+/// driver started holds a board at its prompt, or one not yet powered on.
+const PROBE_AFTER: u32 = 3;
+
+/// When [`UBoot::interrupt_autoboot`] sends its first Ctrl-C.
+///
+/// Either way, Ctrl-C is the only key sent before the prompt, and the first
+/// countdown banner or boot menu is answered with one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InterruptAt {
+    /// At once, and again when the countdown banner appears.
+    ///
+    /// A board with `bootdelay=0` looks for a key once, and only a key already
+    /// waiting stops it. This is the default.
+    #[default]
+    Start,
+    /// Only once the countdown banner appears.
+    ///
+    /// Nothing is sent while the board prints its boot log. A line silent from the
+    /// start is asked once, with one Ctrl-C, because a board already at its prompt
+    /// prints nothing until it is. This suits a loader that hangs on a key during
+    /// its boot, as the stock loader of a Gemtek W1700K did **\[UNVERIFIED\]**.
+    Countdown,
+}
+
+impl InterruptAt {
+    /// Both, in the order a front-end offers them.
+    pub const ALL: [InterruptAt; 2] = [InterruptAt::Start, InterruptAt::Countdown];
+
+    /// The word a command line names this by.
+    pub fn word(self) -> &'static str {
+        match self {
+            InterruptAt::Start => "start",
+            InterruptAt::Countdown => "countdown",
+        }
+    }
+
+    /// Read a moment by its word.
+    pub fn parse(word: &str) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|at| at.word() == word)
+            .ok_or_else(|| {
+                Error::InvalidRequest(format!(
+                    "'{word}' is not a moment to interrupt at. Use start, which sends Ctrl-C at \
+                     once, or countdown, which waits for the countdown banner"
+                ))
+            })
+    }
+}
 
 /// A U-Boot gadget that hands a board's flash to the host over USB.
 ///
@@ -325,6 +414,7 @@ pub struct UBoot<S: Serial> {
     console: Console,
     prompt: String,
     reads: u32,
+    interrupt_at: InterruptAt,
 }
 
 impl<S: Serial> UBoot<S> {
@@ -340,12 +430,19 @@ impl<S: Serial> UBoot<S> {
             console: Console::new(),
             prompt: DEFAULT_PROMPT.to_string(),
             reads: DEFAULT_READS,
+            interrupt_at: InterruptAt::Start,
         }
     }
 
     /// Drive a board whose prompt is not `=> `.
     pub fn with_prompt(mut self, prompt: &str) -> Self {
         self.prompt = prompt.to_string();
+        self
+    }
+
+    /// Send the first Ctrl-C at another moment. See [`InterruptAt`].
+    pub fn with_interrupt_at(mut self, at: InterruptAt) -> Self {
+        self.interrupt_at = at;
         self
     }
 
@@ -378,10 +475,15 @@ impl<S: Serial> UBoot<S> {
     /// brings another prompt, so the call is idempotent against a board already at
     /// one.
     ///
-    /// It sends one Ctrl-C at once. The first can go out before the board is
-    /// reading, so the countdown banner is answered with one more. It then waits
-    /// for the prompt at the start of a line. A board's boot log comes first, so
-    /// the wait counts quiet reads, as every wait here does.
+    /// At [`InterruptAt::Start`] it sends one Ctrl-C at once. The first can go out
+    /// before the board is reading, so the first countdown banner or boot menu is
+    /// answered with one more. At [`InterruptAt::Countdown`] nothing goes out until
+    /// the banner or menu appears. The one exception is a Ctrl-C to a line silent
+    /// from the start.
+    ///
+    /// Either way it then waits for the prompt at the start of a line. A board's
+    /// boot log comes first, so the wait counts quiet reads, as every wait here
+    /// does.
     ///
     /// A wait that ends with no prompt returns [`Error::Protocol`] with the
     /// transcript. From what the console showed, the error names a boot menu that
@@ -391,9 +493,33 @@ impl<S: Serial> UBoot<S> {
         sink: ConsoleSink<'_>,
         cancel: &Cancel,
     ) -> Result<()> {
-        self.serial.write_all(INTERRUPT).await?;
-
         let start = self.console.stream_len();
+        match self.interrupt_at {
+            InterruptAt::Start => self.serial.write_all(INTERRUPT).await?,
+            InterruptAt::Countdown => {
+                // Listen first. Whatever this finds stays unconsumed, and the
+                // loop below finds it again and answers it.
+                let probe = Patience {
+                    silent_reads: PROBE_AFTER.min(self.reads),
+                    max_bytes: MAX_BYTES,
+                };
+                let found = console::look_for_patiently(
+                    &mut self.serial,
+                    &mut self.console,
+                    &interrupt_patterns(&self.prompt),
+                    probe,
+                    sink,
+                    cancel,
+                )
+                .await?;
+                if found.is_none() && self.console.stream_len() == start {
+                    // Silent from the start: a board at its prompt, or one not yet
+                    // powered on. Neither is booting, so a key is safe here.
+                    self.serial.write_all(INTERRUPT).await?;
+                }
+            }
+        }
+
         let mut shown = Shown::default();
         loop {
             let received = self.console.stream_len() - start;
@@ -401,16 +527,10 @@ impl<S: Serial> UBoot<S> {
                 silent_reads: self.reads,
                 max_bytes: MAX_BYTES.saturating_sub(received),
             };
-            let patterns = [
-                Pattern::line_start(self.prompt.as_bytes()),
-                Pattern::anywhere(AUTOBOOT_BANNER),
-                Pattern::anywhere(BOOT_MENU),
-                Pattern::anywhere(AUTOBOOT_NOTICE),
-            ];
             let found = console::look_for_patiently(
                 &mut self.serial,
                 &mut self.console,
-                &patterns,
+                &interrupt_patterns(&self.prompt),
                 patience,
                 sink,
                 cancel,
@@ -424,13 +544,19 @@ impl<S: Serial> UBoot<S> {
 
             match found.pattern {
                 0 => return Ok(()),
-                // The board is counting down, so it is reading now.
-                1 if !shown.banner => {
-                    shown.banner = true;
-                    self.serial.write_all(INTERRUPT).await?;
+                // A countdown or a menu: the board is reading keys now. The first
+                // of the two is answered, once.
+                1 | 2 => {
+                    if found.pattern == 1 {
+                        shown.banner = true;
+                    } else {
+                        shown.menu = true;
+                    }
+                    if !shown.answered {
+                        shown.answered = true;
+                        self.serial.write_all(INTERRUPT).await?;
+                    }
                 }
-                1 => {}
-                2 => shown.menu = true,
                 _ => shown.notice = true,
             }
         }
@@ -438,12 +564,13 @@ impl<S: Serial> UBoot<S> {
 
     /// Run one command and return what it printed.
     ///
-    /// It writes the line, **consumes the echo**, reads to the next prompt, and
-    /// returns what lay between. A console echoes what is typed before the far end
-    /// acts on it, so the bytes after a write begin with the command itself.
-    /// Consuming that echo explicitly is cheaper and less fragile than a sentinel,
-    /// which would have to be told apart from its own echo. It also needs no
-    /// cooperation from the far end.
+    /// It types the command and **checks and consumes the echo** before it presses
+    /// Enter, as the [module documentation](self#typing-a-line) describes. It then
+    /// reads to the next prompt and returns what lay between. A console echoes what
+    /// is typed before the far end acts on it, so the bytes after a write begin with
+    /// the command itself. Consuming that echo explicitly is cheaper and less
+    /// fragile than a sentinel, which would have to be told apart from its own
+    /// echo. It also needs no cooperation from the far end.
     ///
     /// The line terminators after the echo and before the prompt are trimmed, so
     /// the output is the text of the answer. Nothing else is interpreted. No exit
@@ -731,32 +858,117 @@ impl<S: Serial> UBoot<S> {
         Ok(())
     }
 
-    /// Write a line and consume the echo of it, leaving the cursor at the start of
-    /// whatever the far end says next.
+    /// Type a line, check its echo, and only then press Enter, leaving the cursor at
+    /// the start of whatever the far end says next.
+    ///
+    /// The [module documentation](self#typing-a-line) gives the order and the retry.
+    /// Nothing is written for a command that is not printable ASCII.
     async fn send(&mut self, command: &str, sink: ConsoleSink<'_>, cancel: &Cancel) -> Result<()> {
-        console::send_line(&mut self.serial, command).await?;
+        check_command(command)?;
+        let start = self.console.stream_len();
+        self.serial.write_all(command.as_bytes()).await?;
 
         let found = console::look_for_patiently(
             &mut self.serial,
             &mut self.console,
             &[Pattern::anywhere(command.as_bytes())],
+            ECHO,
+            sink,
+            cancel,
+        )
+        .await?;
+        match found {
+            Some(found) => self.console.consume(&found),
+            None => {
+                // Discard whatever the far end holds of the line, unrun.
+                self.serial.write_all(INTERRUPT).await?;
+                if self.console.stream_len() == start {
+                    return Err(self.no_echo(command));
+                }
+                self.after_discard(command, sink, cancel).await?;
+                self.type_slowly(command, sink, cancel).await?;
+            }
+        }
+        self.serial.write_all(LINE_END).await
+    }
+
+    /// Wait for the prompt that follows a line discarded with Ctrl-C.
+    async fn after_discard(
+        &mut self,
+        command: &str,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let found = console::look_for_patiently(
+            &mut self.serial,
+            &mut self.console,
+            &[Pattern::line_start(self.prompt.as_bytes())],
             Patience::quiet_for(self.reads),
             sink,
             cancel,
         )
         .await?;
-
         let Some(found) = found else {
             return Err(Error::Protocol(format!(
-                "the console did not echo `{command}`, so its output cannot be told apart from \
-                 the command itself. A U-Boot prompt echoes what is typed. If the console does \
-                 not echo, the cause can be a different boot stage, a different baud rate, or a \
-                 console on another UART. What arrived:\n{}",
-                self.console.tail_text()
+                "the console echoed something other than `{command}`, and the prompt did not \
+                 come back after Ctrl-C discarded the line. Nothing was run. What arrived:\n{}\n{}",
+                self.console.tail_text(),
+                self.prompt_hint()
             )));
         };
         self.console.consume(&found);
         Ok(())
+    }
+
+    /// Type `command` one byte at a time, each byte waiting for its own echo.
+    ///
+    /// A byte whose echo does not come back as itself is answered with Ctrl-C, and
+    /// the line is never ended.
+    async fn type_slowly(
+        &mut self,
+        command: &str,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        for (index, &byte) in command.as_bytes().iter().enumerate() {
+            self.serial.write_all(&[byte]).await?;
+            let expected = [byte];
+            let found = console::look_for_patiently(
+                &mut self.serial,
+                &mut self.console,
+                &[Pattern::anywhere(&expected)],
+                ECHO,
+                sink,
+                cancel,
+            )
+            .await?;
+            match found {
+                Some(found) if found.start == self.console.cursor() => self.console.consume(&found),
+                _ => {
+                    self.serial.write_all(INTERRUPT).await?;
+                    return Err(Error::Protocol(format!(
+                        "the console did not echo byte {index} of `{command}` ({:?}) as typed, \
+                         even with the line typed one byte at a time. Ctrl-C discarded the line, \
+                         so nothing was run. A line that loses bytes this way points at the \
+                         wiring or the baud rate. What arrived:\n{}",
+                        char::from(byte),
+                        self.console.tail_text()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The error for a console that echoed nothing at all.
+    fn no_echo(&self, command: &str) -> Error {
+        Error::Protocol(format!(
+            "the console did not echo `{command}`, so pyrographer did not press Enter, and Ctrl-C \
+             discarded the line. A U-Boot prompt echoes what is typed. If the console does not \
+             echo, the cause can be a different boot stage, a different baud rate, or a console \
+             on another UART. What arrived:\n{}",
+            self.console.tail_text()
+        ))
     }
 
     /// Add the most common cause to the error for a prompt that never came.
@@ -811,10 +1023,12 @@ impl<S: Serial> UBoot<S> {
 /// prompt.
 #[derive(Debug, Default, Clone, Copy)]
 struct Shown {
-    /// U-Boot's own countdown banner, which has been answered with a second Ctrl-C.
+    /// U-Boot's own countdown banner.
     banner: bool,
     /// A boot menu.
     menu: bool,
+    /// Whether the first banner or menu has been answered with a Ctrl-C.
+    answered: bool,
     /// An autoboot notice other than the countdown banner.
     notice: bool,
 }
@@ -844,6 +1058,39 @@ fn check_targets(targets: &str) -> Result<String> {
     Ok(tidied)
 }
 
+/// What [`UBoot::interrupt_autoboot`] watches for, in the order its match arms
+/// read them: the prompt, the countdown banner, a boot menu, and a keyed
+/// autoboot's notice.
+fn interrupt_patterns(prompt: &str) -> [Pattern<'_>; 4] {
+    [
+        Pattern::line_start(prompt.as_bytes()),
+        Pattern::anywhere(AUTOBOOT_BANNER),
+        Pattern::anywhere(BOOT_MENU),
+        Pattern::anywhere(AUTOBOOT_NOTICE),
+    ]
+}
+
+/// Refuse a command the driver cannot type and check, before any byte goes out.
+///
+/// A command is printable ASCII. A control character would act on the line: a
+/// newline inside the text would submit two commands where the caller wrote one.
+/// The echo of any other byte is the console's to choose, so it could not be
+/// checked against what was typed.
+fn check_command(command: &str) -> Result<()> {
+    match command.chars().find(|c| !(' '..='~').contains(c)) {
+        None => Ok(()),
+        Some(bad) if bad.is_control() => Err(Error::InvalidRequest(format!(
+            "a console command is a single line, and {bad:?} cannot be part of it. Send the \
+             commands one at a time."
+        ))),
+        Some(bad) => Err(Error::InvalidRequest(format!(
+            "a console command is printable ASCII, and {bad:?} is not. pyrographer checks each \
+             byte's echo before it presses Enter, and a console echoes other bytes in ways of \
+             its own."
+        ))),
+    }
+}
+
 /// Trim the line terminators a command's output is bracketed by.
 ///
 /// One follows the echo, and one precedes the prompt. Neither is part of what the
@@ -864,19 +1111,44 @@ fn trim_ends(bytes: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::testing::{ScriptedSerial, SerialStep};
+    use crate::transport::testing::{ScriptedSerial, SerialStep, typed_line};
 
-    /// The bytes a console sends back for a typed `command`: the echo, the output,
-    /// and the next prompt. A real U-Boot sends the same sequence, so a
-    /// driver that misreads it fails here.
-    fn echoed(command: &str, output: &str) -> SerialStep {
-        SerialStep::Rx(format!("{command}\r\n{output}{DEFAULT_PROMPT}").into_bytes())
+    /// A command typed at a console that echoes it, as the driver types every
+    /// command. The scripted serial asserts each write, so a driver that pressed
+    /// Enter before the echo fails here.
+    fn typed(command: &str) -> Vec<SerialStep> {
+        typed_line(command)
     }
 
-    /// The line a driver types, as the scripted serial asserts it: the command and
-    /// its terminator, exactly.
-    fn typed(command: &str) -> SerialStep {
-        SerialStep::ExpectTx(format!("{command}\r").into_bytes())
+    /// What a console sends once Enter is pressed: the line end, the command's
+    /// output, and the next prompt. A real U-Boot sends the same sequence, so a
+    /// driver that misreads it fails here.
+    fn answered(output: &str) -> SerialStep {
+        SerialStep::Rx(format!("\r\n{output}{DEFAULT_PROMPT}").into_bytes())
+    }
+
+    /// Steps written one after another, whether one step or several.
+    struct Steps(Vec<SerialStep>);
+
+    impl From<SerialStep> for Steps {
+        fn from(step: SerialStep) -> Self {
+            Steps(vec![step])
+        }
+    }
+
+    impl From<Vec<SerialStep>> for Steps {
+        fn from(steps: Vec<SerialStep>) -> Self {
+            Steps(steps)
+        }
+    }
+
+    /// A script built from single steps and from [`typed`]'s groups of them.
+    macro_rules! script {
+        ($($part:expr),* $(,)?) => {{
+            let mut steps: Vec<SerialStep> = Vec::new();
+            $( steps.extend(Steps::from($part).0); )*
+            steps
+        }};
     }
 
     /// A board that is counting down. The first Ctrl-C can go out before the board
@@ -1021,6 +1293,87 @@ mod tests {
         uboot.into_serial().assert_drained();
     }
 
+    /// The end of a Gemtek W1700K's stock boot log and its countdown, as unit 1
+    /// printed them (AXON 2.5).
+    const AXON_LOG_END: &[u8] = b"AN mode\r\nset mac reg init\r\nusxgmii_pcs_int en 1\r\n\
+        USXGMII_10G exit\r\nU-boot version: 2.5\r\n";
+    const AXON_COUNTDOWN: &[u8] = b"Hit any key to stop autoboot:  4 ";
+
+    /// Interrupting at the countdown sends nothing while the board prints its boot
+    /// log, and Ctrl-C once the banner appears. The script asserts the order: a
+    /// write before the banner fails it.
+    #[test]
+    fn interrupting_at_the_countdown_sends_nothing_before_the_banner() {
+        let steps = vec![
+            SerialStep::Rx(b"Secure key exist\r\n\r\r\nAN7581DRAMC V0.8\r\r\n".to_vec()),
+            SerialStep::Rx(AXON_LOG_END.to_vec()),
+            SerialStep::Rx(AXON_COUNTDOWN.to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"\x08\x08\x08 0 \r\r\nECNT> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("ECNT> ")
+            .with_interrupt_at(InterruptAt::Countdown);
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the countdown was interrupted");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A boot log that pauses is still a board booting. A line that has spoken
+    /// is never probed, however long it then falls quiet.
+    #[test]
+    fn a_boot_log_that_pauses_is_not_probed() {
+        let steps = vec![
+            SerialStep::Rx(b"DRAM FLOW DONE!!!\r\n".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Rx(AXON_LOG_END.to_vec()),
+            SerialStep::Rx(AXON_COUNTDOWN.to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"\x08\x08\x08 0 \r\r\nECNT> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("ECNT> ")
+            .with_interrupt_at(InterruptAt::Countdown);
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the countdown was interrupted");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A board already at its prompt prints nothing. A line silent from the start
+    /// is asked once with Ctrl-C, and the prompt that answers ends the wait.
+    #[test]
+    fn interrupting_at_the_countdown_asks_a_silent_line_once() {
+        let steps = vec![
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\nECNT> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("ECNT> ")
+            .with_interrupt_at(InterruptAt::Countdown);
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the prompt answered");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A moment is read by its word, and nothing else is one.
+    #[test]
+    fn an_interrupt_moment_is_read_by_its_word() {
+        for at in InterruptAt::ALL {
+            assert_eq!(InterruptAt::parse(at.word()).unwrap(), at);
+        }
+        assert_eq!(InterruptAt::default(), InterruptAt::Start);
+        assert!(matches!(
+            InterruptAt::parse("banner"),
+            Err(Error::InvalidRequest(_))
+        ));
+    }
+
     /// A far end that prints `chunks`, one per read, whatever it is sent, and then
     /// falls quiet. It records every byte it was sent.
     struct Indifferent {
@@ -1096,19 +1449,26 @@ mod tests {
             ),
             ("a silent board", vec![]),
         ];
-        for (case, chunks) in cases {
-            let far_end = Indifferent {
-                chunks: chunks.into_iter().map(<[u8]>::to_vec).collect(),
-                sent: Vec::new(),
-            };
-            let mut uboot = UBoot::new(far_end).with_reads(2);
-            let _ = pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()));
-            let sent = uboot.into_serial().sent;
-            assert!(!sent.is_empty(), "{case}: nothing was sent");
-            assert!(
-                sent.iter().all(|&byte| byte == INTERRUPT[0]),
-                "{case}: sent {sent:?}"
-            );
+        for at in InterruptAt::ALL {
+            for (case, chunks) in cases.clone() {
+                let far_end = Indifferent {
+                    chunks: chunks.into_iter().map(<[u8]>::to_vec).collect(),
+                    sent: Vec::new(),
+                };
+                let mut uboot = UBoot::new(far_end).with_reads(2).with_interrupt_at(at);
+                let _ = pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()));
+                let sent = uboot.into_serial().sent;
+                // Waiting for the countdown sends nothing to a keyed autoboot, which
+                // shows neither a countdown nor a menu.
+                if at == InterruptAt::Start {
+                    assert!(!sent.is_empty(), "{case}: nothing was sent");
+                }
+                assert!(
+                    sent.iter().all(|&byte| byte == INTERRUPT[0]),
+                    "{case}, interrupting at {}: sent {sent:?}",
+                    at.word()
+                );
+            }
         }
     }
 
@@ -1116,9 +1476,9 @@ mod tests {
     /// excludes the command, the prompt, and the line terminators on either side.
     #[test]
     fn a_command_returns_what_lay_between_its_echo_and_the_prompt() {
-        let steps = vec![
+        let steps = script![
             typed("version"),
-            echoed("version", "U-Boot 2026.04 (Aug 22 2026 - 10:14:03)\r\n"),
+            answered("U-Boot 2026.04 (Aug 22 2026 - 10:14:03)\r\n"),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let output =
@@ -1131,11 +1491,11 @@ mod tests {
     /// and return at once.
     #[test]
     fn a_second_command_reads_its_own_output_and_not_the_first_prompt() {
-        let steps = vec![
+        let steps = script![
             typed("printenv boot_targets"),
-            echoed("printenv boot_targets", "boot_targets=mmc0 usb0\r\n"),
+            answered("boot_targets=mmc0 usb0\r\n"),
             typed("version"),
-            echoed("version", "U-Boot 2026.04\r\n"),
+            answered("U-Boot 2026.04\r\n"),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let cancel = Cancel::new();
@@ -1152,23 +1512,104 @@ mod tests {
     }
 
     /// A far end that does not echo leaves the driver no way to tell a command from
-    /// its answer. The error names the missing echo, and does not report a missing
-    /// prompt.
+    /// its answer. The line is discarded with Ctrl-C, Enter is never pressed, and
+    /// the error names the missing echo rather than a missing prompt.
     #[test]
-    fn a_console_that_does_not_echo_is_named_as_the_problem() {
+    fn a_console_that_does_not_echo_is_named_and_never_sent_enter() {
         let steps = vec![
-            typed("version"),
-            SerialStep::Rx(b"U-Boot 2026.04\r\n=> ".to_vec()),
+            SerialStep::ExpectTx(b"version".to_vec()),
             SerialStep::Timeout,
             SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
         ];
-        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_reads(2);
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let result = pollster::block_on(uboot.run("version", &mut |_| {}, &Cancel::new()));
         let Err(Error::Protocol(message)) = result else {
             panic!("a console that does not echo is a protocol failure: {result:?}");
         };
         assert!(message.contains("did not echo"), "{message}");
-        assert!(message.contains("U-Boot 2026.04"), "{message}");
+        assert!(message.contains("did not press Enter"), "{message}");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A loader that drops a byte from a burst echoes a line that is not the one
+    /// typed. The driver discards it with Ctrl-C before it can run, waits for the
+    /// prompt, and types the line again a byte at a time. The bytes are those a
+    /// Gemtek W1700K's stock loader is reported to drop.
+    #[test]
+    fn a_line_that_lost_a_byte_is_discarded_and_typed_again_slowly() {
+        let command = "flash read 0x400000 0x200000 0x81800000";
+        let mut steps = vec![
+            SerialStep::ExpectTx(command.as_bytes().to_vec()),
+            // One 0 lost from the RAM address.
+            SerialStep::Rx(b"flash read 0x400000 0x200000 0x8180000".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\nECNT> ".to_vec()),
+        ];
+        for &byte in command.as_bytes() {
+            steps.push(SerialStep::ExpectTx(vec![byte]));
+            steps.push(SerialStep::Rx(vec![byte]));
+        }
+        steps.push(SerialStep::ExpectTx(b"\r".to_vec()));
+        steps.push(SerialStep::Rx(
+            b"\r\nread: src=0x400000, len=0x200000, dst=0x81800000\r\nECNT> ".to_vec(),
+        ));
+
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_prompt("ECNT> ");
+        let output = pollster::block_on(uboot.run(command, &mut |_| {}, &Cancel::new()))
+            .expect("the second typing went through");
+        assert_eq!(output, b"read: src=0x400000, len=0x200000, dst=0x81800000");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A byte that still comes back wrong when typed alone ends the attempt. The
+    /// line is discarded and Enter is never pressed.
+    #[test]
+    fn a_line_that_cannot_be_typed_even_slowly_is_discarded_unrun() {
+        let steps = vec![
+            SerialStep::ExpectTx(b"md.b 0x10 0x10".to_vec()),
+            SerialStep::Rx(b"md.b 0x10 0x1".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
+            SerialStep::ExpectTx(b"m".to_vec()),
+            SerialStep::Rx(b"m".to_vec()),
+            SerialStep::ExpectTx(b"d".to_vec()),
+            SerialStep::Rx(b"f".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let result = pollster::block_on(uboot.run("md.b 0x10 0x10", &mut |_| {}, &Cancel::new()));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(message.contains("byte 1"), "{message}");
+        assert!(message.contains("nothing was run"), "{message}");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A command is printable ASCII. A newline would submit two commands, and the
+    /// echo of a byte outside ASCII is the console's to choose. Both are refused
+    /// before a byte goes out.
+    #[test]
+    fn a_command_that_is_not_printable_ascii_is_refused_before_anything_is_sent() {
+        for bad in ["setenv x 1\nsaveenv", "echo caf\u{e9}", "tab\there"] {
+            let mut uboot = UBoot::new(ScriptedSerial::new(vec![]));
+            let result = pollster::block_on(uboot.run(bad, &mut |_| {}, &Cancel::new()));
+            assert!(
+                matches!(result, Err(Error::InvalidRequest(_))),
+                "{bad:?} was not refused: {result:?}"
+            );
+        }
     }
 
     /// U-Boot's `crc32` prints `==> ` before the checksum, and `==> ` holds the
@@ -1176,14 +1617,11 @@ mod tests {
     /// reads its own output, not the rest of this one's.
     #[test]
     fn crc32_output_is_returned_whole_and_the_next_command_is_not_off_by_one() {
-        let steps = vec![
+        let steps = script![
             typed("crc32 0x40000000 0x100"),
-            echoed(
-                "crc32 0x40000000 0x100",
-                "crc32 for 40000000 ... 400000ff ==> e417ec0a\r\n",
-            ),
+            answered("crc32 for 40000000 ... 400000ff ==> e417ec0a\r\n",),
             typed("version"),
-            echoed("version", "U-Boot 2026.10\r\n"),
+            answered("U-Boot 2026.10\r\n"),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let cancel = Cancel::new();
@@ -1204,18 +1642,18 @@ mod tests {
     /// board's own prompt printed partway through one.
     #[test]
     fn a_prompt_partway_through_a_line_is_output() {
-        let steps = vec![
+        let steps = script![
             typed("printenv note"),
-            echoed("printenv note", "note=type => to see the prompt\r\n"),
+            answered("note=type => to see the prompt\r\n"),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let output = pollster::block_on(uboot.run("printenv note", &mut |_| {}, &Cancel::new()))
             .expect("it ran");
         assert_eq!(output, b"note=type => to see the prompt");
 
-        let steps = vec![
+        let steps = script![
             typed("echo hello"),
-            SerialStep::Rx(b"echo hello\r\nhello MT7986> world\r\nMT7986> ".to_vec()),
+            SerialStep::Rx(b"\r\nhello MT7986> world\r\nMT7986> ".to_vec()),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_prompt("MT7986> ");
         let output = pollster::block_on(uboot.run("echo hello", &mut |_| {}, &Cancel::new()))
@@ -1227,12 +1665,9 @@ mod tests {
     /// beside what it would set. Planning writes nothing.
     #[test]
     fn the_plan_reports_the_order_the_board_believes_now() {
-        let steps = vec![
+        let steps = script![
             typed("printenv boot_targets"),
-            echoed(
-                "printenv boot_targets",
-                "boot_targets=mmc1 mmc0 usb0 pxe dhcp\r\n",
-            ),
+            answered("boot_targets=mmc1 mmc0 usb0 pxe dhcp\r\n",),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let plan =
@@ -1249,12 +1684,9 @@ mod tests {
     /// does not invent an order.
     #[test]
     fn a_board_with_no_boot_order_reports_none_rather_than_failing() {
-        let steps = vec![
+        let steps = script![
             typed("printenv boot_targets"),
-            echoed(
-                "printenv boot_targets",
-                "## Error: \"boot_targets\" not defined\r\n",
-            ),
+            answered("## Error: \"boot_targets\" not defined\r\n",),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let plan =
@@ -1269,13 +1701,12 @@ mod tests {
     /// module states: there is no `saveenv` operation, and no path composes one.
     #[test]
     fn the_override_sets_the_order_and_boots_without_saving_it() {
-        let steps = vec![
+        let steps = script![
             typed("printenv boot_targets"),
-            echoed("printenv boot_targets", "boot_targets=mmc1 usb0\r\n"),
+            answered("boot_targets=mmc1 usb0\r\n"),
             typed("setenv boot_targets mmc0"),
-            echoed("setenv boot_targets mmc0", ""),
+            answered(""),
             typed("boot"),
-            SerialStep::Rx(b"boot\r\nstarting USB...".to_vec()),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let cancel = Cancel::new();
@@ -1311,9 +1742,9 @@ mod tests {
     /// runs out is the success signal.
     #[test]
     fn a_gadget_that_holds_the_console_is_reported_as_started() {
-        let steps = vec![
+        let steps = script![
             typed("rockusb 0 mmc 0"),
-            SerialStep::Rx(b"rockusb 0 mmc 0\r\n".to_vec()),
+            SerialStep::Rx(b"\r\n".to_vec()),
             SerialStep::Timeout,
             SerialStep::Timeout,
             SerialStep::Timeout,
@@ -1333,11 +1764,10 @@ mod tests {
     /// keeps the console.
     #[test]
     fn a_mass_storage_gadget_is_started_by_its_own_command() {
-        let steps = vec![
+        let steps = script![
             typed("ums 0 mmc 0"),
             SerialStep::Rx(
-                b"ums 0 mmc 0\r\nUMS: LUN 0, dev mmc 0, hwpart 0, sector 0x0, count 0xe8f8000\r\n"
-                    .to_vec(),
+                b"\r\nUMS: LUN 0, dev mmc 0, hwpart 0, sector 0x0, count 0xe8f8000\r\n".to_vec(),
             ),
             SerialStep::Timeout,
             SerialStep::Timeout,
@@ -1359,12 +1789,9 @@ mod tests {
     /// that returns has failed. The error carries what U-Boot printed.
     #[test]
     fn a_gadget_command_that_returns_is_a_failure_carrying_what_u_boot_said() {
-        let steps = vec![
+        let steps = script![
             typed("rockusb 0 mmc 0"),
-            echoed(
-                "rockusb 0 mmc 0",
-                "Unknown command 'rockusb' - try 'help'\r\n",
-            ),
+            answered("Unknown command 'rockusb' - try 'help'\r\n",),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let result = pollster::block_on(uboot.start_gadget(
@@ -1384,10 +1811,10 @@ mod tests {
     /// the prompt it comes back to, with the progress it printed between.
     #[test]
     fn a_command_that_holds_the_console_is_begun_and_concluded() {
-        let steps = vec![
+        let steps = script![
             typed("tftpsrv"),
             SerialStep::Rx(
-                b"tftpsrv\r\nUsing virtio-net#32 device\r\n\
+                b"\r\nUsing virtio-net#32 device\r\n\
                   Listening for TFTP transfer on 192.168.1.1\r\n\
                   Load address: 0x40400000\r\nLoading: *\x08"
                     .to_vec(),
@@ -1421,9 +1848,9 @@ mod tests {
     /// start, and the error carries what U-Boot said.
     #[test]
     fn a_command_that_returns_before_it_is_ready_did_not_start() {
-        let steps = vec![
+        let steps = script![
             typed("tftpsrv"),
-            echoed("tftpsrv", "*** ERROR: `ipaddr' not set\r\n"),
+            answered("*** ERROR: `ipaddr' not set\r\n"),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let result =
@@ -1438,14 +1865,11 @@ mod tests {
     /// that could carry a second command is refused before anything is typed.
     #[test]
     fn a_variable_is_read_and_a_missing_one_is_none() {
-        let steps = vec![
+        let steps = script![
             typed("printenv ipaddr"),
-            echoed("printenv ipaddr", "ipaddr=192.168.1.1\r\n"),
+            answered("ipaddr=192.168.1.1\r\n"),
             typed("printenv serverip"),
-            echoed(
-                "printenv serverip",
-                "## Error: \"serverip\" not defined\r\n",
-            ),
+            answered("## Error: \"serverip\" not defined\r\n",),
         ];
         let mut uboot = UBoot::new(ScriptedSerial::new(steps));
         let cancel = Cancel::new();

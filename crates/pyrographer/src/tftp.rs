@@ -18,12 +18,12 @@ use pyrographer_core::image::{FileAt, SyncWriter};
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::tftp::{self, Event, PushPlan, ServePlan, UBootPush};
 use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UdpTransport};
-use pyrographer_core::uboot::{self, UBoot};
+use pyrographer_core::uboot::{self, InterruptAt, UBoot};
 use pyrographer_core::verbs;
 
 use super::{
-    CliError, ProgressRenderer, Run, baud_flag, confirmed_that, echo_console, human_bytes, no_more,
-    show_event, tapped, wire_log_option,
+    CliError, ProgressRenderer, Run, baud_flag, confirmed_that, echo_console, human_bytes,
+    interrupt_at_option, no_more, show_event, tapped, wire_log_option,
 };
 
 /// Run a `tftp` action.
@@ -199,6 +199,8 @@ enum PushRoute {
         prompt: String,
         /// How many quiet reads in a row each wait allows.
         reads: u32,
+        /// When the first Ctrl-C goes out.
+        interrupt_at: InterruptAt,
         /// The board's address, set for this session when it differs.
         board: Option<IpAddr>,
         /// Where U-Boot loads the file, where it is not `loadaddr`.
@@ -273,11 +275,13 @@ fn parse_push(args: &mut pico_args::Arguments) -> std::result::Result<PushArgs, 
             ));
         }
         let wire_log = wire_log_option(args)?;
+        let interrupt_at = interrupt_at_option(args)?;
         PushRoute::Console {
             port,
             baud,
             prompt,
             reads,
+            interrupt_at,
             board,
             address,
             wire_log,
@@ -286,7 +290,14 @@ fn parse_push(args: &mut pico_args::Arguments) -> std::result::Result<PushArgs, 
         let why = "is for a push through U-Boot's prompt, which --port names";
         refuse_flags(
             args,
-            &["--addr", "--baud", "--prompt", "--reads", "--wire-log"],
+            &[
+                "--addr",
+                "--baud",
+                "--prompt",
+                "--reads",
+                "--interrupt-at",
+                "--wire-log",
+            ],
             why,
         )?;
         let Some(to) = to else {
@@ -386,13 +397,17 @@ fn tftp_push(mut args: pico_args::Arguments) -> Run {
             baud,
             prompt,
             reads,
+            interrupt_at,
             board,
             address,
             wire_log,
         } => {
             let line = SerialTransport::open_at(&port, baud)?;
             let loaded = tapped(line, wire_log.as_deref(), |serial| {
-                let mut uboot = UBoot::new(serial).with_prompt(&prompt).with_reads(reads);
+                let mut uboot = UBoot::new(serial)
+                    .with_prompt(&prompt)
+                    .with_reads(reads)
+                    .with_interrupt_at(interrupt_at);
                 pollster::block_on(uboot.interrupt_autoboot(&mut echo_console, &cancel))?;
                 eprintln!("\nAt the prompt.");
                 Ok(pollster::block_on(tftp::push_through_uboot(

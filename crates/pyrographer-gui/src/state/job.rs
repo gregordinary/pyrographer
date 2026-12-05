@@ -34,6 +34,8 @@ use pyrographer_core::codec::mtk_brom::Identity;
 use pyrographer_core::codec::rkboot::LoaderImage;
 use pyrographer_core::codec::rockusb::{Capability, ResetMode, StorageMedium};
 use pyrographer_core::console::{self, ConsoleSink, Watched};
+
+use super::ConsoleLine;
 use pyrographer_core::fill::FillReport;
 use pyrographer_core::firmware;
 use pyrographer_core::image::ImageReader;
@@ -1995,8 +1997,7 @@ impl Stoppable for ConsoleJob {
 /// The whole flow is therefore pinned with neither a board nor a window.
 pub struct ConsoleWork<S: Serial> {
     serial: S,
-    prompt: String,
-    reads: u32,
+    line: ConsoleLine,
     task: ConsoleTask,
     shared: Shared<ConsolePublished>,
     cancel: Cancel,
@@ -2007,8 +2008,7 @@ impl<S: Serial> ConsoleWork<S> {
     /// Make a console job, and the handle the frame loop watches it through.
     pub(crate) fn new(
         serial: S,
-        prompt: String,
-        reads: u32,
+        line: ConsoleLine,
         task: ConsoleTask,
         started_at: f64,
         wake: Wake,
@@ -2025,8 +2025,7 @@ impl<S: Serial> ConsoleWork<S> {
 
         let work = Self {
             serial,
-            prompt,
-            reads,
+            line,
             task,
             shared,
             cancel,
@@ -2044,8 +2043,7 @@ impl<S: Serial> ConsoleWork<S> {
     pub async fn run(self) {
         let ConsoleWork {
             serial,
-            prompt,
-            reads,
+            line,
             task,
             shared,
             cancel,
@@ -2063,7 +2061,7 @@ impl<S: Serial> ConsoleWork<S> {
                 lock(&shared).push(bytes);
                 guard.wake();
             };
-            run_console(serial, &prompt, reads, task, &mut publish, &cancel).await
+            run_console(serial, &line, task, &mut publish, &cancel).await
         };
 
         guard.finish(move |published| {
@@ -2079,8 +2077,7 @@ impl<S: Serial> ConsoleWork<S> {
 /// struct.
 async fn run_console<S: Serial>(
     serial: S,
-    prompt: &str,
-    reads: u32,
+    line: &ConsoleLine,
     task: ConsoleTask,
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
@@ -2090,13 +2087,17 @@ async fn run_console<S: Serial>(
     let task = match task {
         ConsoleTask::Watch { expect, fail } => {
             let mut serial = serial;
-            let watched = console::watch(&mut serial, &expect, &fail, reads, sink, cancel).await?;
+            let watched =
+                console::watch(&mut serial, &expect, &fail, line.reads, sink, cancel).await?;
             return Ok(ConsoleReport::Watched(watched));
         }
         other => other,
     };
 
-    let mut uboot = UBoot::new(serial).with_prompt(prompt).with_reads(reads);
+    let mut uboot = UBoot::new(serial)
+        .with_prompt(&line.prompt)
+        .with_reads(line.reads)
+        .with_interrupt_at(line.interrupt_at);
     uboot.interrupt_autoboot(sink, cancel).await?;
 
     match task {

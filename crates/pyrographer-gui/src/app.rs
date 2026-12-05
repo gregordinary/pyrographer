@@ -44,7 +44,7 @@ use crate::state::{ConsoleLine, ConsoleTask, Enter, NamedKey, Reopen};
 use pyrographer_core::console;
 use pyrographer_core::terminal::Protocol;
 use pyrographer_core::transport::Signal;
-use pyrographer_core::uboot::{Gadget, GadgetDevice};
+use pyrographer_core::uboot::{Gadget, GadgetDevice, InterruptAt};
 
 /// How this build asks somebody to confirm a write.
 ///
@@ -335,6 +335,8 @@ pub struct ConsoleForm {
     pub prompt: String,
     /// How many quiet reads in a row each wait allows.
     pub reads: u32,
+    /// When the first Ctrl-C goes out.
+    pub interrupt_at: InterruptAt,
     /// Text that means it worked, one pattern per line.
     pub expect: String,
     /// Text that means the far end reported a failure, one pattern per line.
@@ -358,6 +360,7 @@ impl Default for ConsoleForm {
             baud: pyrographer_core::transport::DEFAULT_BAUD,
             prompt: pyrographer_core::uboot::DEFAULT_PROMPT.to_string(),
             reads: pyrographer_core::console::DEFAULT_READS,
+            interrupt_at: InterruptAt::Start,
             expect: String::new(),
             fail: String::new(),
             gadget_dev: "mmc:0".to_string(),
@@ -2551,6 +2554,7 @@ impl App {
             baud: self.console.baud,
             prompt: self.console.prompt.clone(),
             reads: self.console.reads,
+            interrupt_at: self.console.interrupt_at,
         })
     }
 

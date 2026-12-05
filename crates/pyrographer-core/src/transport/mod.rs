@@ -945,6 +945,20 @@ pub mod testing {
         steps: VecDeque<SerialStep>,
     }
 
+    /// A line typed at a prompt that echoes it: the text, its echo, and the carriage
+    /// return that follows only once the echo matched.
+    ///
+    /// It is the exchange [`UBoot`](crate::uboot::UBoot) makes for every command,
+    /// so a script that presses Enter before the echo fails against it. What the
+    /// far end prints once Enter is pressed follows, as the script's next step.
+    pub fn typed_line(command: &str) -> Vec<SerialStep> {
+        vec![
+            SerialStep::ExpectTx(command.as_bytes().to_vec()),
+            SerialStep::Rx(command.as_bytes().to_vec()),
+            SerialStep::ExpectTx(b"\r".to_vec()),
+        ]
+    }
+
     impl ScriptedSerial {
         /// Create a serial that plays out `steps` in order.
         pub fn new(steps: Vec<SerialStep>) -> Self {

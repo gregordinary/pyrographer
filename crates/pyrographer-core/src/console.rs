@@ -369,24 +369,6 @@ pub async fn watch<S: Serial>(
     })
 }
 
-/// Send one line to the console: the text, then [`LINE_END`].
-///
-/// It refuses a line that carries a control character of its own, before any byte
-/// goes out. A newline inside the text would submit two commands where the caller
-/// wrote one. The U-Boot driver consumes one line of echo, so a smuggled newline
-/// would leave it waiting for an echo that has already passed.
-pub async fn send_line<S: Serial>(serial: &mut S, line: &str) -> Result<()> {
-    if let Some(bad) = line.chars().find(|c| c.is_control()) {
-        return Err(Error::InvalidRequest(format!(
-            "a console command is a single line, and {bad:?} cannot be part of it. Send the \
-             commands one at a time."
-        )));
-    }
-    let mut bytes = line.as_bytes().to_vec();
-    bytes.extend_from_slice(LINE_END);
-    serial.write_all(&bytes).await
-}
-
 /// Read a caller's pattern, from a command line or a field in a window, into the
 /// bytes it names.
 ///
@@ -582,29 +564,6 @@ mod tests {
             &cancel,
         ));
         assert!(matches!(result, Err(Error::Canceled)), "{result:?}");
-    }
-
-    /// A line is one line. A newline smuggled into a command would submit two
-    /// commands, and the U-Boot driver's echo consumption reads back only one. The
-    /// line is therefore refused before a byte goes out.
-    #[test]
-    fn a_line_carrying_a_newline_is_refused_before_anything_is_sent() {
-        let mut serial = ScriptedSerial::new(vec![]);
-        let result = pollster::block_on(send_line(&mut serial, "setenv x 1\nsaveenv"));
-        assert!(
-            matches!(result, Err(Error::InvalidRequest(_))),
-            "{result:?}"
-        );
-    }
-
-    /// A line goes out with its terminator, and the scripted serial asserts the
-    /// exact bytes. What a console driver types is therefore pinned, as an XMODEM
-    /// block is.
-    #[test]
-    fn a_line_goes_out_with_its_terminator() {
-        let mut serial = ScriptedSerial::new(vec![SerialStep::ExpectTx(b"printenv\r".to_vec())]);
-        pollster::block_on(send_line(&mut serial, "printenv")).expect("it went out");
-        serial.assert_drained();
     }
 
     /// Run a patient wait for `pattern` against a scripted line.

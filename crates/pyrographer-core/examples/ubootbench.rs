@@ -142,8 +142,48 @@ fn run(args: &Args, bench: &mut Bench) -> Result<(), String> {
     );
 
     println!();
+    println!("== pass 2b: interrupting at the countdown, at a waiting prompt ==");
+    let probed = cli(
+        args,
+        &board.pty,
+        &[
+            "uboot",
+            "--interrupt-at",
+            "countdown",
+            "--cmd",
+            "echo probed",
+        ],
+    )?;
+    bench.record(
+        "a silent line is asked once, and the prompt answers",
+        probed.status.success() && probed.stdout.trim() == "probed",
+        probed.verdict(),
+    );
+
+    println!();
     println!("== pass 3: the port is claimed ==");
     claim_pass(args, &board, bench)?;
+    drop(board);
+
+    println!();
+    println!("== pass 3b: interrupting at the countdown, during the boot ==");
+    let mut board = Board::start(args, &args.base, "base", false)?;
+    let version = cli_from_boot(
+        args,
+        &mut board,
+        &["uboot", "--interrupt-at", "countdown", "--cmd", "version"],
+    )?;
+    bench.record(
+        "uboot waits for the countdown, then reaches the prompt",
+        version.status.success() && version.stdout.contains("U-Boot 20"),
+        version.verdict(),
+    );
+    bench.record(
+        "and the countdown was stopped, not run out",
+        version.stderr.contains(as_text(AUTOBOOT_BANNER))
+            && !version.stderr.contains("Scanning for bootflows"),
+        "the banner is in the transcript, and no boot was attempted",
+    );
     drop(board);
 
     match &args.menu {

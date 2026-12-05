@@ -347,6 +347,31 @@ earlier has no key that closes it, and reaching its console means choosing an en
 built with `AUTOBOOT_KEYED` stops only for its own key or string. In either case, stop the board
 at a terminal, then run `uboot` again.
 
+`--interrupt-at` sets when the first Ctrl-C goes out:
+
+| Value | When Ctrl-C goes out |
+|---|---|
+| `start` (the default) | At once, and again at the first countdown or boot menu |
+| `countdown` | Only once the board prints its countdown or a boot menu |
+
+A board with `bootdelay=0` checks for a key only once, so `start` sends the key early. Some vendor
+loaders hang on a key that arrives during their boot. A Gemtek W1700K's stock loader stopped that
+way twice, before its countdown, and needed a power cycle. `countdown` sends nothing while the
+board prints. A board already at its prompt prints nothing, so a line that stays silent from the
+start gets one Ctrl-C:
+
+```sh
+pyrographer uboot --port /dev/ttyUSB0 --prompt 'ECNT> ' --interrupt-at countdown --cmd version
+```
+
+`uboot` checks each command before it runs. It types the text, waits for the board to echo it,
+and only then presses Enter. If the echo differs from what was typed, a byte was lost on the way.
+
+`uboot` then sends Ctrl-C, which discards the line unrun, and types the line again one byte at a
+time. If a byte still comes back wrong, `uboot` discards the line and stops, and the command never
+runs. Some vendor loaders drop bytes from a line sent all at once, and this is what catches them.
+A command is printable ASCII.
+
 `uboot` matches the prompt only where it begins a line. U-Boot's own `crc32` prints `==> ` before
 the checksum, which holds the default prompt `=> `, and the whole line still comes back:
 

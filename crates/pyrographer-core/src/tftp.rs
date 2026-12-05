@@ -1572,7 +1572,9 @@ mod tests {
     use super::*;
     use crate::codec::crc::crc32;
     use crate::image::SyncWriter;
-    use crate::transport::testing::{NetStep, ScriptedNetwork, ScriptedSerial, SerialStep};
+    use crate::transport::testing::{
+        NetStep, ScriptedNetwork, ScriptedSerial, SerialStep, typed_line,
+    };
     use crate::uboot::{DEFAULT_PROMPT, INTERRUPT};
     use std::io;
 
@@ -2437,24 +2439,24 @@ mod tests {
         net.assert_drained();
     }
 
-    /// What `tftpsrv` prints as it starts, after the echo of the command.
-    fn tftpsrv_started(command: &str) -> SerialStep {
+    /// What `tftpsrv` prints as it starts, once Enter follows the echo of the
+    /// command.
+    fn tftpsrv_started() -> SerialStep {
         SerialStep::Rx(
-            format!(
-                "{command}\r\nUsing virtio-net#32 device\r\n\
-                 Listening for TFTP transfer on 192.168.1.1\r\n\
-                 Load address: 0x40400000\r\nLoading: *\x08"
-            )
-            .into_bytes(),
+            b"\r\nUsing virtio-net#32 device\r\n\
+              Listening for TFTP transfer on 192.168.1.1\r\n\
+              Load address: 0x40400000\r\nLoading: *\x08"
+                .to_vec(),
         )
     }
 
     /// What a line typed at the prompt answers, echo first.
     fn answered(command: &str, output: &str) -> Vec<SerialStep> {
-        vec![
-            SerialStep::ExpectTx(format!("{command}\r").into_bytes()),
-            SerialStep::Rx(format!("{command}\r\n{output}{DEFAULT_PROMPT}").into_bytes()),
-        ]
+        let mut steps = typed_line(command);
+        steps.push(SerialStep::Rx(
+            format!("\r\n{output}{DEFAULT_PROMPT}").into_bytes(),
+        ));
+        steps
     }
 
     /// The network half of a push to the U-Boot the serial half describes.
@@ -2511,8 +2513,8 @@ mod tests {
         let file = payload(1300);
         let sum = crc32(&file);
         let mut serial = answered("printenv ipaddr", "ipaddr=192.168.1.1\r\n");
-        serial.push(SerialStep::ExpectTx(b"tftpsrv\r".to_vec()));
-        serial.push(tftpsrv_started("tftpsrv"));
+        serial.extend(typed_line("tftpsrv"));
+        serial.push(tftpsrv_started());
         serial.push(SerialStep::Rx(
             format!(
                 "#\r\n\t 2.2 MiB/s\r\ndone\r\nBytes transferred = 1300 (514 hex)\r\n\
@@ -2547,8 +2549,8 @@ mod tests {
         let sum = crc32(&file);
         let mut serial = answered("printenv ipaddr", "ipaddr=10.0.0.1\r\n");
         serial.extend(answered("setenv ipaddr 192.168.1.1", ""));
-        serial.push(SerialStep::ExpectTx(b"tftpsrv\r".to_vec()));
-        serial.push(tftpsrv_started("tftpsrv"));
+        serial.extend(typed_line("tftpsrv"));
+        serial.push(tftpsrv_started());
         serial.push(SerialStep::Rx(
             format!("done\r\nBytes transferred = 10 (a hex)\r\n{DEFAULT_PROMPT}").into_bytes(),
         ));
@@ -2574,8 +2576,8 @@ mod tests {
     #[test]
     fn a_load_whose_checksum_disagrees_is_a_mismatch() {
         let file = payload(10);
-        let mut serial = vec![SerialStep::ExpectTx(b"tftpsrv\r".to_vec())];
-        serial.push(tftpsrv_started("tftpsrv"));
+        let mut serial = typed_line("tftpsrv");
+        serial.push(tftpsrv_started());
         serial.push(SerialStep::Rx(
             format!("done\r\nBytes transferred = 10 (a hex)\r\n{DEFAULT_PROMPT}").into_bytes(),
         ));
@@ -2603,8 +2605,8 @@ mod tests {
     #[test]
     fn a_failed_push_returns_the_board_to_its_prompt() {
         let file = payload(10);
-        let mut serial = vec![SerialStep::ExpectTx(b"tftpsrv\r".to_vec())];
-        serial.push(tftpsrv_started("tftpsrv"));
+        let mut serial = typed_line("tftpsrv");
+        serial.push(tftpsrv_started());
         serial.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
         serial.push(SerialStep::Rx(
             format!("\r\nAbort\r\n{DEFAULT_PROMPT}").into_bytes(),
