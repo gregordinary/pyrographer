@@ -262,6 +262,14 @@ const PAYLOAD: &str = "payload.bin";
 /// ends on a short block.
 const PAYLOAD_LEN: usize = 3 * 1024 * 1024 + 4321;
 
+/// Where pass 9b writes what it captures.
+const CAPTURED: &str = "captured.bin";
+
+/// How much of the payload pass 9b reads back: four whole chunks of `md.b` and a
+/// part of a fifth, so the capture crosses chunk boundaries and ends on a short
+/// line.
+const CAPTURE_LEN: usize = 4 * 64 * 1024 + 4321;
+
 /// Passes 7 to 10: TFTP in every direction, over a tap device in this namespace.
 fn tftp_passes(args: &Args, bench: &mut Bench) -> Result<(), String> {
     println!();
@@ -398,6 +406,34 @@ fn tftp_passes(args: &Args, bench: &mut Bench) -> Result<(), String> {
         "and U-Boot's crc32 of it is the file's",
         loaded.as_deref() == Some(sum.as_str()),
         crc_detail(&loaded, &sum),
+    );
+
+    println!();
+    println!("== pass 9b: the pulled file, captured back over the console ==");
+    let _ = std::fs::remove_file(args.files.join(CAPTURED));
+    let captured = cli(
+        args,
+        &board.pty,
+        &[
+            "uboot",
+            "--capture",
+            "0x40400000",
+            "--length",
+            &format!("{CAPTURE_LEN:x}"),
+            "--out",
+            CAPTURED,
+        ],
+    )?;
+    let bytes = std::fs::read(args.files.join(CAPTURED)).unwrap_or_default();
+    bench.record(
+        "uboot --capture reads RAM back over the console, and it is the file's first bytes",
+        captured.status.success() && bytes == payload[..CAPTURE_LEN],
+        format!("{}, {} bytes captured", captured.verdict(), bytes.len()),
+    );
+    bench.record(
+        "every chunk was closed by U-Boot's own crc32",
+        captured.stdout.contains("the board's own crc32"),
+        line_with(&captured.stdout, "agreed"),
     );
 
     println!();

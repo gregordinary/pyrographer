@@ -211,7 +211,7 @@ enum PushRoute {
 }
 
 /// Read a hexadecimal address, with or without `0x`, as U-Boot writes one.
-fn hex_address(text: &str) -> std::result::Result<u64, String> {
+pub(super) fn hex_address(text: &str) -> std::result::Result<u64, String> {
     let digits = text
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))

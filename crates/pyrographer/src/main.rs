@@ -386,6 +386,16 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   whatever you type, `saveenv` included, with no
                                   plan and no confirmation.
 
+    --capture <hex>               Copy the board's RAM from this address to a file,
+    --length <hex>                over the console: md.b for each 64 KiB, closed by
+    --out <file>                  the board's own crc32 of it (or a second read, on
+                                  a board with no crc32). It types nothing else and
+                                  writes nothing on the board. Fill the RAM first,
+                                  with --cmd. The file is written as <file>.partial
+                                  and renamed once whole, its SHA-256 is printed,
+                                  and none of the bytes are shown. About 2.3 KiB a
+                                  second at 115200 baud. --force overwrites <file>.
+
     --interrupt-at start|countdown
                                   When the first Ctrl-C goes out (default start,
                                   at once). countdown sends nothing until the
@@ -395,13 +405,14 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   gets one Ctrl-C, for a board already at its
                                   prompt.
 
-    uboot takes exactly one of --gadget, --boot-from, and --cmd. Every form first
-    sends Ctrl-C to interrupt autoboot, and sends nothing else until the prompt
-    appears. Ctrl-C stops a countdown and closes a boot menu without running an
-    entry. On a board already at a prompt it only produces another prompt. A
-    command is typed and its echo checked before Enter is pressed. A line that
-    comes back different is discarded with Ctrl-C and typed again one byte at a
-    time, so a loader that drops bytes never runs a command nobody typed.
+    uboot takes exactly one of --gadget, --boot-from, --cmd and --capture. Every
+    form first sends Ctrl-C to interrupt autoboot, and sends nothing else until
+    the prompt appears. Ctrl-C stops a countdown and closes a boot menu without
+    running an entry. On a board already at a prompt it only produces another
+    prompt. A command is typed and its echo checked before Enter is pressed. A
+    line that comes back different is discarded with Ctrl-C and typed again one
+    byte at a time, so a loader that drops bytes never runs a command nobody
+    typed.
 
 TERM OPTIONS (type at a serial console):
     --port <path>                 The serial port, e.g. /dev/ttyUSB0 or COM3
@@ -4759,6 +4770,15 @@ enum UbootAction {
     BootFrom(String),
     /// Type one line at the prompt and print what came back.
     Command(String),
+    /// Copy a range of RAM to a file with `md.b`, each chunk checked by `crc32`.
+    Capture {
+        /// The first address.
+        address: u64,
+        /// How many bytes.
+        len: u64,
+        /// The file the bytes land in.
+        path: String,
+    },
 }
 
 /// What `uboot` reads off the command line.
@@ -4792,20 +4812,41 @@ fn parse_uboot(args: &mut pico_args::Arguments) -> std::result::Result<UbootArgs
     let command: Option<String> = args
         .opt_value_from_str("--cmd")
         .map_err(|e| CliError::Usage(format!("--cmd takes one command line: {e}")))?;
+    let capture: Option<u64> = args
+        .opt_value_from_fn("--capture", tftp::hex_address)
+        .map_err(|e| CliError::Usage(format!("--capture takes a RAM address: {e}")))?;
+    let length: Option<u64> = args
+        .opt_value_from_fn("--length", tftp::hex_address)
+        .map_err(|e| CliError::Usage(format!("--length takes a byte count: {e}")))?;
+    let out: Option<String> = args
+        .opt_value_from_str("--out")
+        .map_err(|e| CliError::Usage(format!("--out names the file to write: {e}")))?;
 
     let prompt: String = args
         .opt_value_from_str("--prompt")
         .map_err(|e| CliError::Usage(format!("--prompt takes the prompt to match: {e}")))?
         .unwrap_or_else(|| pyrographer_core::uboot::DEFAULT_PROMPT.to_string());
 
-    let named = [gadget.is_some(), boot_from.is_some(), command.is_some()]
-        .iter()
-        .filter(|named| **named)
-        .count();
+    let named = [
+        gadget.is_some(),
+        boot_from.is_some(),
+        command.is_some(),
+        capture.is_some(),
+    ]
+    .iter()
+    .filter(|named| **named)
+    .count();
     if named != 1 {
         return Err(CliError::Usage(
-            "uboot does one of three things, and takes exactly one of them: --gadget <gadget>, \
-             --boot-from <targets>, or --cmd <line>"
+            "uboot does one of four things, and takes exactly one of them: --gadget <gadget>, \
+             --boot-from <targets>, --cmd <line>, or --capture <address>"
+                .to_string(),
+        ));
+    }
+    if capture.is_none() && (length.is_some() || out.is_some()) {
+        return Err(CliError::Usage(
+            "--length and --out say what --capture reads and where it goes, so they require \
+             --capture"
                 .to_string(),
         ));
     }
@@ -4825,6 +4866,20 @@ fn parse_uboot(args: &mut pico_args::Arguments) -> std::result::Result<UbootArgs
         UbootAction::Gadget(gadget, device)
     } else if let Some(targets) = boot_from {
         UbootAction::BootFrom(targets)
+    } else if let Some(address) = capture {
+        let (Some(len), Some(path)) = (length, out) else {
+            return Err(CliError::Usage(
+                "--capture needs --length <hex>, how many bytes to read, and --out <file>, where \
+                 they go"
+                    .to_string(),
+            ));
+        };
+        if len == 0 {
+            return Err(CliError::Usage(
+                "--length must be at least 1 byte".to_string(),
+            ));
+        }
+        UbootAction::Capture { address, len, path }
     } else {
         UbootAction::Command(command.expect("exactly one form was named"))
     };
@@ -4854,6 +4909,7 @@ const BOOT_WATCH_READS: u32 = 6;
 /// without running an entry and is idempotent against a board already at a
 /// prompt. The one form that was named then runs.
 fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
+    let force = args.contains("--force");
     let UbootArgs {
         line,
         prompt,
@@ -4863,6 +4919,22 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
         dry_run,
     } = parse_uboot(&mut args)?;
     no_more(args)?;
+
+    // A capture's file is guarded as `dump` guards its own: refused up front if it
+    // exists, written under `.partial`, and renamed only once whole.
+    if let UbootAction::Capture { path, .. } = &action {
+        for existing in [path.clone(), format!("{path}.partial")] {
+            if !force && std::path::Path::new(&existing).exists() {
+                return Err(CliError::Usage(format!(
+                    "{existing} already exists. Pass --force to overwrite it"
+                )));
+            }
+        }
+    } else if force {
+        return Err(CliError::Usage(
+            "--force lets --capture overwrite its file, so it requires --capture".to_string(),
+        ));
+    }
 
     let cancel = Cancel::new();
     let port = SerialTransport::open_at(&line.port, line.baud)?;
@@ -4902,6 +4974,61 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
                     "The board is at its prompt. `pyrographer term --port {}{}` types at it.",
                     line.port,
                     baud_flag(line.baud)
+                );
+                Ok(())
+            }
+
+            UbootAction::Capture { address, len, path } => {
+                let partial = format!("{path}.partial");
+                let file = File::create(&partial)
+                    .map_err(|e| Error::Io(format!("cannot create {partial}: {e}")))?;
+                let mut out = SyncWriter::new(Hashing::new(BufWriter::new(file)));
+                eprintln!(
+                    "Reading {} of RAM from {address:#x} with md.b. The bytes go to the file, and \
+                     none are shown.",
+                    human_bytes(len)
+                );
+                let mut render = ProgressRenderer::new("Reading", "Read");
+                let outcome = pollster::block_on(uboot.capture(
+                    address,
+                    len,
+                    &mut out,
+                    &mut |event| render.render(event),
+                    // What md.b prints is the bytes themselves, which can be a
+                    // board's secrets, so none of it reaches the terminal.
+                    &mut |_| {},
+                    &cancel,
+                ));
+                let captured = match outcome {
+                    Ok(captured) => captured,
+                    Err(error) => {
+                        eprintln!(
+                            "Warning: the capture did not finish. What was read is in {partial}, \
+                             and {path} was left as it was."
+                        );
+                        return Err(error.into());
+                    }
+                };
+                let digest = out.into_inner().finish();
+                std::fs::rename(&partial, &path)
+                    .map_err(|e| Error::Io(format!("cannot rename {partial} to {path}: {e}")))?;
+
+                println!(
+                    "Wrote {path}: {} of RAM from {address:#x}.",
+                    human_bytes(len)
+                );
+                println!("Every chunk agreed with {}.", captured.check.describe());
+                if captured.retries > 0 {
+                    println!(
+                        "{} chunk reads disagreed at first and were read again.",
+                        captured.retries
+                    );
+                }
+                println!("SHA-256:      {}", hex_lower(&digest));
+                println!(
+                    "CRC-32:       {:08x}, the value `crc32 {address:#x} {len:#x}` prints on the \
+                     board",
+                    captured.crc32
                 );
                 Ok(())
             }
@@ -5935,6 +6062,58 @@ mod tests {
             "dfu",
         ]));
         assert!(result.is_err(), "dfu is not a gadget uboot starts");
+    }
+
+    /// A capture names its address, its length and its file, all three, and in
+    /// hex as U-Boot reads them. Its two companions are refused without it.
+    #[test]
+    fn uboot_reads_a_capture_and_its_companions() {
+        let parsed = parse_uboot(&mut arguments(&[
+            "--port",
+            "/dev/ttyUSB0",
+            "--prompt",
+            "ECNT> ",
+            "--interrupt-at",
+            "countdown",
+            "--capture",
+            "0x81800000",
+            "--length",
+            "200000",
+            "--out",
+            "dsd.bin",
+        ]))
+        .expect("a capture");
+        let UbootAction::Capture { address, len, path } = parsed.action else {
+            panic!("--capture is the capture form");
+        };
+        assert_eq!(
+            (address, len, path.as_str()),
+            (0x8180_0000, 0x20_0000, "dsd.bin")
+        );
+        assert_eq!(parsed.interrupt_at, InterruptAt::Countdown);
+
+        for words in [
+            &["--port", "p", "--capture", "0x1000", "--out", "f"][..],
+            &["--port", "p", "--capture", "0x1000", "--length", "0x10"],
+            &[
+                "--port",
+                "p",
+                "--capture",
+                "0x1000",
+                "--length",
+                "0",
+                "--out",
+                "f",
+            ],
+            &["--port", "p", "--cmd", "version", "--out", "f"],
+            &["--port", "p", "--cmd", "version", "--capture", "0x1000"],
+        ] {
+            let result = parse_uboot(&mut arguments(words));
+            assert!(
+                matches!(result, Err(CliError::Usage(_))),
+                "{words:?} was taken"
+            );
+        }
     }
 
     #[test]

@@ -75,6 +75,25 @@
 //! line rather than join it, and the echo of any other byte is the console's to
 //! choose.
 //!
+//! # Reading RAM back over the console
+//!
+//! [`UBoot::capture`] copies a range of the board's RAM to the host with nothing but
+//! the console. It types `md.b` for each chunk of [`CAPTURE_CHUNK`] bytes and reads
+//! the hex back into bytes, every line's address checked to follow the last. Then
+//! it asks the board's own `crc32` of the same chunk and compares it with the
+//! host's CRC-32 of what arrived. A board with no `crc32` has each chunk read twice,
+//! and the two must agree. A chunk that disagrees is read again, up to
+//! [`CAPTURE_RETRIES`] times.
+//!
+//! It types only `md.b` and `crc32`, which read RAM and write nothing. Filling that
+//! RAM from flash is a command of its own, such as `flash read` on a vendor loader,
+//! and the caller types it. On some vendor loaders a flash read can rewrite a
+//! bad-block table, so whether to run one stays the caller's decision.
+//!
+//! The console moves about 2.3 KiB of RAM a second at 115200 baud, because `md.b`
+//! prints five characters for each byte. That suits a partition of a few MiB, such
+//! as the one holding a router's calibration data, and not a whole flash.
+//!
 //! # Exit status
 //!
 //! U-Boot's hush shell sets `$?`. Whether a given build has hush or the simple
@@ -105,9 +124,11 @@
 //! [`Serial`]: crate::transport::Serial
 
 use crate::codec::console::{Console, Pattern, text};
+use crate::codec::crc::{crc32, crc32_update};
 use crate::codec::uboot_reply;
 use crate::console::{self, ConsoleSink, DEFAULT_READS, LINE_END, MAX_BYTES, Patience};
-use crate::progress::Cancel;
+use crate::image::ImageWriter;
+use crate::progress::{Cancel, Progress, ProgressSink};
 use crate::transport::Serial;
 use crate::{Error, Result};
 
@@ -170,6 +191,53 @@ const ECHO: Patience = Patience {
 /// A board that is booting prints. A line silent this long from the moment the
 /// driver started holds a board at its prompt, or one not yet powered on.
 const PROBE_AFTER: u32 = 3;
+
+/// How many bytes of RAM one `md.b` shows during a [`UBoot::capture`].
+///
+/// U-Boot prints five characters for each byte, so 64 KiB is about 320 KiB of text.
+/// That stays well inside the [`MAX_BYTES`] a wait for the prompt reads, and a
+/// chunk read again costs half a minute at 115200 baud.
+pub const CAPTURE_CHUNK: u64 = 64 * 1024;
+
+/// How many times a capture reads one chunk again after it disagrees with its
+/// check, before it stops.
+pub const CAPTURE_RETRIES: u32 = 3;
+
+/// How a [`UBoot::capture`] checked each chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureCheck {
+    /// The board's own `crc32` of each chunk matched the host's CRC-32 of the bytes
+    /// that arrived.
+    BoardCrc32,
+    /// The board has no `crc32`, so each chunk was read twice and the two agreed.
+    ReadTwice,
+}
+
+impl CaptureCheck {
+    /// How the check is said in a sentence, as in "every chunk agreed with ...".
+    pub fn describe(self) -> &'static str {
+        match self {
+            CaptureCheck::BoardCrc32 => "the board's own crc32 of it",
+            CaptureCheck::ReadTwice => "a second read of it, because the board has no crc32",
+        }
+    }
+}
+
+/// What a [`UBoot::capture`] read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Captured {
+    /// The first address read.
+    pub address: u64,
+    /// How many bytes were read and written out.
+    pub bytes: u64,
+    /// The CRC-32 of all of them, the value `crc32 <address> <bytes>` prints on the
+    /// board for the same range.
+    pub crc32: u32,
+    /// How each chunk was checked.
+    pub check: CaptureCheck,
+    /// How many chunks were read again because they disagreed at first.
+    pub retries: u32,
+}
 
 /// When [`UBoot::interrupt_autoboot`] sends its first Ctrl-C.
 ///
@@ -609,6 +677,169 @@ impl<S: Serial> UBoot<S> {
         let output = trim_ends(self.console.before(&found)).to_vec();
         self.console.consume(&found);
         Ok(output)
+    }
+
+    /// Copy `len` bytes of the board's RAM from `address` to `out`, over the console.
+    ///
+    /// The [module documentation](self#reading-ram-back-over-the-console) gives the
+    /// method. It reports [`Progress`] by chunk, and stops between chunks once
+    /// `cancel` is set. A cancel that lands while `md.b` is printing sends Ctrl-C,
+    /// which stops it and returns the board to its prompt.
+    ///
+    /// What `md.b` prints goes to `sink` like any other console output. A caller
+    /// capturing secrets passes a sink that shows nothing. The errors here name
+    /// addresses and never the bytes, for the same reason.
+    ///
+    /// A chunk that still disagrees after [`CAPTURE_RETRIES`] more reads returns
+    /// [`Error::Protocol`] naming the chunk. The bytes before it are already in
+    /// `out`, and the caller decides what to do with a partial capture.
+    pub async fn capture(
+        &mut self,
+        address: u64,
+        len: u64,
+        out: &mut dyn ImageWriter,
+        progress: ProgressSink<'_>,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<Captured> {
+        if len == 0 {
+            return Err(Error::InvalidRequest(
+                "a capture needs a length of at least one byte".to_string(),
+            ));
+        }
+        if address.checked_add(len).is_none() {
+            return Err(Error::InvalidRequest(format!(
+                "{len:#x} bytes from {address:#x} run past the end of the address space"
+            )));
+        }
+
+        progress(Progress::Started { total_bytes: len });
+        let mut check = None;
+        let mut whole = 0u32;
+        let mut retries = 0u32;
+        let mut done = 0u64;
+        while done < len {
+            if cancel.is_canceled() {
+                return Err(Error::Canceled);
+            }
+            let at = address + done;
+            let n = (len - done).min(CAPTURE_CHUNK);
+
+            let mut disagreements = 0;
+            let bytes = loop {
+                let why = match self.show(at, n, sink, cancel).await? {
+                    Err(why) => why,
+                    Ok(bytes) => {
+                        let (agreed, used) =
+                            self.agrees(&bytes, at, n, check, sink, cancel).await?;
+                        check = Some(used);
+                        if agreed {
+                            break bytes;
+                        }
+                        match used {
+                            CaptureCheck::BoardCrc32 => {
+                                "the board's crc32 of it is not the CRC-32 of what arrived"
+                                    .to_string()
+                            }
+                            CaptureCheck::ReadTwice => "two reads of it disagree".to_string(),
+                        }
+                    }
+                };
+                disagreements += 1;
+                retries += 1;
+                if disagreements > CAPTURE_RETRIES {
+                    return Err(Error::Protocol(format!(
+                        "the {n:#x} bytes at {at:#x} did not read back the same way in {} \
+                         tries: {why}. The {done:#x} bytes before them were written out. A \
+                         chunk that keeps disagreeing points at the wiring or the baud rate.",
+                        CAPTURE_RETRIES + 1
+                    )));
+                }
+            };
+
+            out.write_all(&bytes).await?;
+            whole = crc32_update(whole, &bytes);
+            done += n;
+            progress(Progress::Advanced {
+                done_bytes: done,
+                total_bytes: len,
+            });
+        }
+        out.flush().await?;
+        progress(Progress::Finished { done_bytes: done });
+
+        Ok(Captured {
+            address,
+            bytes: len,
+            crc32: whole,
+            check: check.unwrap_or(CaptureCheck::BoardCrc32),
+            retries,
+        })
+    }
+
+    /// Show `n` bytes of RAM at `at` with `md.b`, and read them back.
+    ///
+    /// Output that does not read as those bytes is `Ok(Err(why))`, a disagreement
+    /// the caller retries. Anything else that goes wrong is an error, and none of
+    /// them quotes the console, because what it shows is the bytes being captured.
+    async fn show(
+        &mut self,
+        at: u64,
+        n: u64,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<std::result::Result<Vec<u8>, String>> {
+        let command = format!("md.b {at:#x} {n:#x}");
+        match self.run(&command, sink, cancel).await {
+            Ok(printed) => Ok(uboot_reply::memory_display(&printed, at, n)),
+            Err(Error::Canceled) => {
+                // md.b may still be printing, and Ctrl-C stops it at the next line.
+                let _ = self.serial.write_all(INTERRUPT).await;
+                Err(Error::Canceled)
+            }
+            Err(Error::Protocol(_)) => Err(Error::Protocol(format!(
+                "U-Boot did not come back to its prompt after `{command}`. Its output is not \
+                 shown, because it holds the bytes being captured. A wire log keeps it."
+            ))),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Whether `bytes` are the `n` bytes at `at`, by the board's `crc32` or, on a
+    /// board without one, by a second read. It returns the check it used.
+    ///
+    /// `check` is what earlier chunks used. A board found to lack `crc32` is not
+    /// asked again.
+    async fn agrees(
+        &mut self,
+        bytes: &[u8],
+        at: u64,
+        n: u64,
+        check: Option<CaptureCheck>,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<(bool, CaptureCheck)> {
+        if check != Some(CaptureCheck::ReadTwice) {
+            let command = format!("crc32 {at:#x} {n:#x}");
+            let printed = self.run(&command, sink, cancel).await?;
+            if let Some(sum) = uboot_reply::crc32(&printed) {
+                if !sum.covers(at, n) {
+                    return Err(Error::Protocol(format!(
+                        "`{command}` answered for {:#x} to {:#x}, not the range it was asked for",
+                        sum.first, sum.last
+                    )));
+                }
+                return Ok((sum.value == crc32(bytes), CaptureCheck::BoardCrc32));
+            }
+            if check.is_some() || !uboot_reply::unknown_command(&printed) {
+                return Err(Error::Protocol(format!(
+                    "`{command}` printed something pyrographer does not read as a checksum: {}",
+                    text(&printed)
+                )));
+            }
+        }
+        let again = self.show(at, n, sink, cancel).await?;
+        Ok((again.as_deref() == Ok(bytes), CaptureCheck::ReadTwice))
     }
 
     /// Start `gadget` on `device`, exposing the board's flash over USB.
@@ -1372,6 +1603,209 @@ mod tests {
             InterruptAt::parse("banner"),
             Err(Error::InvalidRequest(_))
         ));
+    }
+
+    /// What `md.b` prints for `bytes` at `address`, as U-Boot 2014.04 lays it out:
+    /// sixteen bytes a line, four spaces, then the text.
+    fn md_lines(address: u64, bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for (index, line) in bytes.chunks(16).enumerate() {
+            out.push_str(&format!("{:08x}:", address + index as u64 * 16));
+            for byte in line {
+                out.push_str(&format!(" {byte:02x}"));
+            }
+            out.push_str(&" ".repeat((16 - line.len()) * 3 + 4));
+            for &byte in line {
+                out.push(if (0x20..0x7f).contains(&byte) {
+                    byte as char
+                } else {
+                    '.'
+                });
+            }
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    /// What `crc32` prints for `bytes` at `address`, in 2014's capitals.
+    fn crc_line(address: u64, bytes: &[u8]) -> String {
+        format!(
+            "CRC32 for {address:08x} ... {:08x} ==> {:08x}\r\n",
+            address + bytes.len() as u64 - 1,
+            crate::codec::crc::crc32(bytes)
+        )
+    }
+
+    /// RAM that is not one repeated byte, so a misplaced line shows.
+    fn some_ram(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 7 + i / 256) as u8).collect()
+    }
+
+    /// Run a capture against `steps`, returning what it reported and wrote.
+    fn capture(
+        steps: Vec<SerialStep>,
+        address: u64,
+        len: u64,
+    ) -> (Result<Captured>, Vec<u8>, Vec<Progress>) {
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let mut out = crate::image::SyncWriter::new(Vec::new());
+        let mut events = Vec::new();
+        let result = pollster::block_on(uboot.capture(
+            address,
+            len,
+            &mut out,
+            &mut |event| events.push(event),
+            &mut |_| {},
+            &Cancel::new(),
+        ));
+        if result.is_ok() {
+            uboot.into_serial().assert_drained();
+        }
+        (result, out.into_inner(), events)
+    }
+
+    /// A capture of more than one chunk: each shown with `md.b`, each closed by the
+    /// board's own `crc32`, written out in order.
+    #[test]
+    fn ram_is_captured_a_chunk_at_a_time_and_each_chunk_is_checked() {
+        let address = 0x8180_0000u64;
+        let ram = some_ram(CAPTURE_CHUNK as usize + 0x30);
+        let (first, second) = ram.split_at(CAPTURE_CHUNK as usize);
+        let second_at = address + CAPTURE_CHUNK;
+        let steps = script![
+            typed("md.b 0x81800000 0x10000"),
+            answered(&md_lines(address, first)),
+            typed("crc32 0x81800000 0x10000"),
+            answered(&crc_line(address, first)),
+            typed("md.b 0x81810000 0x30"),
+            answered(&md_lines(second_at, second)),
+            typed("crc32 0x81810000 0x30"),
+            answered(&crc_line(second_at, second)),
+        ];
+        let (result, written, events) = capture(steps, address, ram.len() as u64);
+        let captured = result.expect("both chunks agreed");
+        assert_eq!(written, ram);
+        assert_eq!(captured.bytes, ram.len() as u64);
+        assert_eq!(captured.crc32, crate::codec::crc::crc32(&ram));
+        assert_eq!(captured.check, CaptureCheck::BoardCrc32);
+        assert_eq!(captured.retries, 0);
+        assert_eq!(events.len(), 4, "started, two chunks, finished: {events:?}");
+    }
+
+    /// A line garbled on the way reads as a disagreement, and the chunk is shown
+    /// again rather than written out wrong.
+    #[test]
+    fn a_chunk_garbled_on_the_way_is_read_again() {
+        let ram = some_ram(0x20);
+        let garbled = md_lines(0x1000, &ram).replacen("00001010:", "00001011:", 1);
+        let steps = script![
+            typed("md.b 0x1000 0x20"),
+            answered(&garbled),
+            typed("md.b 0x1000 0x20"),
+            answered(&md_lines(0x1000, &ram)),
+            typed("crc32 0x1000 0x20"),
+            answered(&crc_line(0x1000, &ram)),
+        ];
+        let (result, written, _) = capture(steps, 0x1000, 0x20);
+        assert_eq!(result.expect("the second read agreed").retries, 1);
+        assert_eq!(written, ram);
+    }
+
+    /// A board with no `crc32` has each chunk read twice, and the two must agree.
+    /// It is asked for `crc32` once, and never again.
+    #[test]
+    fn a_board_without_crc32_has_each_chunk_read_twice() {
+        let address = 0x4020_0000u64;
+        let ram = some_ram(CAPTURE_CHUNK as usize + 0x10);
+        let (first, second) = ram.split_at(CAPTURE_CHUNK as usize);
+        let second_at = address + CAPTURE_CHUNK;
+        let steps = script![
+            typed("md.b 0x40200000 0x10000"),
+            answered(&md_lines(address, first)),
+            typed("crc32 0x40200000 0x10000"),
+            answered("Unknown command 'crc32' - try 'help'\r\n"),
+            typed("md.b 0x40200000 0x10000"),
+            answered(&md_lines(address, first)),
+            typed("md.b 0x40210000 0x10"),
+            answered(&md_lines(second_at, second)),
+            typed("md.b 0x40210000 0x10"),
+            answered(&md_lines(second_at, second)),
+        ];
+        let (result, written, _) = capture(steps, address, ram.len() as u64);
+        assert_eq!(
+            result.expect("every pair agreed").check,
+            CaptureCheck::ReadTwice
+        );
+        assert_eq!(written, ram);
+    }
+
+    /// A chunk that never agrees stops the capture, and the error names the chunk
+    /// by address and quotes none of its bytes.
+    #[test]
+    fn a_chunk_that_never_agrees_stops_the_capture_without_quoting_it() {
+        let ram = b"admin_password=hunter2\nserial=XY".to_vec();
+        let mut wrong = ram.clone();
+        wrong[0] ^= 1;
+        let mut steps = Vec::new();
+        for _ in 0..=CAPTURE_RETRIES {
+            steps.extend(typed("md.b 0x400 0x20"));
+            steps.push(answered(&md_lines(0x400, &ram)));
+            steps.extend(typed("crc32 0x400 0x20"));
+            steps.push(answered(&crc_line(0x400, &wrong)));
+        }
+        let (result, written, _) = capture(steps, 0x400, 0x20);
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            message.contains("0x400") && message.contains("4 tries"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("hunter2") && !message.contains("61 64"),
+            "{message}"
+        );
+        assert!(written.is_empty(), "nothing unchecked was written");
+    }
+
+    /// A board that never comes back to its prompt after `md.b` is an error that
+    /// does not carry the console, because the console holds the bytes.
+    #[test]
+    fn a_capture_that_loses_the_prompt_does_not_quote_the_console() {
+        let steps = script![
+            typed("md.b 0x400 0x10"),
+            SerialStep::Rx(b"\r\n00000400: 68 75 6e 74 65 72 32".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_reads(2);
+        let mut out = crate::image::SyncWriter::new(Vec::new());
+        let result = pollster::block_on(uboot.capture(
+            0x400,
+            0x10,
+            &mut out,
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        ));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(message.contains("not shown"), "{message}");
+        assert!(!message.contains("68 75"), "{message}");
+    }
+
+    /// A length of zero, or a range past the end of the address space, is refused
+    /// before anything is typed.
+    #[test]
+    fn a_capture_of_nothing_or_past_the_end_is_refused() {
+        for (address, len) in [(0x1000, 0), (u64::MAX - 4, 0x10)] {
+            let (result, _, _) = capture(vec![], address, len);
+            assert!(
+                matches!(result, Err(Error::InvalidRequest(_))),
+                "{result:?}"
+            );
+        }
     }
 
     /// A far end that prints `chunks`, one per read, whatever it is sent, and then

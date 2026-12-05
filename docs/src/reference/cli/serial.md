@@ -478,6 +478,42 @@ says so.
 `CONFIG_SYS_PROMPT` was built with. The trailing space is part of the prompt. pyrographer keeps
 no catalog of board prompts, so give the one the transcript shows.
 
+### Reading RAM back over the console
+
+`--capture` copies a range of the board's RAM to a file, with nothing but the console:
+
+```sh
+pyrographer uboot --port /dev/ttyUSB0 --capture 0x40400000 --length 0x410e1 --out captured.bin
+```
+
+```text
+Reading 260.22 KiB of RAM from 0x40400000 with md.b. The bytes go to the file, and none are shown.
+Read 260.22 KiB in 1.7s.
+Wrote captured.bin: 260.22 KiB of RAM from 0x40400000.
+Every chunk agreed with the board's own crc32 of it.
+SHA-256:      2ce12a53e34c096e820b2028575574c95df76b4cfe1b3143d415ff34f5e0102b
+CRC-32:       3cfa2317, the value `crc32 0x40400000 0x410e1` prints on the board
+```
+
+The example is U-Boot in QEMU, whose console has no baud rate, and a real UART at 115200 moves
+about 2.3 KiB a second. `--capture` and `--length` are hexadecimal, as U-Boot reads them.
+
+`uboot` reads the range 64 KiB at a time. It types `md.b` for each chunk and reads the hex back
+into bytes, checking that every line's address follows the last. It then types `crc32` for the
+same chunk and compares the board's answer with the CRC-32 of what arrived. On a board with no
+`crc32`, it reads each chunk twice, and the two reads must agree. A chunk that disagrees is read
+again, up to three more times.
+
+The bytes go to `<file>.partial`, which is renamed to `<file>` only once the whole range has
+arrived. A capture that stops leaves `<file>` as it was. An existing file is refused unless
+`--force` is given. None of the bytes are printed, because RAM can hold a board's secrets, and
+an error names addresses rather than bytes. A `--wire-log` does record them.
+
+`--capture` types `md.b` and `crc32`, which read RAM and write nothing. To capture a part of the
+board's flash, load it into RAM first with `--cmd`, using the command the board's U-Boot has for
+its flash. Read what that command prints before the capture. On some vendor loaders, a flash read
+that meets a worn block rewrites the bad-block table.
+
 ## Typing at a serial console
 
 `term` hands a board's serial console to you, as a terminal program such as tio or picocom does:

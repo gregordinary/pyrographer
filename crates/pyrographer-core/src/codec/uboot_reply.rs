@@ -6,8 +6,9 @@
 //! it. A line that does not say what the function looks for reads as [`None`], and
 //! the caller decides what that means. Each line quoted here is one U-Boot prints.
 //! The caller has to recognize it, which makes it a protocol fact like a status
-//! byte. The quotes are from mainline U-Boot 2026.10,
-//! run in QEMU by `bench/run-uboot-bench.sh`.
+//! byte. The quotes are from mainline U-Boot 2026.10, run in QEMU by
+//! `bench/run-uboot-bench.sh`. Where a function says so, they are from U-Boot
+//! 2014.04 on a Gemtek W1700K's stock loader.
 //!
 //! A value is matched only where its line starts. A command's output can quote
 //! another line partway through its own, and `printenv` lists `loadaddr=` as well
@@ -71,6 +72,95 @@ pub fn crc32(printed: &[u8]) -> Option<Crc32> {
             value: u32::from_str_radix(value.trim(), 16).ok()?,
         })
     })
+}
+
+/// Read what `md.b <address> <length>` printed back into the bytes it shows.
+///
+/// U-Boot shows memory a line at a time. A line is the address and a colon, then
+/// each byte as a space and two hex digits, then the same bytes as text. U-Boot
+/// 2014.04 on a Gemtek W1700K prints four spaces before the text, and mainline
+/// prints two:
+///
+/// ```text
+/// 81800000: 52 41 57 42 06 00 00 00 01 01 ff ff 00 04 00 00    RAWB............
+/// ```
+///
+/// Every line's address must follow the bytes of the line before it. A line lost
+/// or garbled on the way then reads as a disagreement rather than a shifted image. The
+/// bytes must come to `len` exactly. No address width and no line length is
+/// assumed. The text column is not read, because the hex is the whole answer.
+///
+/// Output that does not read returns the reason in words. The reason names an
+/// address and never the bytes, because a capture can hold a board's secrets.
+pub fn memory_display(printed: &[u8], address: u64, len: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::with_capacity(len.min(printed.len() as u64 / 3) as usize);
+    let mut next = address;
+    for (index, raw) in printed.split(|&b| b == b'\n').enumerate() {
+        let line = raw.trim_ascii();
+        if line.is_empty() {
+            continue;
+        }
+        let number = index + 1;
+        let at = line
+            .iter()
+            .position(|&b| b == b':')
+            .and_then(|colon| hex_value(&line[..colon]).map(|at| (at, &line[colon + 1..])));
+        let Some((at, mut rest)) = at else {
+            let shown = text(&line[..line.len().min(80)]);
+            return Err(format!("line {number} is not memory: {shown:?}"));
+        };
+        if at != next {
+            return Err(format!(
+                "line {number} shows {at:#x} where {next:#x} was next"
+            ));
+        }
+        let mut count = 0u64;
+        while let [b' ', high, low, after @ ..] = rest
+            && after.first().is_none_or(|&b| b == b' ')
+            && let (Some(high), Some(low)) = (hex_digit(*high), hex_digit(*low))
+        {
+            bytes.push(high << 4 | low);
+            count += 1;
+            rest = after;
+        }
+        if count == 0 {
+            return Err(format!("line {number} shows no bytes at {at:#x}"));
+        }
+        next = at
+            .checked_add(count)
+            .filter(|&end| end - address <= len)
+            .ok_or_else(|| format!("line {number} runs past the {len:#x} bytes asked for"))?;
+    }
+    if bytes.len() as u64 != len {
+        return Err(format!(
+            "{:#x} bytes arrived where {len:#x} were asked for",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
+}
+
+/// A number written in hexadecimal, with or without `0x`.
+fn hex_value(digits: &[u8]) -> Option<u64> {
+    let digits = std::str::from_utf8(digits).ok()?.trim();
+    let digits = digits.strip_prefix("0x").unwrap_or(digits);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+/// One hexadecimal digit's value.
+fn hex_digit(digit: u8) -> Option<u8> {
+    (digit as char).to_digit(16).map(|value| value as u8)
+}
+
+/// Whether U-Boot answered that it has no such command: `Unknown command 'crc32' -
+/// try 'help'`.
+pub fn unknown_command(printed: &[u8]) -> bool {
+    text(printed)
+        .lines()
+        .any(|line| line.trim().starts_with("Unknown command"))
 }
 
 /// The size a network load reports when it ends: `Bytes transferred = 3150049
@@ -172,6 +262,59 @@ mod tests {
             listening_on(TFTPSRV_START),
             Some("192.168.1.1".parse().unwrap())
         );
+    }
+
+    /// The first two lines of the RAWB page unit 1's stock loader (AXON 2.5) showed
+    /// with `md.b 0x81800000 0x200`, as it printed them.
+    const AXON_MD: &[u8] = b"81800000: 52 41 57 42 06 00 00 00 01 01 ff ff 00 04 00 00    \
+        RAWB............\r\n\
+        81800010: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00    ................\r\n";
+
+    #[test]
+    fn md_b_output_from_a_2014_loader_reads_back_into_its_bytes() {
+        let bytes = memory_display(AXON_MD, 0x8180_0000, 0x20).expect("it reads");
+        assert_eq!(&bytes[..12], b"RAWB\x06\x00\x00\x00\x01\x01\xff\xff");
+        assert_eq!(bytes[12..16], [0x00, 0x04, 0x00, 0x00]);
+        assert!(bytes[16..].iter().all(|&b| b == 0));
+    }
+
+    /// Mainline prints two spaces before the text, and a short last line pads its
+    /// hex to the text column. Text that looks like hex is not read as bytes.
+    #[test]
+    fn md_b_output_from_mainline_with_a_short_last_line_reads() {
+        let printed = b"40200000: de ad be ef 61 62 20 63 64 00 01 02 03 04 05 06  \
+            ....ab cd.......\r\n\
+            40200010: ab cd                                            ..\r\n";
+        let bytes = memory_display(printed, 0x4020_0000, 18).expect("it reads");
+        assert_eq!(&bytes[..4], &[0xde, 0xad, 0xbe, 0xef]);
+        assert_eq!(&bytes[16..], &[0xab, 0xcd]);
+    }
+
+    /// A line lost, a line garbled, or a count that does not come out right is a
+    /// disagreement, named by address and never by the bytes.
+    #[test]
+    fn md_b_output_that_does_not_add_up_is_refused_by_address() {
+        let second_only = &AXON_MD[AXON_MD.len() / 2..];
+        let err = memory_display(second_only, 0x8180_0000, 0x20).unwrap_err();
+        assert!(
+            err.contains("0x81800010") && err.contains("0x81800000"),
+            "{err}"
+        );
+
+        let garbled = b"81800000: 52 41 5g 42\r\n";
+        let err = memory_display(garbled, 0x8180_0000, 4).unwrap_err();
+        assert!(err.contains("0x4"), "{err}");
+        assert!(!err.contains("52"), "the bytes are not quoted: {err}");
+
+        let err = memory_display(AXON_MD, 0x8180_0000, 0x10).unwrap_err();
+        assert!(err.contains("runs past"), "{err}");
+        let err = memory_display(AXON_MD, 0x8180_0000, 0x30).unwrap_err();
+        assert!(err.contains("0x20 bytes"), "{err}");
+
+        let err = memory_display(b"Unknown command 'md.b' - try 'help'\r\n", 0, 1).unwrap_err();
+        assert!(err.contains("Unknown command"), "{err}");
+        assert!(unknown_command(b"Unknown command 'crc32' - try 'help'"));
+        assert!(!unknown_command(b"crc32 for 0 ... f ==> 1"));
     }
 
     /// A size whose decimal and hexadecimal disagree is not a size.
