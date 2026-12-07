@@ -1272,6 +1272,33 @@ fn plan(
     })
 }
 
+/// Copy what a confirmed write will overwrite to `out`, before the write: the whole
+/// range of the plan, the padding's sectors included.
+///
+/// It reads through the agent the write will go through. The copy is therefore
+/// what the device holds as the write is about to start. It writes nothing to the
+/// device. Writing the copy back at the plan's first sector restores every sector
+/// the write touched.
+///
+/// It is opt-in, because it costs a read of the whole range. That is little on a
+/// NOR flash, and as long as the write itself on an eMMC. It takes the
+/// confirmation by reference. The range copied is then the range a person agreed
+/// to overwrite, and the write that follows takes the same confirmation.
+///
+/// The read is [`dump`]'s, and so is the [`FillReport`] it returns. A copy that
+/// reads back as constant fill can be a loader's silent read failure. A front-end
+/// warns on it before the write starts.
+pub async fn back_up<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    write: &ConfirmedWrite,
+    out: &mut dyn ImageWriter,
+    progress: ProgressSink<'_>,
+    cancel: &Cancel,
+) -> Result<FillReport> {
+    let plan = write.plan();
+    dump(agent, plan.lba, plan.sectors, out, progress, cancel).await
+}
+
 /// Write a confirmed image to flash, and read back every window of it.
 ///
 /// It streams from `image`, which supplies exactly the `image_bytes` the plan names.
@@ -4472,6 +4499,65 @@ mod tests {
         assert!(
             on_disk[..8 * 512].iter().all(|b| *b == 0),
             "the write landed where the plan said and nowhere else"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A backup copies exactly the range a confirmed write overwrites, the last
+    /// sector's padding included, and writing the copy back restores it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_backup_holds_what_the_write_overwrites_and_puts_it_back() {
+        let (path, mut agent) = a_block_agent("backup", 64);
+        let before: Vec<u8> = (0..64 * 512).map(|i| (i % 7 + 100) as u8).collect();
+        std::fs::write(&path, &before).expect("what the device holds");
+
+        // 1000 bytes: two sectors, the second padded.
+        let image = an_image(1000);
+        let plan = pollster::block_on(plan_write(&mut agent, 8, image.len() as u64, None))
+            .expect("a plan");
+        let write = plan.confirm();
+
+        let mut copy = SyncWriter::new(Vec::new());
+        pollster::block_on(back_up(
+            &mut agent,
+            &write,
+            &mut copy,
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("the backup");
+        let copy = copy.into_inner();
+        assert_eq!(
+            copy,
+            before[8 * 512..10 * 512],
+            "the two sectors the write covers, padding included"
+        );
+
+        pollster::block_on(flash(
+            &mut agent,
+            write,
+            &mut SyncReader::new(image.as_slice()),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("the write");
+        assert_ne!(std::fs::read(&path).expect("the file"), before);
+
+        let restore = pollster::block_on(plan_write(&mut agent, 8, copy.len() as u64, None))
+            .expect("a plan for the copy");
+        pollster::block_on(flash(
+            &mut agent,
+            restore.confirm(),
+            &mut SyncReader::new(copy.as_slice()),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("the copy written back");
+        assert_eq!(
+            std::fs::read(&path).expect("the file"),
+            before,
+            "every sector the write touched is as it was"
         );
         std::fs::remove_file(&path).ok();
     }

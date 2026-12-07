@@ -38,14 +38,14 @@ use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::recovery::{self, RecoveryPlan, RecoveryRequest};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{
-    DEFAULT_BAUD, SerialTransport, UdpTransport, UsbTransport, Wiretap,
+    DEFAULT_BAUD, SerialTransport, Transport, UdpTransport, UsbTransport, Wiretap,
 };
 use pyrographer_core::uboot::agent::{PullRoute, UBootAgent};
 use pyrographer_core::uboot::sysrq::LinuxReboot;
 use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, InterruptAt, InterruptKeys, UBoot};
 use pyrographer_core::verbs::{
-    ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer, ParamAuthorSource,
-    ParamMedium, SegmentedPlan, TableAction, Touches, Unpartitioned, WritePlan,
+    ClonePlan, ConfirmedWrite, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer,
+    ParamAuthorSource, ParamMedium, SegmentedPlan, TableAction, Touches, Unpartitioned, WritePlan,
 };
 use pyrographer_core::{Error, Result, verbs};
 
@@ -223,6 +223,12 @@ WRITE OPTIONS (flash, clone, repair-table, repair-param, author-param, author-gp
                                   clone, this names the destination.
     --dry-run                     Show what the write would touch, and stop
     --yes                         Do not ask for confirmation
+    --backup <file>               For flash: once confirmed, copy the sectors the
+                                  write overwrites to <file> before it starts,
+                                  and print the command that puts them back.
+                                  It reads the whole range, so on an eMMC it
+                                  takes about as long as the write. A file that
+                                  exists is refused.
 
 VENDOR FLASH OPTIONS (flash --device ecnt@<port>):
     --via <route>                 How each block reaches the board's RAM:
@@ -1465,6 +1471,9 @@ struct FlashArgs {
     bootstrap: Option<UsbBootArgs>,
     /// How each block reaches a bootloader prompt's RAM, where `--via` named one.
     via: Option<Via>,
+    /// Where to copy what the write overwrites before it starts, where `--backup`
+    /// named a file.
+    backup: Option<String>,
 }
 
 /// How each block of a write reaches the RAM of a board driven at its bootloader
@@ -1522,6 +1531,9 @@ fn parse_flash(args: &mut pico_args::Arguments) -> std::result::Result<FlashArgs
         Err(e) => return Err(CliError::Usage(format!("--stage1 names a file: {e}"))),
     };
     let via = via_option(args)?;
+    let backup = args
+        .opt_value_from_str::<_, String>("--backup")
+        .map_err(|e| CliError::Usage(format!("--backup names a file: {e}")))?;
 
     let target = match partition_option(args)? {
         Some(name) => Target::Partition(name),
@@ -1544,6 +1556,7 @@ fn parse_flash(args: &mut pico_args::Arguments) -> std::result::Result<FlashArgs
         soc,
         bootstrap,
         via,
+        backup,
     })
 }
 
@@ -1592,12 +1605,27 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
         soc,
         bootstrap,
         via,
+        backup,
     } = parse_flash(&mut args)?;
     no_more(args)?;
 
     // A file a tool unpacks first, written raw, is refused before a device is
     // chosen. `flash` makes the same refusal on the image's first bytes.
     refuse_packed_image(&path)?;
+
+    // A backup never overwrites a file. It is what puts the flash back if the
+    // write was the wrong one, so a name already taken is refused before the
+    // device is chosen, `.partial` included.
+    if let Some(backup) = &backup {
+        for existing in [backup.clone(), format!("{backup}.partial")] {
+            if std::path::Path::new(&existing).exists() {
+                return Err(CliError::Usage(format!(
+                    "{existing} already exists, and a backup never overwrites a file. Name \
+                     another"
+                )));
+            }
+        }
+    }
 
     let file = File::open(&path).map_err(|e| Error::Io(format!("cannot open {path}: {e}")))?;
     let image_bytes = file
@@ -1683,7 +1711,7 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
                 verbs::plan_write_partition(&mut agent, name, image_bytes, soc).await?
             }
         };
-        print!("{}", render_plan(&device, &path, &plan));
+        print!("{}", render_plan(&device, &path, &plan, backup.as_deref()));
 
         if dry_run {
             println!("Dry run: nothing was written.");
@@ -1706,9 +1734,13 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
 
         // `confirm` consumes the plan, so the value that unlocks the write is
         // the one the person just read. Core cannot be reached any other way.
+        let write = plan.confirm();
+        if let Some(backup) = &backup {
+            back_up(&mut agent, &write, backup, &cancel).await?;
+        }
         verbs::flash(
             &mut agent,
-            plan.confirm(),
+            write,
             &mut image,
             &mut |event| render.render(event),
             &cancel,
@@ -1716,9 +1748,65 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
         .await?;
 
         println!("Wrote {path} and read every window of it back.");
+        if let Some(backup) = &backup {
+            let at = match &target {
+                Target::Lba(lba) => lba.to_string(),
+                Target::Partition(name) => format!("--partition {name}"),
+            };
+            let soc = soc
+                .map(|soc| format!(" --soc {}", soc.name()))
+                .unwrap_or_default();
+            println!(
+                "To put back what was there: pyrographer flash --device {}{soc} {at} {backup}",
+                device.selector_form()
+            );
+        }
         Ok::<(), CliError>(())
     })?;
 
+    Ok(())
+}
+
+/// Copy what a confirmed write overwrites to `path`, before the write starts.
+///
+/// The copy lands as dump's does: under `<path>.partial`, renamed over `<path>`
+/// only once whole, with its SHA-256 printed. A copy that fails leaves the flash
+/// untouched, because the write has not started, and says so.
+async fn back_up<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    write: &ConfirmedWrite,
+    path: &str,
+    cancel: &Cancel,
+) -> std::result::Result<(), CliError> {
+    let partial = format!("{path}.partial");
+    let file =
+        File::create(&partial).map_err(|e| Error::Io(format!("cannot create {partial}: {e}")))?;
+    let mut out = SyncWriter::new(Hashing::new(BufWriter::new(file)));
+    let mut render = ProgressRenderer::new("Backing up", "Backed up");
+    let outcome = verbs::back_up(
+        agent,
+        write,
+        &mut out,
+        &mut |event| render.render(event),
+        cancel,
+    )
+    .await;
+    let fill = match outcome {
+        Ok(fill) => fill,
+        Err(error) => {
+            eprintln!(
+                "Warning: the backup did not finish, so nothing was written to the flash. What \
+                 was read is in {partial}."
+            );
+            return Err(error.into());
+        }
+    };
+    let digest = out.into_inner().finish();
+    std::fs::rename(&partial, path)
+        .map_err(|e| Error::Io(format!("cannot rename {partial} to {path}: {e}")))?;
+    println!("Backed up what the write overwrites to {path}");
+    println!("SHA-256:      {}", hex_lower(&digest));
+    report_fill(&fill);
     Ok(())
 }
 
@@ -1835,7 +1923,7 @@ fn render_write_touches(plan: &WritePlan) -> String {
 /// named SoC, not on a decoded shape. A decoded reading would show a person
 /// something other than what is checked. The verdict is the next line of the
 /// plan, from [`verbs::plan_refusal`], the same function the write enforces.
-fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
+fn render_plan(device: &Chosen, path: &str, plan: &WritePlan, backup: Option<&str>) -> String {
     let sector_size = u64::from(plan.flash.sector_size);
     let last_lba = (plan.lba + plan.sectors).saturating_sub(1);
     let first_byte = plan.lba * sector_size;
@@ -1871,6 +1959,7 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
          \n\
          {}\n\
          {}\
+         {}\
          Nothing here can be undone.\n",
         human_bytes(total),
         device.subject(),
@@ -1885,7 +1974,20 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan) -> String {
         device.render_gate(&plan.soc, &plan.chip_version),
         plan.read_back.describe(),
         route_line(plan),
+        backup_line(plan, backup),
     )
+}
+
+/// The plan's sentence about the copy `--backup` makes, or nothing.
+fn backup_line(plan: &WritePlan, backup: Option<&str>) -> String {
+    backup
+        .map(|backup| {
+            format!(
+                "The {} sectors it overwrites are copied to {backup} before the write starts.\n",
+                plan.sectors
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// The plan's route sentence on a line of its own, where the backend has more than
@@ -6701,8 +6803,29 @@ mod tests {
                 soc: None,
                 bootstrap: None,
                 via: None,
+                backup: None,
             }
         );
+    }
+
+    /// `--backup` names the file a write copies what it overwrites to, and is off
+    /// unless named.
+    #[test]
+    fn flash_reads_where_a_backup_goes() {
+        let args = parse_flash(&mut arguments(&[
+            "--backup",
+            "before.img",
+            "64",
+            "boot.img",
+        ]))
+        .expect("a flash with a backup");
+        assert_eq!(args.backup.as_deref(), Some("before.img"));
+        assert_eq!(
+            args.target,
+            Target::Lba(64),
+            "the LBA is not taken for the file"
+        );
+        assert_eq!(args.path, "boot.img");
     }
 
     /// `--via` names the route a write to a bootloader prompt takes, and
@@ -7306,7 +7429,7 @@ mod tests {
             fit: None,
         };
 
-        let rendered = render_plan(&Chosen::Block(a_card()), "boot.img", &plan);
+        let rendered = render_plan(&Chosen::Block(a_card()), "boot.img", &plan, None);
         assert!(
             rendered.contains("This will overwrite 4.00 KiB of /dev/sdb."),
             "the disk is named in the sentence that says what dies: {rendered}"
@@ -7384,7 +7507,7 @@ mod tests {
         };
         let device = Chosen::Ecnt("/dev/ttyUSB0".to_string());
 
-        let rendered = render_plan(&device, "chainloader.itb", &plan);
+        let rendered = render_plan(&device, "chainloader.itb", &plan, None);
         assert!(
             rendered.contains("the vendor flash behind /dev/ttyUSB0"),
             "{rendered}"
@@ -7570,7 +7693,7 @@ mod tests {
             fit: None,
         };
 
-        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
+        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan, None);
 
         assert!(rendered.contains("2207:350e"), "the board: {rendered}");
         assert!(rendered.contains("boot.img"), "the image: {rendered}");
@@ -7608,6 +7731,43 @@ mod tests {
         );
     }
 
+    /// With `--backup`, the plan says where the copy goes and how much it holds,
+    /// before the line that says nothing can be undone. Without it, it says
+    /// nothing about a copy.
+    #[test]
+    fn a_plan_with_a_backup_says_where_the_copy_goes() {
+        let plan = WritePlan {
+            lba: 64,
+            image_bytes: 1000,
+            padding_bytes: 24,
+            pad_byte: 0,
+            route: None,
+            sectors: 2,
+            flash: FlashInfo {
+                size_bytes: 122_142_720 * 512,
+                sector_size: 512,
+                chip_id: None,
+            },
+            medium: MediumAnswer::NotAsked,
+            chip_version: Vec::new(),
+            soc: None,
+            touches: Touches::NoTable,
+            read_back: ReadBack::PerWindow,
+            unpartitioned: None,
+            fit: None,
+        };
+        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan, Some("before.img"));
+        assert!(
+            rendered.contains(
+                "The 2 sectors it overwrites are copied to before.img before the write starts.\n\
+                 Nothing here can be undone."
+            ),
+            "{rendered}"
+        );
+        let plain = render_plan(&a_chosen_board(), "boot.img", &plan, None);
+        assert!(!plain.contains("copied"), "{plain}");
+    }
+
     /// The plan says when the write is checked, in the backend's own words. A
     /// board that can be checked only after committing says so here, while a
     /// person is deciding whether to agree, and not afterwards.
@@ -7633,14 +7793,14 @@ mod tests {
             unpartitioned: None,
             fit: None,
         };
-        let per_window = render_plan(&a_chosen_board(), "boot.img", &plan);
+        let per_window = render_plan(&a_chosen_board(), "boot.img", &plan, None);
         assert!(
             per_window.contains("stops the write at that window"),
             "{per_window}"
         );
 
         plan.read_back = ReadBack::AfterCommit;
-        let after = render_plan(&a_chosen_board(), "boot.img", &plan);
+        let after = render_plan(&a_chosen_board(), "boot.img", &plan, None);
         assert!(
             after.contains("can be read back only after the write is committed"),
             "{after}"
@@ -7675,14 +7835,14 @@ mod tests {
             unpartitioned: None,
             fit: None,
         };
-        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
+        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan, None);
         assert!(
             rendered.contains("  medium       SPI NOR, the medium the loader is addressing\n"),
             "{rendered}"
         );
 
         plan.medium = MediumAnswer::NotAsked;
-        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
+        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan, None);
         assert!(!rendered.contains("  medium "), "{rendered}");
     }
 
@@ -7712,7 +7872,7 @@ mod tests {
             fit: None,
         };
 
-        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan);
+        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan, None);
         assert!(!rendered.contains("padded"), "{rendered}");
         assert!(rendered.contains("1.00 KiB"), "{rendered}");
     }

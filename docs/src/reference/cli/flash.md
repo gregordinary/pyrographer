@@ -134,6 +134,39 @@ The RK3588 usbplug loader answers the question. Whether the RK3576 SPL loader an
 `--dry-run` prints the plan and stops there, and `--yes` skips the question. If no terminal is
 attached and `--yes` is absent, `flash` refuses.
 
+### A copy of what the write replaces
+
+`--backup <file>` copies the sectors the write will overwrite to a file, after you confirm and
+before the first byte is written. The copy covers the plan's whole LBA range, the padded last
+sector included. It is read through the same open device the write uses.
+
+```sh
+pyrographer flash --soc rk3576 --backup uboot-before.img 16384 u-boot.img
+```
+
+The plan gains a line before its last one:
+
+```text
+The 8206 sectors it overwrites are copied to uboot-before.img before the write starts.
+Nothing here can be undone.
+```
+
+After the write, `flash` prints the command that puts the copy back:
+
+```text
+Backed up what the write overwrites to uboot-before.img
+SHA-256:      <the copy's SHA-256>
+Wrote u-boot.img and read every window of it back.
+To put back what was there: pyrographer flash --device 003:12 --soc rk3576 16384 uboot-before.img
+```
+
+The copy lands as a dump does: under `uboot-before.img.partial`, renamed once whole, with its
+SHA-256 printed. A copy that fails stops the command before anything is written. A name that is
+already taken is refused before a device is opened, because a backup never overwrites a file.
+
+The copy costs a read of the whole range. On a NOR flash that is quick. On an eMMC it takes
+about as long as the write.
+
 ### Files that are unpacked first
 
 `flash` refuses a file that a tool unpacks before it is written, because none of these boots when
@@ -253,8 +286,9 @@ error: flash differs from the image at byte 777: read 0xff, expected 0x5a
 ```
 
 pyrographer neither retries nor rolls back. A retry that succeeds can make a failing eMMC look
-healthy. The windows already written stay written, and the data they replaced is gone. You
-decide whether the difference is a bad block, the wrong image, or a failing board.
+healthy. The windows already written stay written, and the data they replaced is gone, unless
+[`--backup`](#a-copy-of-what-the-write-replaces) copied it first. You decide whether the difference
+is a bad block, the wrong image, or a failing board.
 
 A read-back that comes back as one repeated byte is reported differently. Here every byte from
 the sector of the first difference to the end of the window is the same, and is not `0x00` or
