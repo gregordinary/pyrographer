@@ -118,6 +118,7 @@ This will overwrite 168.00 MiB of flash on 2207:350b.
   loader says  38 38 35 33 ff ff ff ff ff ff ff ff ff ff ff ff  "8853............"
   named SoC    rk3588: the loader's answer matches
 
+Image writes to an RK3588S have run on a board: two images onto a NanoPi R6S's eMMC, each read back window by window, and both booted.
 Each window is read back and compared before the next one is written. A mismatch stops the write at that window.
 Nothing here can be undone.
 Dry run: nothing was written.

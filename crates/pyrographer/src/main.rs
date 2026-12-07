@@ -1957,6 +1957,7 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan, backup: Option<&st
          {}\
          {}\
          \n\
+         {}\
          {}\n\
          {}\
          {}\
@@ -1972,6 +1973,9 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan, backup: Option<&st
         plan.flash.size_bytes / sector_size,
         render_medium("medium", &plan.medium),
         device.render_gate(&plan.soc, &plan.chip_version),
+        plan.hardware()
+            .map(|sentence| format!("{sentence}\n"))
+            .unwrap_or_default(),
         plan.read_back.describe(),
         route_line(plan),
         backup_line(plan, backup),
@@ -7846,6 +7850,44 @@ mod tests {
         );
         let plain = render_plan(&a_chosen_board(), "boot.img", &plan, None);
         assert!(!plain.contains("copied"), "{plain}");
+    }
+
+    /// A plan for a named SoC says whether an image write to it has run on a
+    /// board, from the record the book's hardware-support page keeps.
+    #[test]
+    fn the_plan_says_whether_a_write_to_the_soc_has_run_on_a_board() {
+        let plan = |soc: Option<&str>| WritePlan {
+            lba: 64,
+            image_bytes: 1024,
+            padding_bytes: 0,
+            pad_byte: 0,
+            route: None,
+            sectors: 2,
+            flash: FlashInfo {
+                size_bytes: 122_142_720 * 512,
+                sector_size: 512,
+                chip_id: None,
+            },
+            medium: MediumAnswer::NotAsked,
+            chip_version: Vec::new(),
+            soc: soc.map(|name| Soc::parse(name).expect("pinned")),
+            touches: Touches::NoTable,
+            read_back: ReadBack::PerWindow,
+            unpartitioned: None,
+            fit: None,
+        };
+        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan(Some("rk3588")), None);
+        assert!(
+            rendered.contains("Image writes to an RK3588S have run on a board"),
+            "{rendered}"
+        );
+        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan(Some("rk3576")), None);
+        assert!(
+            rendered.contains("No image write to an RK3576 has run through pyrographer"),
+            "{rendered}"
+        );
+        let rendered = render_plan(&a_chosen_board(), "boot.img", &plan(None), None);
+        assert!(!rendered.contains("on a board"), "{rendered}");
     }
 
     /// The plan says when the write is checked, in the backend's own words. A

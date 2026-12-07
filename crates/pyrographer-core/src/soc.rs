@@ -25,6 +25,11 @@
 //! read at or past sector 65536 with constant fill and a success status. A write
 //! there lands, and its read-back cannot confirm it, so the write plans refuse a
 //! range that reaches the limit, as [`Soc::read_limit`] describes.
+//!
+//! And an entry says whether an image write to that SoC has run on a board, in
+//! the words the book's hardware-support page records it. A write plan quotes it,
+//! as [`Soc::image_write_on_hardware`] describes, and a test holds the two to the
+//! same answer.
 
 use crate::{Error, Result};
 
@@ -59,6 +64,9 @@ pub struct Soc {
     /// The first sector at which every rockusb loader measured on this SoC
     /// returns constant fill for a read, or `None` where no board has shown one.
     read_limit: Option<u64>,
+    /// What an image write to this SoC has run on, as a sentence, or `None` where
+    /// none has run on a board.
+    image_write: Option<&'static str>,
 }
 
 /// Every pinned reply: one entry per SoC a real board has answered for.
@@ -88,6 +96,7 @@ const PINNED: &[Soc] = &[
         // 0xcc from 32 MiB on, and the card booted (Roxora Imager, 2026-11-15)
         // [COMMUNITY]. The writes land; the reads do not report them.
         read_limit: Some(65536),
+        image_write: None,
     },
     // NanoPi R6S, an RK3588S, through the usbplug loader in the
     // `MiniLoaderAll.bin` on FriendlyELEC's RK3588 eflasher card (2025-12-22):
@@ -106,6 +115,12 @@ const PINNED: &[Soc] = &[
         // A 168 MiB image was written to the R6S's eMMC with every window read
         // back, so its usbplug loader serves reads well past 32 MiB.
         read_limit: None,
+        // OpenWrt (168 MiB, 2026-10-05) and Debian 13 (7.26 GiB, 2026-10-14) onto
+        // the R6S's eMMC through the usbplug loader. Both read back and booted.
+        image_write: Some(
+            "Image writes to an RK3588S have run on a board: two images onto a NanoPi R6S's \
+             eMMC, each read back window by window, and both booted.",
+        ),
     },
 ];
 
@@ -201,6 +216,16 @@ impl Soc {
         self.read_limit
     }
 
+    /// What an image write to this SoC has run on, as a sentence for a plan.
+    /// `None` where no image write to it has run on a board.
+    ///
+    /// `None` is not a refusal. The write path is the same one, and the SoC's reply
+    /// is pinned. It says that a person writing this SoC is the first to do it, and
+    /// a plan says so before anybody agrees.
+    pub fn image_write_on_hardware(&self) -> Option<&'static str> {
+        self.image_write
+    }
+
     /// Whether the loader's answer matches this SoC's pinned bytes.
     ///
     /// A match is a reply of the pinned length that starts with the pinned bytes.
@@ -249,6 +274,46 @@ fn names() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether an image write to a SoC has run on a board is said in two places:
+    /// here, for a plan to quote, and in the book's hardware-support table, in the
+    /// `flash`, `verify` row. They give the same answer for every pinned SoC.
+    #[test]
+    fn the_hardware_record_agrees_with_the_books_table() {
+        let page = include_str!("../../../docs/src/getting-started/hardware-support.md");
+        let cells = |line: &str| -> Vec<String> {
+            line.trim()
+                .trim_matches('|')
+                .split('|')
+                .map(|cell| cell.trim().to_string())
+                .collect()
+        };
+        let header = page
+            .lines()
+            .find(|line| line.starts_with("| Command | RK"))
+            .map(cells)
+            .expect("the Rockchip table's header");
+        let row = page
+            .lines()
+            .find(|line| line.starts_with("| `flash`, `verify` |"))
+            .map(cells)
+            .expect("the image write's row");
+
+        for soc in PINNED {
+            let column = header
+                .iter()
+                .position(|cell| cell.to_lowercase().starts_with(soc.name()))
+                .unwrap_or_else(|| panic!("the table has no column for {}", soc.name()));
+            let measured = row[column].starts_with("Measured");
+            assert_eq!(
+                measured,
+                soc.image_write_on_hardware().is_some(),
+                "{}: the book says {:?}",
+                soc.name(),
+                row[column]
+            );
+        }
+    }
 
     #[test]
     fn a_name_is_normalized_before_it_is_looked_up() {

@@ -40,6 +40,9 @@ weaker claim carries one of these tags:
 | `write-idb`, `flash-firmware` | `[UNVERIFIED]`. The ID block layout is measured from rkbin's loader. | `[UNVERIFIED]` |
 | `firmware-info` | `[UNVERIFIED]`. No package from a vendor build has been read. | `[UNVERIFIED]` |
 
+A `flash` plan that names a SoC repeats this table's `flash`, `verify` answer for it. A person
+writing an RK3576 therefore reads that no write to one has run, before agreeing to it.
+
 The wrong-loader gate is armed for `rk3576` and `rk3588`, so a write to any other Rockchip SoC is
 refused. The RK3588S write followed
 [Flashing a disk image from maskrom](../guides/maskrom-flash.md). Erasing is refused. The erase opcode is published by Rockchip `[DOC]`, but no board has

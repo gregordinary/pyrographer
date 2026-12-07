@@ -940,6 +940,24 @@ impl MediumAnswer {
 }
 
 impl WritePlan {
+    /// Whether an image write to the SoC this plan names has run on a board, as a
+    /// sentence for the plan. `None` where the plan names no SoC.
+    ///
+    /// It is taken from the same record the book's hardware-support page keeps, as
+    /// [`Soc::image_write_on_hardware`] describes. A SoC no write has run on is said
+    /// so, and the write is not refused for it.
+    pub fn hardware(&self) -> Option<String> {
+        let soc = self.soc?;
+        Some(match soc.image_write_on_hardware() {
+            Some(sentence) => sentence.to_string(),
+            None => format!(
+                "No image write to an {} has run through pyrographer on a board yet. The \
+                 write path is tested against a scripted loader.",
+                soc.name().to_uppercase()
+            ),
+        })
+    }
+
     /// What the write does to the FIT in [`fit`](Self::fit), as sentences for a
     /// plan, or `None` when the plan read no FIT.
     ///

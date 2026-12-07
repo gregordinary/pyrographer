@@ -118,18 +118,23 @@ This will overwrite 4.01 MiB of flash on 2207:350e.
   loader says  36 37 35 33 00 00 00 00 00 00 00 00 00 00 00 00  "6753............"
   named SoC    rk3576: the loader's answer matches
 
+No image write to an RK3576 has run through pyrographer on a board yet. The write path is tested against a scripted loader.
 Each window is read back and compared before the next one is written. A mismatch stops the write at that window.
 Nothing here can be undone.
 Proceed? [y/N]
 ```
 
-pyrographer builds the plan by querying the device, through the same code path as the write.
-The `medium` line is the loader's own answer to which storage medium it is addressing. A loader
+pyrographer builds the plan by querying the device, through the same code path as the write. The
+`medium` line is the loader's own answer to which storage medium it is addressing. A loader
 addresses one medium at a time, and on a board with an eMMC and a SPI NOR both populated, the
 loader chooses which. Every sector in the plan is on the medium this line names.
 
 The RK3588 usbplug loader answers the question. Whether the RK3576 SPL loader answers is
 `[UNVERIFIED]`. A loader that refuses it gets the line `not reported`, and the plan goes ahead.
+
+The sentence under the SoC lines says whether an image write to the named SoC has run on a board.
+It comes from the record [Hardware support](../../getting-started/hardware-support.md) keeps. A SoC
+no write has run on is not refused for it.
 
 `--dry-run` prints the plan and stops there, and `--yes` skips the question. If no terminal is
 attached and `--yes` is absent, `flash` refuses.

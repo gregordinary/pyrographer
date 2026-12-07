@@ -6622,6 +6622,14 @@ fn write_plan(app: &App, plan: &WritePlan, ui: &mut egui::Ui) {
             loader_row(app.session.target.device.as_ref(), plan, ui);
             ui.end_row();
 
+            // Whether a write to this SoC has run on a board, from the record the
+            // book's hardware-support page keeps.
+            if let Some(hardware) = plan.hardware() {
+                ui.label("on hardware");
+                ui.label(hardware);
+                ui.end_row();
+            }
+
             // When the write gets checked, in the backend's own words. It is a row
             // of the plan rather than a footnote because it is not the same answer
             // on every board, and the difference is what a mistake costs.
@@ -8955,6 +8963,39 @@ mod tests {
             words.contains("type the destination's address on the bus: 003:12"),
             "and the act that has to be performed: {words}"
         );
+    }
+
+    /// A plan that names a SoC says whether a write to it has run on a board, and
+    /// a plan that names none says nothing about it.
+    #[test]
+    fn the_plan_screen_says_whether_a_write_to_the_soc_has_run_on_a_board() {
+        let on_screen = |soc: Option<&str>| {
+            let mut app = an_app();
+            app.session.devices_seen(vec![a_device(12)], 0.0);
+            app.session.select_target(a_device(12), a_device(12));
+            let mut plan = a_plan();
+            plan.soc = soc.map(|name| Soc::parse(name).expect("pinned"));
+            app.session.pending = Some(Pending {
+                plan: Plan::Write(plan),
+                confirmation: Confirmation::asked_of(
+                    ConfirmBy::Coordinate,
+                    &Chosen::Usb(a_device(12)),
+                ),
+                refused: None,
+            });
+            words(&mut app)
+        };
+
+        let words = on_screen(Some("rk3588"));
+        assert!(words.contains("on hardware"), "{words}");
+        assert!(words.contains("have run on a board"), "{words}");
+        let words = on_screen(Some("rk3576"));
+        assert!(
+            words.contains("No image write to an RK3576 has run"),
+            "{words}"
+        );
+        let words = on_screen(None);
+        assert!(!words.contains("on hardware"), "{words}");
     }
 
     /// The repair plan screen shows what it rewrites and from what.
