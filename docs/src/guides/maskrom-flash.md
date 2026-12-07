@@ -157,14 +157,14 @@ head -c 16896 /dev/zero > zero-33.bin
 pyrographer flash --soc rk3588 60620767 zero-33.bin
 ```
 
-The plan for this write reports that the device has no partition table:
+The plan for this write reports that the range lies in no partition:
 
 ```text
-  touches      nothing that can be named: this device has no partition table
+  touches      no partition: these sectors lie outside every one of them
 ```
 
-pyrographer reads a disk whose primary GPT signature is gone as having no GPT. It does not read
-an MBR, so it reports no table at all.
+pyrographer reads a disk whose primary GPT signature is gone as having no GPT. It reads the
+image's MBR instead, and the last 33 sectors lie past both of that table's partitions.
 
 ## Verifying and booting
 
