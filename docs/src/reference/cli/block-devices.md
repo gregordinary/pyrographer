@@ -90,8 +90,9 @@ pyrographer flash --device /dev/nvme0n1 0 debian.img
 ```
 
 ```text
-error: invalid request: `nvme0n1` holds the running system, so pyrographer will not write to it.
-A write would corrupt this machine without reporting an error at the time. There is no override
+error: invalid request: `nvme0n1` holds the running system, so pyrographer will not open it, to
+read or to write. A write would corrupt this machine without reporting an error at the time. There
+is no override
 ```
 
 Removable media is not part of the running system. The exclusive open refuses a card mounted at

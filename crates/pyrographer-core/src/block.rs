@@ -404,6 +404,26 @@ pub fn check_range(name: &str, lba: u64, len: usize, block: usize, size_bytes: u
     Ok(())
 }
 
+/// Why this device would be refused before anything is opened, whatever the
+/// access: it is one the running system rests on.
+///
+/// It is the one refusal of a read, and it is pre-emptive. Writing the disk a
+/// machine runs from succeeds, reads back correctly, and brings the machine down
+/// later with no error raised anywhere. There is nothing to catch after the fact.
+/// The kernel refuses an exclusive open of a disk the system holds as well.
+/// This answer comes first, so a person is told why in words that are true. A
+/// window draws it in place of a disk's buttons.
+pub fn open_refusal(device: &BlockDevice) -> Option<String> {
+    device.carries_running_system.then(|| {
+        format!(
+            "`{}` holds the running system, so pyrographer will not open it, to read or to \
+             write. A write would corrupt this machine without reporting an error at the time. \
+             There is no override",
+            device.name
+        )
+    })
+}
+
 /// Why a write to this device would be refused before anything is opened.
 ///
 /// It is the Block backend's counterpart of the wrong-loader gate, for a different
@@ -914,11 +934,14 @@ mod linux {
     ///    the reader's. It catches a plan whose capacity, sector size and mounts
     ///    belong to a device that is no longer there.
     /// 2. **The disks the running system rests on**, transitively and with no
-    ///    override. This refusal applies to a write only, because a read carries
-    ///    no such danger. Unlike the wrong-loader gate, it cannot wait for an
-    ///    answer to judge. Writing the booted disk succeeds, reads back correctly,
-    ///    and brings the machine down minutes later with no error raised anywhere.
-    ///    There is nothing to catch, so the guard is pre-emptive.
+    ///    override, for a read as well as a write
+    ///    ([`open_refusal`](super::open_refusal)). Unlike the wrong-loader gate, it
+    ///    cannot wait for an answer to judge. Writing the booted disk succeeds,
+    ///    reads back correctly, and brings the machine down minutes later with no
+    ///    error raised anywhere. There is nothing to catch, so the guard is
+    ///    pre-emptive. The other refusals in
+    ///    [`write_refusal`](super::write_refusal) apply to a write only, because a
+    ///    read carries no such danger.
     /// 3. **A device the kernel holds**, via `O_EXCL`. The kernel makes this
     ///    refusal, and it is broader than anything this code can ask.
     /// 4. **A device that cannot be opened uncached**, via `O_DIRECT`. A read-back
@@ -953,6 +976,10 @@ mod linux {
 
     /// The open itself, over a description read at the moment of the open.
     fn open_fresh(device: &BlockDevice, access: Access) -> Result<BlockAgent> {
+        // Every access asks this one, because the guard is pre-emptive.
+        if let Some(refusal) = super::open_refusal(device) {
+            return Err(Error::InvalidRequest(refusal));
+        }
         // Only a write asks these. A read has no counterpart danger -- a card with
         // its lock switch on is the safest thing there is to image -- and asking
         // them here would refuse every read of the one class of media this backend
@@ -1281,14 +1308,38 @@ mod tests {
         assert!(check_range("d", 0, 512, 0, SIZE).is_err());
     }
 
-    /// The pre-emptive refusal, which has no override.
+    /// The pre-emptive refusal, which has no override, and which refuses a read as
+    /// well as a write.
     #[test]
     fn a_device_carrying_the_running_system_is_refused() {
         let mut device = a_device();
+        assert_eq!(open_refusal(&device), None, "a disk like any other opens");
         device.carries_running_system = true;
         let why = write_refusal(&device).expect("it refuses");
         assert!(why.contains("running system"), "{why}");
         assert!(why.contains("no override"), "{why}");
+
+        let why = open_refusal(&device).expect("it refuses an open of any kind");
+        assert!(why.contains("to read or to write"), "{why}");
+        assert!(why.contains("no override"), "{why}");
+    }
+
+    /// Opening a disk the running system rests on for reading is refused before
+    /// the kernel is asked, in the words that say why.
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_read_open_of_the_running_system_is_refused_before_the_kernel_is_asked() {
+        let Ok(disks) = list() else {
+            return;
+        };
+        // Whichever disk this machine runs from, if the listing could tell.
+        let Some(system) = disks.iter().find(|disk| disk.carries_running_system) else {
+            return;
+        };
+        let Err(Error::InvalidRequest(why)) = open_for(system, Access::Read) else {
+            panic!("a read of the running system's disk was not refused at the open");
+        };
+        assert!(why.contains("to read or to write"), "{why}");
     }
 
     #[test]
