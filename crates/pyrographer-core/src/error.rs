@@ -270,6 +270,27 @@ pub enum Error {
         transcript: String,
     },
 
+    /// A board's Linux printed no answer to a SysRq key sent after a BREAK, and
+    /// nothing more was sent.
+    ///
+    /// The kernel takes SysRq from its serial console only when SysRq is on, the
+    /// kernel is built with `CONFIG_MAGIC_SYSRQ_SERIAL`, and the port is its console.
+    /// Otherwise the key reaches the tty as ordinary input, with no Enter.
+    SysrqUnanswered {
+        /// The key that went unanswered.
+        key: char,
+        /// The end of the console transcript.
+        transcript: String,
+    },
+
+    /// A board's Linux refused SysRq's reboot, because its SysRq mask leaves the
+    /// reboot off. The board is still running Linux.
+    SysrqRebootRefused {
+        /// Whether the kernel took the remount, so the board's filesystems are
+        /// read-only now, or are being made so.
+        remounted: bool,
+    },
+
     /// A vendor's flash layer reported that it changed its own bad-block tables, and
     /// the agent stopped.
     ///
@@ -554,6 +575,30 @@ impl Error {
                  same way, the agent's own line above gives its reason."
                     .to_string(),
             ),
+            Error::SysrqUnanswered { key: 's', .. } => Some(
+                "the kernel takes SysRq from this console only when SysRq is on, the kernel is \
+                 built with CONFIG_MAGIC_SYSRQ_SERIAL, and this port is the kernel's console. \
+                 Otherwise the s reached whatever reads the console, as ordinary input with \
+                 no Enter, and so did the BREAK on a kernel built without that option. Reboot \
+                 the board by its power instead, then run this again without --from-linux."
+                    .to_string(),
+            ),
+            Error::SysrqUnanswered { .. } => Some(
+                "the kernel answered the keys before this one, so it takes SysRq from this \
+                 console. Its answer to this one did not appear before the line fell quiet. \
+                 Reboot the board by its power, then run this again without --from-linux."
+                    .to_string(),
+            ),
+            Error::SysrqRebootRefused { remounted } => Some(format!(
+                "{}Reboot the board by its power, then run this again without --from-linux. Or \
+                 allow the reboot first: at the board's shell, `sysctl kernel.sysrq=1` turns \
+                 every SysRq key on until the next boot.",
+                if *remounted {
+                    "the kernel took the remount, so the board's filesystems are read-only now. "
+                } else {
+                    ""
+                }
+            )),
             Error::FuseMenuOpened { .. } => Some(
                 "power the board off now. The agent is waiting for a line at its OTP fuse menu, \
                  and almost any line it reads burns fuses, which cannot be undone. Do not open a \
@@ -818,6 +863,15 @@ impl fmt::Display for Error {
                 f,
                 "the vendor's flash layer changed its own tables during `{command}`, and \
                  pyrographer sent nothing more. It said: {said}"
+            ),
+            Error::SysrqUnanswered { key, transcript } => write!(
+                f,
+                "the board's Linux printed no answer to SysRq {key} after a BREAK, and \
+                 pyrographer sent nothing more. Recent console output:\n{transcript}"
+            ),
+            Error::SysrqRebootRefused { .. } => write!(
+                f,
+                "the board's Linux refused SysRq's reboot: its SysRq mask leaves the reboot off"
             ),
             Error::FuseMenuOpened { transcript } => write!(
                 f,

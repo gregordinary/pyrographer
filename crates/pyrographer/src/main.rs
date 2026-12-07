@@ -41,6 +41,7 @@ use pyrographer_core::transport::{
     DEFAULT_BAUD, SerialTransport, UdpTransport, UsbTransport, Wiretap,
 };
 use pyrographer_core::uboot::agent::{PullRoute, UBootAgent};
+use pyrographer_core::uboot::sysrq::LinuxReboot;
 use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, InterruptAt, InterruptKeys, UBoot};
 use pyrographer_core::verbs::{
     ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer, ParamAuthorSource,
@@ -439,6 +440,18 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   refused, because a boot menu runs the entry
                                   they pick. One Ctrl-C at the prompt then clears
                                   what the keys left on the line.
+    --from-linux sysrq            The board is running Linux on this console.
+                                  Reboot it into its bootloader first, with no
+                                  login: a BREAK and SysRq s (sync), a BREAK and
+                                  u (remount read-only), and a BREAK and b
+                                  (reset), each sent only after the kernel
+                                  answered the one before. Programs on the board
+                                  are not stopped, so unsaved work is lost. It
+                                  asks first. --yes skips the question, and
+                                  --dry-run says what it would send and sends
+                                  nothing. The kernel takes SysRq from its serial
+                                  console only when SysRq is on and the kernel is
+                                  built with CONFIG_MAGIC_SYSRQ_SERIAL.
 
     uboot takes exactly one of --gadget, --boot-from, --cmd and --capture. Every
     form first sends Ctrl-C to interrupt autoboot, and sends nothing else until
@@ -2055,6 +2068,11 @@ const NO_TERMINAL_FOR_WRITE: &str = "this command overwrites flash and needs con
 const NO_TERMINAL_FOR_BOOT: &str = "this command changes the board's boot order for one boot and needs confirmation, but no \
      terminal is attached. It overwrites nothing. Pass --yes to confirm the change, or --dry-run \
      to print the plan only.";
+
+/// The same message for a reboot of a running Linux by SysRq.
+const NO_TERMINAL_FOR_SYSRQ: &str = "this command reboots the Linux on the board by SysRq and needs confirmation, but no \
+     terminal is attached. Programs on the board are not stopped first. Pass --yes to confirm the \
+     reboot, or --dry-run to print what it would send.";
 
 /// Ask, unless `yes` already answered.
 ///
@@ -4825,6 +4843,22 @@ fn parse_line(args: &mut pico_args::Arguments) -> std::result::Result<LineArgs, 
     })
 }
 
+/// Read `--from-linux`, which names how a running Linux is rebooted into its
+/// bootloader. SysRq is the one way there is.
+fn from_linux_option(args: &mut pico_args::Arguments) -> std::result::Result<bool, CliError> {
+    let method: Option<String> = args
+        .opt_value_from_str("--from-linux")
+        .map_err(|e| CliError::Usage(format!("--from-linux takes sysrq: {e}")))?;
+    match method.as_deref() {
+        None => Ok(false),
+        Some("sysrq") => Ok(true),
+        Some(other) => Err(CliError::Usage(format!(
+            "--from-linux takes sysrq, the one way pyrographer reboots a running Linux, not \
+             {other:?}"
+        ))),
+    }
+}
+
 /// Read `--interrupt-at`, the moment the first Ctrl-C goes out.
 fn interrupt_at_option(
     args: &mut pico_args::Arguments,
@@ -4955,6 +4989,8 @@ struct UbootArgs {
     interrupt_at: InterruptAt,
     /// The keys that answer the countdown.
     interrupt_keys: InterruptKeys,
+    /// Reboot a running Linux by SysRq before reaching the prompt.
+    from_linux: bool,
     action: UbootAction,
     /// Skip the confirmation a boot override asks for.
     yes: bool,
@@ -5053,12 +5089,14 @@ fn parse_uboot(args: &mut pico_args::Arguments) -> std::result::Result<UbootArgs
 
     let interrupt_at = interrupt_at_option(args)?;
     let interrupt_keys = interrupt_keys_option(args)?;
+    let from_linux = from_linux_option(args)?;
     let line = parse_line(args)?;
     Ok(UbootArgs {
         line,
         prompt,
         interrupt_at,
         interrupt_keys,
+        from_linux,
         action,
         yes,
         dry_run,
@@ -5084,6 +5122,7 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
         prompt,
         interrupt_at,
         interrupt_keys,
+        from_linux,
         action,
         yes,
         dry_run,
@@ -5106,6 +5145,28 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
         ));
     }
 
+    // A reboot of a running Linux is agreed to before the port opens, because it
+    // stops every program on the board.
+    let reboot = if from_linux {
+        let plan = LinuxReboot::plan();
+        println!(
+            "\nThis will reboot the Linux on {}.\n\n{}\n",
+            line.port,
+            plan.describe()
+        );
+        if dry_run {
+            println!("Dry run: nothing was sent.");
+            return Ok(());
+        }
+        if !confirmed_that(yes, NO_TERMINAL_FOR_SYSRQ)? {
+            println!("Nothing was sent.");
+            return Ok(());
+        }
+        Some(plan.confirm())
+    } else {
+        None
+    };
+
     let cancel = Cancel::new();
     let port = SerialTransport::open_at(&line.port, line.baud)?;
     tapped(port, line.wire_log.as_deref(), |serial| {
@@ -5115,6 +5176,11 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
             .with_interrupt_at(interrupt_at)
             .with_interrupt_keys(interrupt_keys);
 
+        if let Some(confirmed) = reboot {
+            let rebooted =
+                pollster::block_on(uboot.reboot_linux(confirmed, &mut echo_console, &cancel))?;
+            eprintln!("\n{}", rebooted.describe());
+        }
         pollster::block_on(uboot.interrupt_autoboot(&mut echo_console, &cancel))?;
         eprintln!("\nAt the prompt.");
 
@@ -6288,6 +6354,45 @@ mod tests {
             "dfu",
         ]));
         assert!(result.is_err(), "dfu is not a gadget uboot starts");
+    }
+
+    /// `--from-linux` takes sysrq and nothing else, and is off unless named.
+    #[test]
+    fn uboot_reads_from_linux_sysrq_and_refuses_other_ways() {
+        let parsed = parse_uboot(&mut arguments(&[
+            "--port",
+            "/dev/ttyUSB0",
+            "--cmd",
+            "version",
+            "--from-linux",
+            "sysrq",
+        ]))
+        .expect("sysrq is a way");
+        assert!(parsed.from_linux);
+
+        let plain = parse_uboot(&mut arguments(&[
+            "--port",
+            "/dev/ttyUSB0",
+            "--cmd",
+            "version",
+        ]))
+        .expect("no reboot");
+        assert!(!plain.from_linux);
+
+        let error = parse_uboot(&mut arguments(&[
+            "--port",
+            "/dev/ttyUSB0",
+            "--cmd",
+            "version",
+            "--from-linux",
+            "reboot",
+        ]))
+        .err()
+        .expect("only sysrq");
+        let CliError::Usage(message) = error else {
+            panic!("an unknown way is a usage problem: {error:?}");
+        };
+        assert!(message.contains("sysrq"), "{message}");
     }
 
     /// `--interrupt` names the keys that answer the countdown, Ctrl-C alone when it

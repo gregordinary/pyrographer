@@ -144,6 +144,7 @@ use crate::transport::Serial;
 use crate::{Error, Result};
 
 pub mod agent;
+pub mod sysrq;
 
 /// The prompt mainline U-Boot presents unless a board's config says otherwise.
 pub const DEFAULT_PROMPT: &str = "=> ";
@@ -622,6 +623,9 @@ pub struct UBoot<S: Serial> {
     reads: u32,
     interrupt_at: InterruptAt,
     interrupt_keys: InterruptKeys,
+    /// Whether [`reboot_linux`](Self::reboot_linux) reset the board, so a silent line
+    /// is a board starting.
+    after_reboot: bool,
 }
 
 impl<S: Serial> UBoot<S> {
@@ -639,6 +643,7 @@ impl<S: Serial> UBoot<S> {
             reads: DEFAULT_READS,
             interrupt_at: InterruptAt::Start,
             interrupt_keys: InterruptKeys::default(),
+            after_reboot: false,
         }
     }
 
@@ -729,9 +734,10 @@ impl<S: Serial> UBoot<S> {
                     cancel,
                 )
                 .await?;
-                if found.is_none() && self.console.stream_len() == start {
+                if found.is_none() && self.console.stream_len() == start && !self.after_reboot {
                     // Silent from the start: a board at its prompt, or one not yet
-                    // powered on. Neither is booting, so a key is safe here.
+                    // powered on. Neither is booting, so a key is safe here. A board
+                    // just reset by SysRq is starting, and gets nothing.
                     self.serial.write_all(INTERRUPT).await?;
                 }
             }

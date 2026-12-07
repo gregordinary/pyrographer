@@ -397,9 +397,43 @@ pyrographer uboot --port /dev/ttyUSB0 --cmd 'crc32 0x40000000 0x100'
 crc32 for 40000000 ... 400000ff ==> e417ec0a
 ```
 
-`--reads <n>` sets how long each wait lets the line stay quiet, as for `console`.
+`--reads <n>` sets how long each wait lets the line stay quiet, as for `console`. A board that
+stays silent through a long DRAM calibration needs more than the default 30. A warm reboot of an
+RTL838x switch can stay silent for over 30 seconds `[COMMUNITY]`.
 
 The `uboot` driver is `[UNVERIFIED]` against hardware.
+
+### Rebooting a running Linux
+
+A board that has booted Linux holds its console with a login prompt or a shell, and its
+bootloader comes up only after a reset. `--from-linux sysrq` resets it from the console, with no
+login, by the kernel's SysRq. On a serial console, a BREAK makes the kernel take the next
+character as a SysRq key `[DOC]`. `uboot` sends three, each after its own BREAK:
+
+| Key | What the kernel does |
+|---|---|
+| `s` | Syncs every filesystem |
+| `u` | Remounts every filesystem read-only |
+| `b` | Resets the board at once |
+
+The reset key alone neither syncs nor unmounts, which is why `s` and `u` go first. Each key goes
+out only once the kernel has printed its answer to the one before. The kernel prints that answer
+on a quiet console too. A key its SysRq mask leaves off is answered `This sysrq operation is
+disabled.`, and the next key follows. A refused reset stops `uboot` with the board still running
+Linux.
+
+```sh
+pyrographer uboot --port /dev/ttyUSB0 --from-linux sysrq --gadget ums
+```
+
+`uboot` says what it will send and asks first. `--yes` skips the question, and `--dry-run`
+prints it and sends nothing. Programs on the board are not stopped, so anything they have not
+saved is lost.
+
+The kernel takes SysRq from its serial console only when SysRq is on and the kernel is built with
+`CONFIG_MAGIC_SYSRQ_SERIAL`. Otherwise the `s` reaches whatever reads the console, a shell or a
+login prompt, as ordinary input with no Enter. `uboot` then stops and sends nothing more. Without
+that build option, the BREAK reaches it too. The reboot is `[UNVERIFIED]` against hardware.
 
 ### Starting a gadget
 
