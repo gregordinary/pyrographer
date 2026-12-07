@@ -49,6 +49,7 @@ use pyrographer_core::recovery::{self, ConfirmedRecovery, RecoveryPlan};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{Serial, Transport};
 use pyrographer_core::uboot::agent::{PullRoute, UBootAgent};
+use pyrographer_core::uboot::sysrq::{ConfirmedReboot, LinuxReboot};
 use pyrographer_core::uboot::{BootPlan, ConfirmedBoot, InterruptAt, InterruptKeys};
 use pyrographer_core::verbs::{
     self, ClonePlan, ConfirmedClone, ConfirmedFirmwareWrite, ConfirmedSegmentedWrite,
@@ -922,6 +923,27 @@ pub struct BootPending {
     pub line: ConsoleLine,
 }
 
+/// A reboot of the Linux a board runs, waiting for a person to agree to it.
+///
+/// The reboot reaches the bootloader with no login, by SysRq, and stops every
+/// program on the board without warning. It is agreed to **before the port opens**,
+/// because the first thing the session sends is the first key. Nothing is asked of
+/// the board to make the plan, so it is drawn the moment it is asked for.
+///
+/// The confirmation is a plain yes, as a boot override's is, and for the same
+/// reason: one board, and nothing pyrographer chose is written.
+///
+/// The session it starts ends at the bootloader's prompt. Every other U-Boot action
+/// then starts there, as a boot override's second session does, so no action
+/// reboots a board that has already left Linux.
+pub struct RebootPending {
+    /// What a person agrees to.
+    pub plan: LinuxReboot,
+    /// The line the reboot will run over, read from the form when the plan was
+    /// asked for.
+    pub line: ConsoleLine,
+}
+
 /// The serial console flow's state: a pending boot override, the session in
 /// flight, and the transcript the last session left on screen.
 ///
@@ -933,6 +955,8 @@ pub struct BootPending {
 pub struct Console {
     /// A boot override waiting to be agreed to.
     pub pending: Option<BootPending>,
+    /// A reboot of the board's Linux waiting to be agreed to.
+    pub reboot: Option<RebootPending>,
     /// The session in flight, if there is one.
     pub job: Option<ConsoleJob>,
     /// The line the running session was started over.
@@ -951,13 +975,16 @@ pub struct Console {
 
 impl Console {
     /// Whether the console section has anything in it that must stay on screen: a
-    /// plan waiting, a session running, or a transcript worth keeping.
+    /// plan or a reboot waiting, a session running, or a transcript worth keeping.
     ///
     /// A terminal is not in that list. Its pane is drawn below the section rather
     /// than inside it, so the section can be shut while a terminal runs, which
     /// brings the terminal up the page.
     pub fn is_active(&self) -> bool {
-        self.pending.is_some() || self.job.is_some() || !self.transcript.is_empty()
+        self.pending.is_some()
+            || self.reboot.is_some()
+            || self.job.is_some()
+            || !self.transcript.is_empty()
     }
 
     /// Whether a terminal is running, and holds the port.
@@ -1658,6 +1685,33 @@ impl<T: Transport> Session<T> {
     /// Throw away a boot override nobody agreed to.
     pub fn dismiss_boot_plan(&mut self) {
         self.console.pending = None;
+    }
+
+    /// Put a reboot of the board's Linux on screen, to be agreed to.
+    ///
+    /// Nothing is asked of the board, so the plan needs no session. The line rides
+    /// with it, and the reboot runs over that line, not over whatever the form holds
+    /// when somebody says yes.
+    pub fn plan_reboot(&mut self, line: ConsoleLine) {
+        self.console.reboot = Some(RebootPending {
+            plan: LinuxReboot::plan(),
+            line,
+        });
+    }
+
+    /// Throw away a reboot nobody agreed to.
+    pub fn dismiss_reboot(&mut self) {
+        self.console.reboot = None;
+    }
+
+    /// Say yes to the reboot on the screen.
+    ///
+    /// A [`ConfirmedReboot`] is minted here and nowhere else in the window, so a
+    /// reboot no person agreed to is a value that cannot be built. It hands back the
+    /// line the plan was made for alongside the consent.
+    pub fn confirm_reboot(&mut self) -> Option<(ConsoleLine, ConfirmedReboot)> {
+        let pending = self.console.reboot.take()?;
+        Some((pending.line, pending.plan.confirm()))
     }
 
     /// Say yes to the boot override on the screen.

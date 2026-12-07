@@ -995,6 +995,13 @@ fn serial_tab(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(8.0);
     }
 
+    // A reboot is drawn the same way, and for the same reason: one board, and
+    // nothing pyrographer chose is written.
+    if app.session.console.reboot.is_some() {
+        reboot_plan(app, ui);
+        ui.add_space(8.0);
+    }
+
     // The terminal, running or ended. An ended one keeps what the board said on
     // screen until it is closed.
     if app.session.console.terminal.is_some() {
@@ -4884,6 +4891,7 @@ fn console_section(app: &mut App, ui: &mut egui::Ui) {
             "Quiet reads",
             "Interrupt at",
             "Interrupt keys",
+            "From Linux",
             "Gadget device",
             "Boot order",
             "Capture RAM",
@@ -5026,8 +5034,9 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
         "Every action here first interrupts the autoboot with Ctrl-C, and sends nothing else \
          until the prompt appears, unless the interrupt keys name others. Ctrl-C stops a \
          countdown and closes a boot menu without running an entry. On a board already at a \
-         prompt, it only produces another prompt. Each command is typed and its echo checked \
-         before Enter is pressed.",
+         prompt, it only produces another prompt. A reboot from Linux sends its SysRq keys \
+         before that, once you agree to it. Each command is typed and its echo checked before \
+         Enter is pressed.",
     );
 
     column
@@ -5088,6 +5097,30 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
         );
 
     let has_port = !app.console.port.trim().is_empty();
+
+    // A board that has booted Linux shows its bootloader only after a reset.
+    // SysRq gives one with no login. The session ends at the prompt, so every
+    // button below starts there and reboots nothing.
+    let reboot = column.row(ui, "From Linux", |ui| {
+        let clicked = ui
+            .add_enabled(
+                !busy && has_port,
+                egui::Button::new("Reboot to the prompt..."),
+            )
+            .explain(
+                "Reboots the Linux running on the board by SysRq, with no login, and stops its \
+                 bootloader at the prompt. You agree to it first, because it stops every \
+                 program on the board.",
+            )
+            .explain_disabled("Name the port first.")
+            .clicked();
+        ui.weak("when the board is running Linux");
+        clicked
+    });
+    if reboot {
+        let now = app.now();
+        app.plan_linux_reboot(now);
+    }
 
     // The far end of the RAM-boot loop: a mainline U-Boot pushed into DRAM from
     // maskrom hands its flash back to the host through one of two gadgets.
@@ -5413,6 +5446,39 @@ fn boot_plan(app: &mut App, ui: &mut egui::Ui) {
                     app.session.dismiss_boot_plan();
                 }
             });
+        });
+    });
+}
+
+/// A reboot of the board's Linux waiting to be agreed to.
+///
+/// A group and a plain yes, as the boot override is. The reboot stops every
+/// program on the board, and the panel says so in core's words, but it involves
+/// one board and writes nothing pyrographer chose.
+fn reboot_plan(app: &mut App, ui: &mut egui::Ui) {
+    let Some(pending) = &app.session.console.reboot else {
+        return;
+    };
+    let port = pending.line.port.clone();
+    let describe = pending.plan.describe();
+
+    ui.group(|ui| {
+        heading(ui, format!("Reboot the Linux on {port}?"), Level::Part);
+        prose(ui, describe);
+        prose(
+            ui,
+            "Once the board resets, pyrographer stops its bootloader at the prompt, with the \
+             interrupt rows above. The board then waits there for the next action.",
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Reboot it").clicked() {
+                let now = app.now();
+                app.reboot_linux(now);
+            }
+            if ui.button("Cancel").named("Cancel the reboot").clicked() {
+                app.session.dismiss_reboot();
+            }
         });
     });
 }
@@ -6324,6 +6390,14 @@ fn console_report(report: &state::ConsoleReport, ui: &mut egui::Ui) {
                 "Nothing was saved. U-Boot keeps its environment in RAM until `saveenv` writes \
                  it, and the override never sends `saveenv`. The next reset restores the board's \
                  previous boot order.",
+            );
+        }
+        state::ConsoleReport::Rebooted(rebooted) => {
+            ui.strong("The board is at its bootloader's prompt.");
+            ui.label(rebooted.describe());
+            ui.weak(
+                "The board waits at the prompt. The other U-Boot actions start there, and send \
+                 it no SysRq.",
             );
         }
         state::ConsoleReport::Captured {
@@ -9601,6 +9675,70 @@ mod tests {
         );
     }
 
+    /// A reboot of the board's Linux is offered in the U-Boot part, and agreed to
+    /// in a group with a plain yes before any port opens. The group says, in core's
+    /// words, that the reboot stops every program on the board.
+    #[test]
+    fn the_linux_reboot_says_what_it_stops_and_asks_for_a_plain_yes() {
+        let mut app = an_app();
+        app.show_console = true;
+        app.console.show_uboot = true;
+        let words = words_on(&mut app, Tab::Serial);
+        assert!(
+            words.contains("Reboot to the prompt...") && words.contains("From Linux"),
+            "the U-Boot part offers the reboot: {words}"
+        );
+        assert!(
+            !words.contains("Reboot it"),
+            "and nothing is asked until it is pressed: {words}"
+        );
+
+        app.session.plan_reboot(crate::state::ConsoleLine {
+            port: "/dev/ttyUSB0".to_string(),
+            baud: 115_200,
+            prompt: "=> ".to_string(),
+            reads: 30,
+            interrupt_at: InterruptAt::Start,
+            interrupt_keys: Default::default(),
+        });
+        let words = words_on(&mut app, Tab::Serial);
+        assert!(
+            words.contains("Reboot the Linux on /dev/ttyUSB0?"),
+            "the line it would run over is named: {words}"
+        );
+        assert!(
+            words.contains("whatever they have not saved is lost"),
+            "what the reboot costs is said in core's words: {words}"
+        );
+        assert!(
+            words.contains("Reboot it"),
+            "the act is a plain yes: {words}"
+        );
+        assert!(
+            words.contains("pyrographer"),
+            "a reboot is not a gate that hides the window: {words}"
+        );
+    }
+
+    /// The reboot's report says what the kernel answered, and that the board now
+    /// waits at its prompt for the next action.
+    #[test]
+    fn the_reboot_report_says_the_board_waits_at_its_prompt() {
+        use pyrographer_core::uboot::sysrq::{Rebooted, Step};
+        let words = drawn_report(&Report::Console(state::ConsoleReport::Rebooted(Rebooted {
+            sync: Step::Done,
+            remount: Step::Begun,
+            reset_seen: true,
+        })));
+        assert!(words.contains("bootloader's prompt"), "{words}");
+        assert!(words.contains("The kernel synced its disks."), "{words}");
+        assert!(
+            words.contains("did not print that it finished"),
+            "a remount whose completion line a quiet console hid is said so: {words}"
+        );
+        assert!(words.contains("send it no SysRq"), "{words}");
+    }
+
     /// Where the two halves of the RAM-boot loop meet.
     ///
     /// A maskrom board handed a full U-Boot instead of a bare loader does not come
@@ -11446,6 +11584,15 @@ mod tests {
             },
         });
 
+        serial.session.plan_reboot(crate::state::ConsoleLine {
+            port: "/dev/ttyUSB0".to_string(),
+            baud: 115_200,
+            prompt: "=> ".to_string(),
+            reads: 30,
+            interrupt_at: InterruptAt::Start,
+            interrupt_keys: Default::default(),
+        });
+
         let mut mediatek = an_app();
         mediatek.tab = Tab::Serial;
         mediatek.show_recovery = true;
@@ -11577,6 +11724,7 @@ mod tests {
                     "Quiet reads",
                     "Interrupt at",
                     "Interrupt keys",
+                    "Reboot to the prompt...",
                     "Gadget device",
                     "Boot order",
                     "Command",

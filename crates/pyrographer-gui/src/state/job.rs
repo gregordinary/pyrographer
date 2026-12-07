@@ -47,6 +47,7 @@ use pyrographer_core::progress::{Cancel, Progress, ProgressSink};
 use pyrographer_core::recovery::{self, ConfirmedRecovery};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{Serial, Transport};
+use pyrographer_core::uboot::sysrq::{ConfirmedReboot, Rebooted};
 use pyrographer_core::uboot::{BootPlan, Captured, ConfirmedBoot, Gadget, GadgetDevice, UBoot};
 use pyrographer_core::verbs::{
     self, ClonePlan, ConfirmedClone, ConfirmedFirmwareWrite, ConfirmedSegmentedWrite,
@@ -1852,6 +1853,12 @@ pub enum ConsoleTask {
     PlanBoot(String),
     /// Set the boot order and boot, for this boot only.
     Boot(ConfirmedBoot),
+    /// Reboot the Linux the board runs, by SysRq, and stop its bootloader at the
+    /// prompt.
+    ///
+    /// The session ends there, with the board waiting at its prompt for the next
+    /// action, which interrupts nothing and so reboots nothing.
+    RebootLinux(ConfirmedReboot),
     /// Copy RAM to a file over the console, each chunk checked by the board.
     ///
     /// It reads RAM and writes nothing on the board. What `md.b` prints is RAM's
@@ -1879,6 +1886,7 @@ impl ConsoleTask {
             ConsoleTask::Command(_) => "Running a command at the prompt",
             ConsoleTask::PlanBoot(_) => "Asking what the board boots from",
             ConsoleTask::Boot(_) => "Setting the boot order and booting",
+            ConsoleTask::RebootLinux(_) => "Rebooting Linux to the bootloader",
             ConsoleTask::Capture { .. } => "Capturing RAM over the console",
         }
     }
@@ -1910,6 +1918,9 @@ pub enum ConsoleReport {
     /// The boot order was set and the board told to boot, for this boot only.
     /// Nothing was saved.
     Booted(String),
+    /// The board's Linux was rebooted by SysRq, and its bootloader stopped at the
+    /// prompt, where the board now waits.
+    Rebooted(Rebooted),
     /// RAM was copied to a file, every chunk checked.
     Captured {
         /// What the file is called on screen.
@@ -2149,11 +2160,24 @@ async fn run_console<S: Serial>(
         .with_reads(line.reads)
         .with_interrupt_at(line.interrupt_at)
         .with_interrupt_keys(line.interrupt_keys.clone());
+
+    // A reboot goes before the interrupt, on the same driver, because the driver
+    // remembers it: after a reboot, a silent line is a board starting, and the
+    // countdown mode sends it nothing. The session ends at the prompt.
+    let task = match task {
+        ConsoleTask::RebootLinux(confirmed) => {
+            let rebooted = uboot.reboot_linux(confirmed, sink, cancel).await?;
+            uboot.interrupt_autoboot(sink, cancel).await?;
+            return Ok(ConsoleReport::Rebooted(rebooted));
+        }
+        other => other,
+    };
     uboot.interrupt_autoboot(sink, cancel).await?;
 
     match task {
         // Handled above; the compiler does not know that.
         ConsoleTask::Watch { .. } => unreachable!("a watch never reaches the U-Boot driver"),
+        ConsoleTask::RebootLinux(_) => unreachable!("a reboot returns at the prompt"),
 
         ConsoleTask::Gadget(gadget, device) => Ok(ConsoleReport::GadgetStarted {
             gadget,

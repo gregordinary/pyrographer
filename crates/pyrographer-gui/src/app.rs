@@ -661,8 +661,9 @@ pub enum IngenicStageKind {
 /// It is held from the moment an open is requested until the open answers. The
 /// transport arrives on a later frame, and by then nothing else records which of
 /// the three serial jobs was waiting for it. The confirmations are already spent
-/// by the time one of these exists. A [`ConfirmedRecovery`] and a `ConfirmedBoot`
-/// are minted where a person said yes, and are carried here to the job.
+/// by the time one of these exists. A [`ConfirmedRecovery`], a `ConfirmedBoot` and
+/// a `ConfirmedReboot` are minted where a person said yes, and are carried here to
+/// the job.
 ///
 /// [`ConfirmedRecovery`]: pyrographer_core::recovery::ConfirmedRecovery
 pub enum PendingSerial {
@@ -670,7 +671,7 @@ pub enum PendingSerial {
     /// confirmation, or a StarFive or MediaTek RAM boot, which writes nothing.
     Rom(crate::state::RomTask),
     /// A console session: a watch, a gadget, a typed line, a boot plan, or a
-    /// boot override that has already been confirmed.
+    /// boot override or a reboot that has already been confirmed.
     Console {
         /// The line the session runs over, read from the form at the session's
         /// start.
@@ -2433,9 +2434,9 @@ impl App {
     /// tab a promise. All three flows therefore come through here, and the shape
     /// is the same in both builds.
     fn open_port(&mut self, port: platform::PortHandle, baud: u32, pending: PendingSerial) {
-        // **A refused open is reported, not dropped.** Both callers that reach
-        // here with a `ConfirmedRecovery` or a `ConfirmedBoot` have already
-        // consumed the plan that minted it, so returning quietly would take a
+        // **A refused open is reported, not dropped.** The callers that reach
+        // here with a `ConfirmedRecovery`, a `ConfirmedBoot` or a
+        // `ConfirmedReboot` have already consumed the plan that minted it, so returning quietly would take a
         // confirmation somebody just typed off the screen with no word at all --
         // the rule [`run`](Self::run) states, applied to the seam that has the
         // most to lose by breaking it. Narrow natively, where the open is ready on
@@ -2946,6 +2947,51 @@ impl App {
     pub fn plan_boot_override(&mut self, now: f64) {
         let targets = self.console.targets.trim().to_string();
         self.start_console(ConsoleTask::PlanBoot(targets), now);
+    }
+
+    /// Put a reboot of the board's Linux on screen, to be agreed to.
+    ///
+    /// Nothing is sent and no port is opened. The reboot stops every program on
+    /// the board, so it is agreed to before the first key goes out. The form is
+    /// read now, and a port the seam will not give is refused now, so a person is
+    /// not asked to agree to a reboot that cannot start.
+    pub fn plan_linux_reboot(&mut self, _now: f64) {
+        if self.is_console_busy() || self.is_opening_port() {
+            return;
+        }
+        let line = match self
+            .console_line()
+            .and_then(|line| self.port_handle(PortField::Console).map(|_| line))
+        {
+            Ok(line) => line,
+            Err(error) => return self.failed(error),
+        };
+        self.session.plan_reboot(line);
+    }
+
+    /// Confirm the reboot, and run it.
+    ///
+    /// This is the only place a `ConfirmedReboot` is minted. It runs over the line
+    /// the plan was made for. The session ends at the bootloader's prompt, and the
+    /// board waits there for the next action.
+    pub fn reboot_linux(&mut self, _now: f64) {
+        let Some((line, confirmed)) = self.session.confirm_reboot() else {
+            return;
+        };
+        let port = match self.planned_port(PortField::Console, line.port.clone()) {
+            Ok(port) => port,
+            Err(error) => return self.failed(error),
+        };
+        let baud = line.baud;
+
+        self.open_port(
+            port,
+            baud,
+            PendingSerial::Console {
+                line,
+                task: ConsoleTask::RebootLinux(confirmed),
+            },
+        );
     }
 
     /// Confirm the boot override, and run it.

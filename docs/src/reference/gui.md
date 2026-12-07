@@ -693,6 +693,20 @@ countdown appears, as `--interrupt-at countdown` does, for a loader that hangs o
 `ctrl-c,z,h`. They answer the countdown and never a boot menu, and a digit or Enter is refused.
 Blank means Ctrl-C alone.
 
+#### From Linux
+
+*Reboot to the prompt...* reaches the bootloader of a board that has booted Linux, with no login,
+as [`uboot --from-linux sysrq`](cli/serial.md#rebooting-a-running-linux) does. It sends a BREAK and
+SysRq `s`, a BREAK and `u`, and a BREAK and `b`. Each key waits for the kernel's answer to the one
+before. It then stops the bootloader with the interrupt rows above, and the job ends at the prompt.
+
+The reboot stops every program on the board without warning. So a panel describes it before the
+port opens, and *Reboot it* is a plain yes, as *Boot from...* asks. Nothing is sent until you
+agree.
+
+The board then waits at its prompt. Every other button starts there, and sends it no SysRq. A
+kernel that prints nothing for `s` gets nothing more, and the report says so.
+
 #### Gadgets
 
 *Start the rockusb gadget* and *Start the mass-storage gadget* complete the RAM-boot that a

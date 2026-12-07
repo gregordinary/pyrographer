@@ -2495,6 +2495,118 @@ fn a_boot_override_that_is_dismissed_mints_nothing() {
     assert!(session.confirm_boot().is_none());
 }
 
+/// What the host sends for one SysRq key: a BREAK, the pause after it, and the key.
+fn a_sysrq_key(key: u8) -> Vec<SerialStep> {
+    vec![
+        SerialStep::Break(pyrographer_core::terminal::BREAK_HOLD),
+        SerialStep::Timeout,
+        SerialStep::ExpectTx(vec![key]),
+    ]
+}
+
+/// A reboot of the board's Linux through the whole gate, and the bytes it puts on
+/// the wire.
+///
+/// The plan needs nothing from the board, so it is on screen before any port opens.
+/// A plain yes mints the consent and hands back the line the plan was made for. The
+/// session sends `s`, `u` and `b`, each after its own BREAK and only after the
+/// kernel answered the key before, then stops the bootloader and ends at its
+/// prompt. The scripted serial asserts every byte, so nothing follows the prompt.
+#[test]
+fn a_linux_reboot_is_agreed_to_before_the_port_opens_and_ends_at_the_prompt() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    assert!(
+        session.confirm_reboot().is_none(),
+        "there is no reboot to say yes to"
+    );
+
+    session.plan_reboot(a_console_line());
+    assert!(
+        session.console.is_active(),
+        "a reboot waiting holds the section open"
+    );
+    assert!(session.console.job.is_none(), "and nothing has run");
+
+    let (line, confirmed) = session.confirm_reboot().expect("a plain yes");
+    assert_eq!(
+        line,
+        a_console_line(),
+        "the reboot runs over the line it was planned for"
+    );
+    assert!(session.console.reboot.is_none(), "the plan is spent");
+
+    let mut steps = a_sysrq_key(b's');
+    steps.push(SerialStep::Rx(
+        b"[ 812.40] sysrq: Emergency Sync\r\n[ 812.52] Emergency Sync complete\r\n".to_vec(),
+    ));
+    steps.extend(a_sysrq_key(b'u'));
+    steps.push(SerialStep::Rx(
+        b"[ 813.10] sysrq: Emergency Remount R/O\r\n[ 813.31] Emergency Remount complete\r\n"
+            .to_vec(),
+    ));
+    steps.extend(a_sysrq_key(b'b'));
+    steps.push(SerialStep::Rx(b"[ 813.90] sysrq: Resetting\r\n".to_vec()));
+    steps.extend([
+        SerialStep::ExpectTx(INTERRUPT.to_vec()),
+        SerialStep::Rx(b"\r\nU-Boot 2026.10\r\nHit any key to stop autoboot:  2 ".to_vec()),
+        SerialStep::ExpectTx(INTERRUPT.to_vec()),
+        SerialStep::Rx(b"\r\n=> ".to_vec()),
+    ]);
+    run_console(&mut session, steps, ConsoleTask::RebootLinux(confirmed));
+
+    let Some(Ok(Report::Console(ConsoleReport::Rebooted(rebooted)))) = &session.last else {
+        panic!("the reboot reports what the kernel answered");
+    };
+    assert_eq!(
+        rebooted.describe(),
+        "The kernel synced its disks. The kernel remounted its disks read-only. It is \
+         resetting the board."
+    );
+    assert!(
+        session.console.transcript.contains("Resetting"),
+        "{}",
+        session.console.transcript
+    );
+}
+
+/// A reboot nobody agreed to mints nothing, and a dismissed one leaves nothing
+/// behind.
+#[test]
+fn a_linux_reboot_that_is_dismissed_mints_nothing() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    session.plan_reboot(a_console_line());
+    session.dismiss_reboot();
+    assert!(session.console.reboot.is_none());
+    assert!(!session.console.is_active());
+    assert!(session.confirm_reboot().is_none());
+}
+
+/// A kernel that prints nothing for `s` gets nothing more, and the session says
+/// so. The `s` alone, with no Enter, is the most that reaches a shell.
+#[test]
+fn a_linux_reboot_the_kernel_does_not_answer_stops_after_one_key() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    session.plan_reboot(a_console_line());
+    let (_, confirmed) = session.confirm_reboot().expect("a plain yes");
+
+    let mut steps = a_sysrq_key(b's');
+    steps.extend([
+        SerialStep::Rx(b"s".to_vec()),
+        SerialStep::Timeout,
+        SerialStep::Timeout,
+        SerialStep::Timeout,
+    ]);
+    run_console(&mut session, steps, ConsoleTask::RebootLinux(confirmed));
+
+    assert!(
+        matches!(
+            &session.last,
+            Some(Err(Error::SysrqUnanswered { key: 's', .. }))
+        ),
+        "no answer to the first key is an error that names it"
+    );
+}
+
 /// A gadget that keeps the console is a successful start.
 ///
 /// The signal is the wait for a prompt running out, because a running gadget never
