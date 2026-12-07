@@ -1865,6 +1865,13 @@ fn disk_label(disk: &BlockDevice, ui: &mut egui::Ui) {
     if let Some(model) = &disk.model {
         ui.weak(model);
     }
+    if let Some(serial) = &disk.serial {
+        ui.weak(format!("serial {serial}")).explain(
+            "The serial number of what the kernel reaches: the card's own on a host's SD \
+             controller, the reader's on USB. The open lists the disk again and refuses it if \
+             this has changed.",
+        );
+    }
     if let Some((card, area)) = disk.emmc_area() {
         ui.weak(format!("{area} of {card}"));
     }
@@ -1921,12 +1928,19 @@ fn device_line(device: &Chosen) -> String {
             state::usb_coordinate(device),
             device.mode.name()
         ),
-        Chosen::Block(disk) => format!(
-            "{}  {}  ({})",
-            disk.node,
-            human_bytes(disk.bytes),
-            disk.bus.name()
-        ),
+        Chosen::Block(disk) => {
+            let serial = disk
+                .serial
+                .as_deref()
+                .map(|serial| format!("  serial {serial}"))
+                .unwrap_or_default();
+            format!(
+                "{}  {}  ({}){serial}",
+                disk.node,
+                human_bytes(disk.bytes),
+                disk.bus.name()
+            )
+        }
         Chosen::Ecnt(port) => format!("ecnt@{port}  (the vendor flash behind the stock loader)"),
     }
 }
@@ -8705,6 +8719,7 @@ mod tests {
             read_only: false,
             bus: pyrographer_core::block::Bus::Usb,
             model: Some("Generic  SD/MMC".to_string()),
+            serial: Some("000000001532".to_string()),
             mounts: Vec::new(),
             carries_running_system: false,
         }
@@ -10651,6 +10666,24 @@ mod tests {
              erase to drive.",
         );
         app
+    }
+
+    /// A disk in the slot, and a disk on a plan's destination line, carry the
+    /// serial the open compares again, so two cards alike can be told apart.
+    #[test]
+    fn a_disk_is_named_with_its_serial_in_the_slot_and_on_the_plan() {
+        let mut app = a_disk_verb_surface();
+        let words = words_on(&mut app, Tab::Flash);
+        assert!(words.contains("serial 000000001532"), "{words}");
+
+        let line = device_line(&Chosen::Block(a_disk("/dev/sdb", 32 << 30)));
+        assert!(
+            line.starts_with("/dev/sdb") && line.ends_with("(usb)  serial 000000001532"),
+            "{line}"
+        );
+        let mut no_serial = a_disk("/dev/loop0", 1 << 20);
+        no_serial.serial = None;
+        assert!(!device_line(&Chosen::Block(no_serial)).contains("serial"));
     }
 
     /// Every control a person can reach has something to announce.

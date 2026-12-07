@@ -1957,10 +1957,24 @@ impl Chosen {
                 "{:04x}:{:04x} on bus {} address {}",
                 device.vendor_id, device.product_id, device.bus_id, device.device_address
             ),
-            Chosen::Block(device) => match &device.model {
-                Some(model) => format!("{} ({model})", device.node),
-                None => device.node.clone(),
-            },
+            Chosen::Block(device) => {
+                let about: Vec<String> = device
+                    .model
+                    .iter()
+                    .cloned()
+                    .chain(
+                        device
+                            .serial
+                            .iter()
+                            .map(|serial| format!("serial {serial}")),
+                    )
+                    .collect();
+                if about.is_empty() {
+                    device.node.clone()
+                } else {
+                    format!("{} ({})", device.node, about.join(", "))
+                }
+            }
             Chosen::Ecnt(port) => format!("the stock loader's vendor flash on {port}"),
         }
     }
@@ -5519,6 +5533,11 @@ impl Chosen {
                     human_bytes(device.bytes),
                     device.bus.name(),
                 );
+                // What the open compares again, so two identical cards can be
+                // told apart where the kernel reaches the card itself.
+                if let Some(serial) = &device.serial {
+                    out.push_str(&format!("Serial:       {serial}\n"));
+                }
                 // Said before anything runs, because it is the difference
                 // between this target and every other one: somebody else is
                 // using it. The open is what refuses; this is what explains the
@@ -7175,13 +7194,24 @@ mod tests {
     }
 
     /// The heading a command prints for a block device names what decides whether
-    /// it is the right one. That is its name, its size, and the bus it is on.
+    /// it is the right one. That is its name, its size, the bus it is on, and the
+    /// serial number the open compares again.
     #[test]
     fn the_heading_for_a_block_device_names_it_and_its_size() {
         let described = Chosen::Block(a_card()).describe();
         assert!(described.contains("/dev/sdb"), "{described}");
         assert!(described.contains("29.72 GiB"), "{described}");
         assert!(described.contains("usb"), "{described}");
+        assert!(
+            described.contains("Serial:       000000001532"),
+            "{described}"
+        );
+        let mut loop_device = a_card();
+        loop_device.serial = None;
+        assert!(
+            !Chosen::Block(loop_device).describe().contains("Serial"),
+            "a device with no serial prints no line for one"
+        );
         assert!(
             !described.contains("Mounted"),
             "nothing is mounted on it: {described}"
@@ -7409,8 +7439,11 @@ mod tests {
 
         let rendered = render_clone_plan(&a_chosen_board(), &Chosen::Block(a_card()), &plan);
         assert!(
-            rendered.contains("This will overwrite the whole of /dev/sdb (Generic Storage Device)"),
-            "which device dies: {rendered}"
+            rendered.contains(
+                "This will overwrite the whole of /dev/sdb (Generic Storage Device, serial \
+                 000000001532)"
+            ),
+            "which device dies, with what tells it from another card like it: {rendered}"
         );
         assert!(
             rendered.contains("source       2207:350e on bus 003 address 12"),
@@ -7481,6 +7514,7 @@ mod tests {
             read_only: false,
             bus: pyrographer_core::block::Bus::Usb,
             model: Some("Generic Storage Device".to_string()),
+            serial: Some("000000001532".to_string()),
             mounts: Vec::new(),
             carries_running_system: false,
         }

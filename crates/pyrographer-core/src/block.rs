@@ -74,6 +74,17 @@ pub struct BlockDevice {
     pub bus: Bus,
     /// Vendor and model, where the device carries them.
     pub model: Option<String>,
+    /// The serial number of the hardware the kernel reaches for this disk, where it
+    /// carries one.
+    ///
+    /// For an SD card or an eMMC on a host's own controller, it is the card's own,
+    /// from its CID. For an NVMe disk it is the controller's. For a disk on USB it
+    /// is the USB device's. A USB card reader's serial is the reader's, so two
+    /// cards swapped in one reader share it. A loop device has none.
+    ///
+    /// It lets [`open`] tell two otherwise identical cards apart where the kernel
+    /// reaches the card itself.
+    pub serial: Option<String>,
     /// The mount point of each of this device's partitions that is mounted.
     pub mounts: Vec<String>,
     /// Whether this device is one the running system rests on, transitively.
@@ -740,6 +751,7 @@ mod linux {
                 read_only: attr_u64(&base, "ro").is_some_and(|v| v != 0),
                 bus: bus_of(&base),
                 model: model_of(&base),
+                serial: serial_of(&base),
                 mounts: mounts_of(&base, &mounts),
                 // Not "is this one of the system's disks" but "does this rest
                 // on one", which catches every layer of the stack: the LVM
@@ -793,15 +805,40 @@ mod linux {
         }
     }
 
-    /// Vendor and model, where the device carries them.
+    /// Vendor and model, where the device carries them, as text safe to print.
     fn model_of(base: &Path) -> Option<String> {
         let device = base.join("device");
         let vendor = attr(&device, "vendor").unwrap_or_default();
         let model = attr(&device, "model")
             .or_else(|| attr(&device, "name"))
             .unwrap_or_default();
-        let joined = format!("{vendor} {model}").trim().to_string();
-        (!joined.is_empty()).then_some(joined)
+        sysfs::printable(&format!("{vendor} {model}"))
+    }
+
+    /// The serial number of the hardware the kernel reaches for this disk, as text
+    /// safe to print.
+    ///
+    /// The kernel puts it in `device/serial` for an MMC or SD card, from the card's
+    /// CID, and for an NVMe controller. **\[DOC\]** `drivers/mmc/core/mmc.c`,
+    /// `drivers/mmc/core/sd.c` and `drivers/nvme/host/sysfs.c`, Linux v6.12. A disk
+    /// on USB has a SCSI device there, which carries none, so the USB device the
+    /// disk is reached through answers instead. It is the nearest directory above
+    /// the disk in the sysfs tree that carries `idVendor`, and its `serial` is the
+    /// device's serial string. A device that presents no serial string has no such
+    /// file. **\[DOC\]** `drivers/usb/core/sysfs.c`. Each of the three is readable
+    /// by anybody, so the listing needs no privilege.
+    fn serial_of(base: &Path) -> Option<String> {
+        if let Some(serial) = attr(&base.join("device"), "serial")
+            .as_deref()
+            .and_then(sysfs::printable)
+        {
+            return Some(serial);
+        }
+        let real = std::fs::canonicalize(base).ok()?;
+        let usb = real
+            .ancestors()
+            .find(|dir| dir.join("idVendor").is_file())?;
+        attr(usb, "serial").as_deref().and_then(sysfs::printable)
     }
 
     /// List the disk at this node again, and refuse it unless it is the one that
@@ -821,10 +858,11 @@ mod linux {
     /// comes from the kernel and not the caller.
     ///
     /// The comparison covers what the kernel can say about a device without
-    /// opening it: capacity, geometry, bus, model and removability. Two identical
-    /// cards swapped for each other would pass it. It exists to catch a plan
-    /// whose capacity, sector size and mounts belong to a device that is no longer
-    /// there.
+    /// opening it: capacity, geometry, bus, model, serial and removability. Two
+    /// identical cards swapped for each other in one USB reader would pass it,
+    /// because the serial there is the reader's. On a host's own SD controller the
+    /// serial is the card's, and a swap is caught. It exists to catch a plan whose
+    /// capacity, sector size and mounts belong to a device that is no longer there.
     ///
     /// The exclusive open is what ties a plan to this device. It is held from
     /// before the plan is made until after the write, so the device cannot be
@@ -839,24 +877,28 @@ mod linux {
                 picked.node
             )));
         };
-        if found.bytes != picked.bytes
-            || found.logical_block != picked.logical_block
-            || found.physical_block != picked.physical_block
-            || found.bus != picked.bus
-            || found.model != picked.model
-            || found.removable != picked.removable
-        {
+        if let Some(changed) = sysfs::changed(&listed_facts(picked), &listed_facts(&found)) {
             return Err(Error::InvalidRequest(format!(
-                "`{}` is not the device that was listed under that name. It now reports {} on \
-                 {}, and the listing said {} on {}. List the disks again and pick it again",
+                "`{}` is not the device that was listed under that name. {changed} List the \
+                 disks again and pick it again",
                 picked.node,
-                found.bytes,
-                found.bus.name(),
-                picked.bytes,
-                picked.bus.name(),
             )));
         }
         Ok(found)
+    }
+
+    /// What [`still_the_same_device`] compares, in the words a refusal uses.
+    fn listed_facts(device: &BlockDevice) -> Vec<(&'static str, String)> {
+        let or_none = |value: &Option<String>| value.clone().unwrap_or_else(|| "none".into());
+        vec![
+            ("capacity", format!("{} bytes", device.bytes)),
+            ("logical sector size", device.logical_block.to_string()),
+            ("physical sector size", device.physical_block.to_string()),
+            ("bus", device.bus.name().to_string()),
+            ("model", or_none(&device.model)),
+            ("serial number", or_none(&device.serial)),
+            ("removable bit", device.removable.to_string()),
+        ]
     }
 
     /// Open a block device for exclusive, uncached use, for a named `access`.
@@ -865,11 +907,12 @@ mod linux {
     ///
     /// 1. **A device that is not the one the caller described.** `device` is a
     ///    description the caller holds, and every field of it is `pub`. The device
-    ///    is therefore listed again and compared on capacity, geometry, bus, model
-    ///    and removability. The later refusals then judge what the kernel reports
-    ///    at the open, not data the caller supplied. Two identical cards swapped
-    ///    for each other pass this check. It catches a plan whose capacity, sector
-    ///    size and mounts belong to a device that is no longer there.
+    ///    is therefore listed again and compared on capacity, geometry, bus, model,
+    ///    serial and removability. The later refusals then judge what the kernel
+    ///    reports at the open, not data the caller supplied. Two identical cards
+    ///    swapped in one USB reader pass this check, because the serial there is
+    ///    the reader's. It catches a plan whose capacity, sector size and mounts
+    ///    belong to a device that is no longer there.
     /// 2. **The disks the running system rests on**, transitively and with no
     ///    override. This refusal applies to a write only, because a read carries
     ///    no such danger. Unlike the wrong-loader gate, it cannot wait for an
@@ -1042,6 +1085,7 @@ mod linux {
             read_only: false,
             bus: Bus::Unknown,
             model: Some("a file standing in for a device".to_string()),
+            serial: None,
             mounts: Vec::new(),
             carries_running_system: false,
         };
@@ -1087,6 +1131,74 @@ mod linux {
                  would prove nothing. This backend does not write to such a device"
             )),
             _ => Error::Io(format!("cannot open `{name}`: {e}")),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A scratch directory standing in for `/sys`, removed when dropped.
+        struct FakeSys(PathBuf);
+
+        impl FakeSys {
+            fn new(what: &str) -> Self {
+                let root = std::env::temp_dir()
+                    .join(format!("pyrographer-sysfs-{what}-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&root);
+                std::fs::create_dir_all(&root).expect("a scratch directory");
+                FakeSys(root)
+            }
+
+            /// Write `text` to `path` under the root, making its directories.
+            fn file(&self, path: &str, text: &str) {
+                let path = self.0.join(path);
+                std::fs::create_dir_all(path.parent().expect("a parent")).expect("directories");
+                std::fs::write(path, text).expect("a file");
+            }
+
+            /// `/sys/block/<name>`, a link to the disk's place in the device tree,
+            /// as the kernel makes it.
+            fn block(&self, name: &str, real: &str) -> PathBuf {
+                std::fs::create_dir_all(self.0.join(real)).expect("the disk's directory");
+                std::fs::create_dir_all(self.0.join("block")).expect("the block directory");
+                let link = self.0.join("block").join(name);
+                std::os::unix::fs::symlink(self.0.join(real), &link).expect("a link");
+                link
+            }
+        }
+
+        impl Drop for FakeSys {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// An SD card on a host's own controller answers with its own serial, from
+        /// `device/serial`. A disk on USB answers with the USB device's, found by
+        /// walking up to the directory that carries `idVendor`, past the interface
+        /// and the SCSI layers that carry none. A loop device has none.
+        #[test]
+        fn the_serial_is_the_cards_own_or_the_usb_devices() {
+            let sys = FakeSys::new("serial");
+
+            let card = "devices/platform/mmc0/mmc_host/mmc0/mmc0:aaaa";
+            sys.file(&format!("{card}/serial"), "0x1a2b3c4d\n");
+            let disk = sys.block("mmcblk0", &format!("{card}/block/mmcblk0"));
+            std::os::unix::fs::symlink(sys.0.join(card), disk.join("device")).expect("device");
+            assert_eq!(serial_of(&disk).as_deref(), Some("0x1a2b3c4d"));
+
+            let usb = "devices/pci0000:00/usb2/2-1";
+            sys.file(&format!("{usb}/idVendor"), "0bda\n");
+            sys.file(&format!("{usb}/serial"), "000000001532\n");
+            let scsi = format!("{usb}/2-1:1.0/host3/target3:0:0/3:0:0:0");
+            sys.file(&format!("{scsi}/model"), "SD/MMC\n");
+            let disk = sys.block("sdb", &format!("{scsi}/block/sdb"));
+            std::os::unix::fs::symlink(sys.0.join(&scsi), disk.join("device")).expect("device");
+            assert_eq!(serial_of(&disk).as_deref(), Some("000000001532"));
+
+            let disk = sys.block("loop0", "devices/virtual/block/loop0");
+            assert_eq!(serial_of(&disk), None);
         }
     }
 }
@@ -1262,6 +1374,7 @@ mod tests {
             read_only: false,
             bus: Bus::Virtual,
             model: None,
+            serial: None,
             mounts: Vec::new(),
             carries_running_system: false,
         }

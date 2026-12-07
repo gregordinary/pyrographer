@@ -111,6 +111,42 @@ pub fn mmc_bus(card_type: Option<&str>) -> Bus {
     }
 }
 
+/// Text a device supplied, as text safe to print, or `None` when nothing is left.
+///
+/// A USB device's serial string and a SCSI device's model come from the device's
+/// own descriptors, so a device can put any character in them. A control character
+/// printed to a terminal can move its cursor or change what it shows. Each one is
+/// replaced by `U+FFFD`, as [`Label`](crate::codec::contents::Label) does for a
+/// header's name. Surrounding whitespace is trimmed first.
+pub fn printable(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| {
+        text.chars()
+            .map(|c| {
+                if c.is_control() {
+                    char::REPLACEMENT_CHARACTER
+                } else {
+                    c
+                }
+            })
+            .collect()
+    })
+}
+
+/// The first fact that differs between a device as it was listed and as it is
+/// listed now, as a sentence. `None` when every one agrees.
+///
+/// Each fact is a name and a value, in the same order on both sides.
+pub fn changed(listed: &[(&str, String)], now: &[(&str, String)]) -> Option<String> {
+    listed
+        .iter()
+        .zip(now)
+        .find(|((_, before), (_, after))| before != after)
+        .map(|((name, before), (_, after))| {
+            format!("Its {name} is now {after}, and the listing said {before}.")
+        })
+}
+
 /// The unit `/sys/block/<disk>/size` counts in, which is always 512 bytes,
 /// whatever the device's logical block size.
 ///
@@ -426,6 +462,40 @@ pub fn disks_with_mounts<T: Topology + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A serial or a model is printed as the device gave it, less what could
+    /// drive a terminal, and a blank one is no serial at all.
+    #[test]
+    fn device_text_is_printable_and_a_blank_one_is_none() {
+        assert_eq!(printable("0x1a2b3c4d\n").as_deref(), Some("0x1a2b3c4d"));
+        assert_eq!(
+            printable("SN\x1b[2J01").as_deref(),
+            Some("SN\u{fffd}[2J01"),
+            "an escape cannot clear the screen it is printed on"
+        );
+        assert_eq!(printable("   "), None);
+        assert_eq!(printable(""), None);
+    }
+
+    /// The refusal names the one fact that changed, before and after.
+    #[test]
+    fn the_first_changed_fact_is_named_with_both_values() {
+        let listed = [
+            ("capacity", "31914983424 bytes".to_string()),
+            ("serial number", "0x1a2b3c4d".to_string()),
+        ];
+        let same = listed.clone();
+        assert_eq!(changed(&listed, &same), None);
+
+        let swapped = [
+            ("capacity", "31914983424 bytes".to_string()),
+            ("serial number", "0x5e6f7081".to_string()),
+        ];
+        assert_eq!(
+            changed(&listed, &swapped).as_deref(),
+            Some("Its serial number is now 0x5e6f7081, and the listing said 0x1a2b3c4d.")
+        );
+    }
 
     /// A topology a test describes: `slaves` maps a device to what it is built
     /// on, `partitions` maps a partition to its disk.
