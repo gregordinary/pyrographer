@@ -72,6 +72,26 @@ Note: 12.00 GiB read back as constant 0x00 or 0xff, across 2 regions, consistent
 Both messages go to standard error. A silent read failure that returns `0x00` or `0xff` looks the
 same as blank flash, so it produces the note and not the warning.
 
+### Reading a dump twice
+
+A read can come back wrong in a different way each time, with every read reporting success. A
+marginal cable or hub can do this, and so can a worn NAND block whose error correction succeeds on
+some reads and not others. The bytes are not one repeated value, so the fill check does not see
+them. To find such errors, read the same range again with [`verify`](#verifying-flash-against-an-image)
+against the dump:
+
+```sh
+pyrographer dump 0 2048 backup.img
+pyrographer verify 0 backup.img
+```
+
+`verify` compares the second read with the first, byte for byte. When they agree, the range read
+the same twice. When they differ, one of the two reads was wrong, and the error names the first
+byte where they part. Find the cause before you rely on the dump, then dump the range again.
+
+Two reads that agree can still both be wrong in the same way. A loader's constant fill is the
+same on every read, so the fill warning still applies.
+
 ## Writing an image to flash
 
 `flash` writes an image to the device, permanently replacing the data in the range it covers. It
