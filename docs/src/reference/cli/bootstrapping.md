@@ -54,7 +54,7 @@ This check is weaker than the [wrong-loader gate](flash.md#the-wrong-loader-gate
 Whoever built the file wrote the claim, so the check catches a wrong file chosen by mistake, and
 not a false claim. It is the only check available, because a maskrom board does not answer `chipver`.
 
-When an upload appears to go wrong, three behaviors matter:
+When an upload appears to go wrong, four behaviors matter:
 
 - **A corrupt upload fails silently.** Measured on an RK3576, the BootROM acknowledges every
   transfer of a bad section. It checks the section's trailing CRC after the last chunk, and
@@ -65,6 +65,9 @@ When an upload appears to go wrong, three behaviors matter:
   maskrom USB device and re-enumerates. An RK3576 takes somewhat over three seconds, and an
   RK3588S takes under one. `db` watches for the board for ten seconds. If the board has not
   reappeared by then, `db` tells you to run `list`, and reports no error.
+- **A U-Boot can come back as a disk.** A U-Boot that starts USB mass storage by itself presents
+  the board's flash as a disk, not a loader. When no loader returns, `db` lists the disks again
+  and names any that appeared during the upload, with the node the block verbs take.
 - **A loader can stop answering.** Seen once on an RK3588S, the loader enumerated and then
   answered nothing until the board was power-cycled. Every command then reports maskrom.
   Power-cycle the board into maskrom and upload again.

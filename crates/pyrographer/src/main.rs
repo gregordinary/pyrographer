@@ -3873,6 +3873,9 @@ fn cmd_db(mut args: pico_args::Arguments) -> Run {
     // from a board that was connected all along -- on a two-board bench, matching by
     // "same bus, different address" alone would find the other board.
     let present_before = verbs::list().unwrap_or_default();
+    // And the disks, which a U-Boot that starts USB mass storage by itself comes
+    // back as instead of a loader. Listing them needs no privilege.
+    let disks_before = blockcli::list().unwrap_or_default();
 
     let mut render = ProgressRenderer::new("Uploading", "Uploaded");
     let cancel = Cancel::new();
@@ -3897,11 +3900,31 @@ fn cmd_db(mut args: pico_args::Arguments) -> Run {
     // `device` was refused above unless it is Rockchip, so matching its vendor
     // is matching Rockchip.
     //
-    println!(
-        "{}",
-        upload_report(await_loader(device, &present_before).as_ref())
-    );
+    let found = await_loader(device, &present_before);
+    // Asked once the wait is over, which is long enough for a gadget to enumerate.
+    let appeared = match &found {
+        Some(_) => Vec::new(),
+        None => new_disks(&disks_before, &blockcli::list().unwrap_or_default()),
+    };
+    println!("{}", upload_report(found.as_ref(), &appeared));
     Ok(())
+}
+
+/// The disks in `after` that were not in `before`, or had no medium there.
+///
+/// A disk is matched by its node, and one with no medium counts as absent: a card
+/// reader's slot is listed whether or not a card is in it.
+fn new_disks(before: &[BlockDevice], after: &[BlockDevice]) -> Vec<BlockDevice> {
+    after
+        .iter()
+        .filter(|disk| disk.bytes > 0)
+        .filter(|disk| {
+            !before
+                .iter()
+                .any(|old| old.node == disk.node && old.bytes > 0)
+        })
+        .cloned()
+        .collect()
 }
 
 /// The default DRAM settle after stage1, in milliseconds.
@@ -5952,7 +5975,7 @@ fn await_loader(before: &DeviceInfo, present_before: &[DeviceInfo]) -> Option<De
 /// and is named so. A device still classified as maskrom is reported with the
 /// reason. Either way, the next command sent to it probes it before trusting it,
 /// as [`DeviceInfo::probe_settles_mode`] describes.
-fn upload_report(found: Option<&DeviceInfo>) -> String {
+fn upload_report(found: Option<&DeviceInfo>, appeared: &[BlockDevice]) -> String {
     match found {
         Some(found) if found.mode == Mode::Loader => format!(
             "Loader uploaded. A Rockchip loader appeared at {}:{}.",
@@ -5966,6 +5989,27 @@ fn upload_report(found: Option<&DeviceInfo>) -> String {
             found.device_address,
             found.mode.name()
         ),
+        None if !appeared.is_empty() => {
+            let disks: Vec<String> = appeared
+                .iter()
+                .map(|disk| {
+                    format!(
+                        "{} ({}, {})",
+                        disk.node,
+                        human_bytes(disk.bytes),
+                        disk.bus.name()
+                    )
+                })
+                .collect();
+            format!(
+                "Loader uploaded. No loader appeared on the bus within ten seconds, and a disk \
+                 did: {}. A U-Boot that starts USB mass storage by itself presents the board's \
+                 flash as a disk. `list --blocks` lists it, and the block verbs take it by its \
+                 node, as in --device {}.",
+                disks.join(", "),
+                appeared[0].node
+            )
+        }
         None => "Loader uploaded. The board did not reappear within ten seconds. Run `list` to \
                  check. A full U-Boot answers on the board's serial port rather than on the \
                  bus, and `console` reads it."
@@ -7260,7 +7304,7 @@ mod tests {
             ..a_device()
         };
         assert_eq!(
-            upload_report(Some(&loader)),
+            upload_report(Some(&loader), &[]),
             "Loader uploaded. A Rockchip loader appeared at 003:15."
         );
 
@@ -7268,13 +7312,49 @@ mod tests {
             mode: Mode::Maskrom,
             ..loader
         };
-        let said = upload_report(Some(&unnamed));
+        let said = upload_report(Some(&unnamed), &[]);
         assert!(said.contains("at 003:15"), "{said}");
         assert!(said.contains("reports it as maskrom"), "{said}");
         assert!(said.contains("no serial string"), "{said}");
         assert!(said.contains("checks that a loader answers"), "{said}");
 
-        assert!(upload_report(None).contains("did not reappear"));
+        assert!(upload_report(None, &[]).contains("did not reappear"));
+    }
+
+    /// A U-Boot that starts mass storage by itself comes back as a disk, not a
+    /// loader. The disk that appeared is named, with the node the block verbs take.
+    #[test]
+    fn the_upload_report_names_a_disk_that_appeared_instead() {
+        let mut empty_slot = a_card();
+        empty_slot.node = "/dev/sdc".to_string();
+        empty_slot.bytes = 0;
+        let before = [empty_slot.clone()];
+
+        let mut gadget = a_card();
+        gadget.node = "/dev/sdd".to_string();
+        let mut card = empty_slot.clone();
+        card.bytes = a_card().bytes;
+        let after = [card, gadget.clone()];
+
+        let appeared = new_disks(&before, &after);
+        let nodes: Vec<&str> = appeared.iter().map(|disk| disk.node.as_str()).collect();
+        assert_eq!(
+            nodes,
+            ["/dev/sdc", "/dev/sdd"],
+            "a slot that gained a medium and a disk that was not there"
+        );
+        assert!(
+            new_disks(&after, &after).is_empty(),
+            "nothing new is nothing new"
+        );
+
+        let said = upload_report(None, &[gadget]);
+        assert!(
+            said.contains("a disk did: /dev/sdd (29.72 GiB, usb)"),
+            "{said}"
+        );
+        assert!(said.contains("--device /dev/sdd"), "{said}");
+        assert!(!said.contains("did not reappear"), "{said}");
     }
 
     /// The flags are taken out of the command line before the positional
