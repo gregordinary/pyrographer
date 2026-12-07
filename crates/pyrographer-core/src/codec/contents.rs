@@ -38,6 +38,7 @@
 //! | FIT image | 0 | `D0 0D FE ED`, and an `/images` node | As [`fit`] reads it |
 //! | Devicetree blob | 0 | `D0 0D FE ED` | **\[DOC\]** the Devicetree Specification |
 //! | U-Boot legacy image | 0 | `27 05 19 56`, its header's CRC-32 at 4 | As [`uimage`] reads it |
+//! | U-Boot environment | 0 | A CRC-32 that holds at a size, then `name=value` strings | As [`uboot_env`] reads it |
 //! | UF2 | 0 | `UF2` and a line feed, with magics at 4 and 508 | As [`uf2`] reads it |
 //! | ESP-IDF application image | 0 | `E9`, then `0xABCD5432` little-endian at 32 | **\[DOC\]** ESP-IDF's `esp_app_format.h` and `esp_app_desc.h` |
 //! | NXP Secure Binary 2 | 20 | `STMP`, version 2 at 24, `sgtl` at 52 | **\[COMMUNITY\]** lpc55-host |
@@ -70,6 +71,12 @@
 //! reported, and so is a U-Boot legacy image's header CRC. An Amlogic eMMC info
 //! sector has no magic number, so its checksum is part of recognizing it.
 //!
+//! A U-Boot environment has no magic number either. It is recognized by its CRC,
+//! at the size the CRC holds at. An environment longer than the bytes read, such
+//! as the BPI-R3's 512 KiB, cannot have its CRC checked. Its text is read instead,
+//! and it is named as text that reads as an environment. That reading comes after
+//! every other format, so it never hides one.
+//!
 //! A name read from a header, such as a U-Boot image's or an ESP-IDF project's, is
 //! a [`Label`]. It is shown as text with its control characters replaced, because
 //! the bytes come from a file or a device.
@@ -79,7 +86,7 @@
 use std::fmt;
 
 use super::rc4::{MASKROM_RC4_KEY, rc4};
-use super::{android_image, fat, fit, idb, rkfw, uf2, uimage};
+use super::{android_image, fat, fit, idb, rkfw, uboot_env, uf2, uimage};
 
 /// How many bytes from the start of a run [`identify`] reads, at most.
 ///
@@ -194,6 +201,12 @@ pub enum Format {
         /// What the header's CRC-32 says about the header.
         header: Checksum,
     },
+    /// A U-Boot environment, as [`uboot_env`] reads it.
+    UBootEnv {
+        /// The environment, when its CRC holds at a size within the bytes read.
+        /// `None` is text that reads as an environment, its CRC unchecked.
+        env: Option<uboot_env::Environment>,
+    },
     /// A UF2 file, read from its first block.
     Uf2 {
         /// The family the first block names, if it names one.
@@ -301,6 +314,27 @@ impl Format {
                 };
                 format!("a U-Boot legacy image{named}{checksum}")
             }
+            Format::UBootEnv { env: Some(env) } => {
+                let variables = match env.variables {
+                    0 => "no variables".to_string(),
+                    1 => "1 variable".to_string(),
+                    count => format!("{count} variables"),
+                };
+                let copy = match env.layout {
+                    uboot_env::Layout::Single => String::new(),
+                    uboot_env::Layout::Redundant { flag } => {
+                        format!(", one copy of a redundant pair with flag {flag}")
+                    }
+                };
+                let order = if env.big_endian { "big-endian " } else { "" };
+                format!(
+                    "a U-Boot environment of {} holding {variables}{copy} ({order}CRC intact)",
+                    size(env.size as usize)
+                )
+            }
+            Format::UBootEnv { env: None } => "text that reads as a U-Boot environment, whose \
+                 CRC holds at no size within the bytes read"
+                .to_string(),
             Format::Uf2 { family, blocks } => {
                 let count = match blocks {
                     1 => "1 block".to_string(),
@@ -518,11 +552,15 @@ pub fn identify(bytes: &[u8]) -> Contents {
 
 /// The first format whose magic matches, checked from the start of the run
 /// outward.
+///
+/// Text that only reads as a U-Boot environment comes last. Without its CRC it is
+/// the weakest evidence here.
 fn format(bytes: &[u8]) -> Option<Format> {
     at_start(bytes)
         .or_else(|| boot_sector(bytes))
         .or_else(|| superblock_at_1k(bytes))
         .or_else(|| deeper(bytes))
+        .or_else(|| uboot_env::resembles(bytes).then_some(Format::UBootEnv { env: None }))
 }
 
 /// The formats whose magic is the run's first bytes.
@@ -579,6 +617,7 @@ fn at_start(bytes: &[u8]) -> Option<Format> {
         .or_else(|| amlogic_package(bytes))
         .or_else(|| boot_stage(bytes))
         .or_else(|| amlogic_info_sector(bytes))
+        .or_else(|| uboot_env::find(bytes).map(|env| Format::UBootEnv { env: Some(env) }))
     {
         return Some(format);
     }
@@ -928,7 +967,9 @@ fn size(len: usize) -> String {
 mod tests {
     use super::*;
     use crate::codec::sparse;
-    use crate::testing::{allwinner_boot0, esp_app_image, sb21_header, uf2_block, uimage};
+    use crate::testing::{
+        allwinner_boot0, esp_app_image, sb21_header, uboot_env, uf2_block, uimage,
+    };
 
     /// A run of `len` zeros with `magic` written at `at`.
     fn with(len: usize, at: usize, magic: &[u8]) -> Vec<u8> {
@@ -1306,6 +1347,72 @@ mod tests {
             Contents::Format(Format::AmlogicBoot).describe(),
             "holds an Amlogic boot image (@AML)"
         );
+    }
+
+    /// A U-Boot environment is named by the size its CRC holds at, as the start of
+    /// a partition reads. A W1700K's `uenv` is 16 KiB, and a Rockchip board on eMMC
+    /// keeps 32 KiB by default.
+    #[test]
+    fn a_uboot_environment_is_named_by_the_size_its_crc_holds_at() {
+        let variables = &[
+            ("baudrate", "115200"),
+            ("bootdelay", "4"),
+            ("ipaddr", "10.10.10.1"),
+        ];
+        let mut head = uboot_env(variables, 0x4000, None, 0x00, false);
+        head.resize(PROBE_LEN, 0x5a);
+        assert_eq!(
+            identify(&head).describe(),
+            "holds a U-Boot environment of 16 KiB holding 3 variables (CRC intact)"
+        );
+
+        let copy = uboot_env(variables, 0x8000, Some(12), 0xff, true);
+        assert_eq!(
+            identify(&copy).describe(),
+            "holds a U-Boot environment of 32 KiB holding 3 variables, one copy of a \
+             redundant pair with flag 12 (big-endian CRC intact)"
+        );
+
+        let empty = uboot_env(&[], 0x1000, None, 0xff, false);
+        assert_eq!(
+            identify(&empty).describe(),
+            "holds a U-Boot environment of 4 KiB holding no variables (CRC intact)"
+        );
+    }
+
+    /// The BPI-R3 keeps a 512 KiB environment, longer than a plan reads. Its CRC is
+    /// unchecked, and it is named as text. So is a damaged one.
+    #[test]
+    fn an_environment_past_the_bytes_read_is_named_as_text() {
+        let variables = &[("bootcmd", "run boot_default"), ("bootdelay", "0")];
+        let block = uboot_env(variables, 0x8_0000, None, 0x00, false);
+        assert_eq!(
+            named(&block[..PROBE_LEN]),
+            Some(Format::UBootEnv { env: None })
+        );
+        assert_eq!(
+            identify(&block[..PROBE_LEN]).describe(),
+            "holds text that reads as a U-Boot environment, whose CRC holds at no size \
+             within the bytes read"
+        );
+
+        let mut damaged = uboot_env(variables, 0x2000, None, 0xff, false);
+        damaged[0x100] = 0x00;
+        assert_eq!(named(&damaged), Some(Format::UBootEnv { env: None }));
+    }
+
+    /// Erased and zeroed flash stay runs of one byte, and are not environments.
+    #[test]
+    fn a_run_of_one_byte_is_not_an_environment() {
+        for byte in [0x00, 0xff] {
+            assert_eq!(
+                identify(&vec![byte; PROBE_LEN]),
+                Contents::Uniform {
+                    byte,
+                    len: PROBE_LEN
+                }
+            );
+        }
     }
 
     #[test]

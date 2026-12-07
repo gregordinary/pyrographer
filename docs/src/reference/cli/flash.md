@@ -155,8 +155,11 @@ reads the first 68 KiB of each partition the range lands in, and names the forma
 number it finds there. It recognizes the common filesystems, boot images, bootloaders, compressed
 streams and archives. It names a U-Boot legacy image and says whether its header's checksum holds,
 and names an ESP-IDF application's chip, project and version. A recognized format is still a
-reading of a few bytes,
-so check it against what you expect the partition to hold.
+reading of a few bytes, so check it against what you expect the partition to hold.
+
+A U-Boot environment has no magic number, so the plan names it by the size its CRC holds at
+within the 68 KiB read. A longer environment, such as the BPI-R3's 512 KiB, is named as text that
+reads as one, with its CRC unchecked.
 
 Most raw images carry no magic number, so `holds data in no format pyrographer recognizes` is a
 common answer and not a sign of damage. A partition whose first 68 KiB repeat one byte names the

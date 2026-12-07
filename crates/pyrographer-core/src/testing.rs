@@ -695,6 +695,42 @@ pub fn uimage(name: &str, data: &[u8]) -> Vec<u8> {
     image
 }
 
+/// A U-Boot environment block of `size` bytes holding `variables`, laid out as
+/// `mkenvimage` lays one out.
+///
+/// A `flag` makes it one copy of a redundant pair. `pad` fills the block past the
+/// variables, and the CRC is stored big-endian when `big_endian` is set.
+pub fn uboot_env(
+    variables: &[(&str, &str)],
+    size: usize,
+    flag: Option<u8>,
+    pad: u8,
+    big_endian: bool,
+) -> Vec<u8> {
+    use crate::codec::crc::crc32;
+    let header = if flag.is_some() { 5 } else { 4 };
+    let mut block = vec![pad; size];
+    let mut at = header;
+    for (name, value) in variables {
+        let text = format!("{name}={value}");
+        block[at..at + text.len()].copy_from_slice(text.as_bytes());
+        block[at + text.len()] = 0;
+        at += text.len() + 1;
+    }
+    block[at] = 0;
+    if let Some(flag) = flag {
+        block[4] = flag;
+    }
+    let crc = crc32(&block[header..]);
+    let stored = if big_endian {
+        crc.to_be_bytes()
+    } else {
+        crc.to_le_bytes()
+    };
+    block[..4].copy_from_slice(&stored);
+    block
+}
+
 /// A FAT directory entry for the 8.3 name `name`, with `attributes`.
 pub fn fat_entry(name: &[u8; 11], attributes: u8) -> [u8; 32] {
     let mut entry = [0u8; 32];

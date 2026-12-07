@@ -41,6 +41,8 @@
 //! drive. It is a list of blocks, each naming the flash address it goes to.
 //! [`contents`] names one by its first block. [`uimage`] is the header U-Boot's
 //! legacy image carries, with a CRC-32 of itself and one of its data.
+//! [`uboot_env`] is the block U-Boot saves its variables in, found by the size its
+//! CRC-32 holds at.
 //!
 //! # Bootstrap
 //!
@@ -154,6 +156,7 @@ pub mod sha256;
 pub mod sparse;
 pub mod splhdr;
 pub mod tftp;
+pub mod uboot_env;
 pub mod uboot_reply;
 pub mod uf2;
 pub mod uimage;
