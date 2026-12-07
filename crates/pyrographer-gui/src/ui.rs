@@ -4882,8 +4882,11 @@ fn console_section(app: &mut App, ui: &mut egui::Ui) {
             "Failed",
             "Prompt",
             "Quiet reads",
+            "Interrupt at",
+            "Interrupt keys",
             "Gadget device",
             "Boot order",
+            "Capture RAM",
             "Command",
         ],
     );
@@ -5021,9 +5024,10 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
     prose(
         ui,
         "Every action here first interrupts the autoboot with Ctrl-C, and sends nothing else \
-         until the prompt appears. Ctrl-C stops a countdown and closes a boot menu without running \
-         an entry. On a board already at a prompt, it only produces another prompt. Each command \
-         is typed and its echo checked before Enter is pressed.",
+         until the prompt appears, unless the interrupt keys name others. Ctrl-C stops a \
+         countdown and closes a boot menu without running an entry. On a board already at a \
+         prompt, it only produces another prompt. Each command is typed and its echo checked \
+         before Enter is pressed.",
     );
 
     column
@@ -5066,6 +5070,21 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
              its autoboot countdown or a boot menu, for a loader that hangs on a key pressed \
              during its boot. A line silent from the start gets one Ctrl-C, for a board already \
              at its prompt.",
+        );
+    column
+        .field(ui, "Interrupt keys", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.console.interrupt_keys)
+                    .hint_text("ctrl-c")
+                    .desired_width(FIELD_WIDTH),
+            )
+        })
+        .explain(
+            "The keys that stop the countdown, in order and separated by commas: ctrl-c, esc, \
+             space, or letters, as in ctrl-c,z,h for a board that asks for them. They answer the \
+             countdown and never a boot menu, which gets Ctrl-C alone, because a menu runs the \
+             entry a letter labels. A digit and Enter are refused for the same reason. Blank \
+             means Ctrl-C alone.",
         );
 
     let has_port = !app.console.port.trim().is_empty();
@@ -9554,6 +9573,7 @@ mod tests {
                 prompt: "=> ".to_string(),
                 reads: 30,
                 interrupt_at: InterruptAt::Start,
+                interrupt_keys: Default::default(),
             },
         });
 
@@ -9654,6 +9674,36 @@ mod tests {
             words.contains("type the serial port: /dev/ttyUSB0"),
             "and the act that confirms it: {words}"
         );
+    }
+
+    /// Interrupt keys that do not read are refused in core's words before a port
+    /// opens, and a blank field means Ctrl-C alone.
+    ///
+    /// A digit would run a boot-menu entry, so the refusal has to come before
+    /// anything reaches the line.
+    #[test]
+    fn interrupt_keys_that_do_not_read_are_refused_before_a_port_opens() {
+        let mut app = an_app();
+        app.console.port = "/dev/pyrographer-no-such-port".to_string();
+        app.console.interrupt_keys = "ctrl-c,1".to_string();
+
+        app.start_gadget(Gadget::Ums, 0.0);
+        assert!(
+            !app.is_console_busy(),
+            "nothing is opened for keys that do not read"
+        );
+        let Some(Err(Error::InvalidRequest(message))) = &app.session.last else {
+            panic!("a digit was taken as a key");
+        };
+        assert!(message.contains("digit"), "core says why: {message}");
+
+        app.console.interrupt_keys = "  ".to_string();
+        let line = app.console_line_for_test().expect("blank keys read");
+        assert!(line.interrupt_keys.is_ctrl_c(), "blank is Ctrl-C alone");
+
+        app.console.interrupt_keys = "ctrl-c,z,h".to_string();
+        let line = app.console_line_for_test().expect("named keys read");
+        assert_eq!(line.interrupt_keys.bytes(), &[0x03, b'z', b'h']);
     }
 
     /// A serial job reaches its line through a task, and a failed open is reported
@@ -11392,6 +11442,7 @@ mod tests {
                 prompt: "=> ".to_string(),
                 reads: 30,
                 interrupt_at: InterruptAt::Start,
+                interrupt_keys: Default::default(),
             },
         });
 
@@ -11524,6 +11575,8 @@ mod tests {
                     "Failed",
                     "Prompt",
                     "Quiet reads",
+                    "Interrupt at",
+                    "Interrupt keys",
                     "Gadget device",
                     "Boot order",
                     "Command",
@@ -12104,6 +12157,7 @@ mod tests {
                     prompt: pyrographer_core::uboot::DEFAULT_PROMPT.to_string(),
                     reads: 8,
                     interrupt_at: InterruptAt::Start,
+                    interrupt_keys: Default::default(),
                 },
                 crate::state::ConsoleTask::Watch {
                     expect: vec![b"PASS".to_vec()],
@@ -12219,6 +12273,7 @@ mod tests {
                     prompt: pyrographer_core::uboot::DEFAULT_PROMPT.to_string(),
                     reads: 8,
                     interrupt_at: InterruptAt::Start,
+                    interrupt_keys: Default::default(),
                 },
                 crate::state::ConsoleTask::Watch {
                     expect: vec![b"PASS".to_vec()],

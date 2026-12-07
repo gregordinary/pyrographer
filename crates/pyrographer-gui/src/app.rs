@@ -44,7 +44,7 @@ use crate::state::{ConsoleLine, ConsoleTask, Enter, NamedKey, Reopen};
 use pyrographer_core::console;
 use pyrographer_core::terminal::Protocol;
 use pyrographer_core::transport::Signal;
-use pyrographer_core::uboot::{Gadget, GadgetDevice, InterruptAt};
+use pyrographer_core::uboot::{Gadget, GadgetDevice, InterruptAt, InterruptKeys};
 
 /// How this build asks somebody to confirm a write.
 ///
@@ -337,6 +337,9 @@ pub struct ConsoleForm {
     pub reads: u32,
     /// When the first Ctrl-C goes out.
     pub interrupt_at: InterruptAt,
+    /// The keys that answer the countdown, in [`InterruptKeys::parse`]'s form. Blank
+    /// means Ctrl-C alone.
+    pub interrupt_keys: String,
     /// Text that means it worked, one pattern per line.
     pub expect: String,
     /// Text that means the far end reported a failure, one pattern per line.
@@ -365,6 +368,7 @@ impl Default for ConsoleForm {
             prompt: pyrographer_core::uboot::DEFAULT_PROMPT.to_string(),
             reads: pyrographer_core::console::DEFAULT_READS,
             interrupt_at: InterruptAt::Start,
+            interrupt_keys: InterruptKeys::default().spec(),
             expect: String::new(),
             fail: String::new(),
             gadget_dev: "mmc:0".to_string(),
@@ -2731,7 +2735,8 @@ impl App {
     ///
     /// It is read from the form once, at the start of a session, so what runs is
     /// what was asked for. It refuses an allowance of zero reads, one of the two ways a
-    /// form can name a session that could never end. The other, a port the seam
+    /// form can name a session that could never end, and interrupt keys that do not
+    /// read, in core's words. The other way, a port the seam
     /// will not give, is checked by [`port_handle`](Self::port_handle), which
     /// [`start_console`](Self::start_console) calls alongside this. The `port` here
     /// is the port's *name*, which the transcript and a boot plan quote.
@@ -2742,13 +2747,27 @@ impl App {
                     .to_string(),
             ));
         }
+        let keys = self.console.interrupt_keys.trim();
+        let interrupt_keys = if keys.is_empty() {
+            InterruptKeys::default()
+        } else {
+            InterruptKeys::parse(keys)?
+        };
         Ok(ConsoleLine {
             port: self.console.port.trim().to_string(),
             baud: self.console.baud,
             prompt: self.console.prompt.clone(),
             reads: self.console.reads,
             interrupt_at: self.console.interrupt_at,
+            interrupt_keys,
         })
+    }
+
+    /// The serial line the console form names, for a test that checks how the form
+    /// is read.
+    #[cfg(test)]
+    pub(crate) fn console_line_for_test(&self) -> Result<ConsoleLine> {
+        self.console_line()
     }
 
     /// Read a box of patterns, one per line, into the bytes they name.

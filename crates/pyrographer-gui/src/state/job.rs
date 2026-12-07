@@ -2147,7 +2147,8 @@ async fn run_console<S: Serial>(
     let mut uboot = UBoot::new(serial)
         .with_prompt(&line.prompt)
         .with_reads(line.reads)
-        .with_interrupt_at(line.interrupt_at);
+        .with_interrupt_at(line.interrupt_at)
+        .with_interrupt_keys(line.interrupt_keys.clone());
     uboot.interrupt_autoboot(sink, cancel).await?;
 
     match task {

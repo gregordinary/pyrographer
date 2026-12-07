@@ -31,7 +31,7 @@ use pyrographer_core::transport::testing::{
 };
 use pyrographer_core::uboot::agent::PullRoute;
 use pyrographer_core::uboot::agent::testing::{BLOCK, Boot, EcntBoard, Faults, LOADADDR};
-use pyrographer_core::uboot::{Gadget, GadgetDevice, INTERRUPT, InterruptAt};
+use pyrographer_core::uboot::{Gadget, GadgetDevice, INTERRUPT, InterruptAt, InterruptKeys};
 use pyrographer_core::verbs::{MediumAnswer, TableAction, Touches, WritePlan};
 
 use super::*;
@@ -2281,6 +2281,7 @@ fn a_console_line() -> ConsoleLine {
         prompt: pyrographer_core::uboot::DEFAULT_PROMPT.to_string(),
         reads: 8,
         interrupt_at: InterruptAt::Start,
+        interrupt_keys: InterruptKeys::default(),
     }
 }
 
@@ -2562,6 +2563,57 @@ fn starting_mass_storage_reports_which_gadget_it_was() {
             }))) if command == "ums 0 mmc 0"
         ),
         "the report names mass storage and the line that was typed"
+    );
+}
+
+/// Keys named on the line answer the countdown, and the line they leave is
+/// cleared before the command is typed.
+///
+/// The Ctrl-C sent at once stays Ctrl-C alone. The named keys go out when the
+/// banner appears, and one Ctrl-C at the prompt clears what they left.
+#[test]
+fn named_interrupt_keys_reach_the_countdown_through_a_session() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let line = ConsoleLine {
+        interrupt_keys: InterruptKeys::parse("ctrl-c,z,h").unwrap(),
+        ..a_console_line()
+    };
+    let steps = vec![
+        SerialStep::ExpectTx(INTERRUPT.to_vec()),
+        SerialStep::Rx(b"Hit any key to stop autoboot:  3 ".to_vec()),
+        SerialStep::ExpectTx(vec![0x03, b'z', b'h']),
+        SerialStep::Rx(b"\x08\x08\x08 0 \r\n=> zh".to_vec()),
+        SerialStep::ExpectTx(INTERRUPT.to_vec()),
+        SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
+        SerialStep::ExpectTx(b"ums 0 mmc 0".to_vec()),
+        SerialStep::Rx(b"ums 0 mmc 0".to_vec()),
+        SerialStep::ExpectTx(b"\r".to_vec()),
+        SerialStep::Rx(b"\r\nUMS: LUN 0, dev mmc 0, hwpart 0\r\n".to_vec()),
+        SerialStep::Timeout,
+        SerialStep::Timeout,
+        SerialStep::Timeout,
+    ];
+    let work = session
+        .start_console(
+            ScriptedSerial::new(steps),
+            &line,
+            ConsoleTask::Gadget(Gadget::Ums, GadgetDevice::default()),
+            0.0,
+            no_wake(),
+        )
+        .expect("nothing else is running, so a session can start");
+    pollster::block_on(work.run());
+    assert!(session.harvest_console(), "the session ended");
+
+    assert!(
+        matches!(
+            &session.last,
+            Some(Ok(Report::Console(ConsoleReport::GadgetStarted {
+                gadget: Gadget::Ums,
+                ..
+            })))
+        ),
+        "the keys reached the prompt and the gadget started"
     );
 }
 

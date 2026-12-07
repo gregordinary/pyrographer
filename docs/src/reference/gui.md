@@ -687,6 +687,12 @@ Every button first interrupts the autoboot with Ctrl-C, which closes a boot menu
 an entry. [Driving a U-Boot prompt](cli/serial.md#driving-a-u-boot-prompt) describes what it sends
 and why.
 
+Two rows change that for a board that needs it. *Interrupt at* holds the first Ctrl-C until the
+countdown appears, as `--interrupt-at countdown` does, for a loader that hangs on an early key.
+*Interrupt keys* names the keys the countdown wants, as `--interrupt` does, such as
+`ctrl-c,z,h`. They answer the countdown and never a boot menu, and a digit or Enter is refused.
+Blank means Ctrl-C alone.
+
 #### Gadgets
 
 *Start the rockusb gadget* and *Start the mass-storage gadget* complete the RAM-boot that a

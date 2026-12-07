@@ -49,7 +49,7 @@ use pyrographer_core::recovery::{self, ConfirmedRecovery, RecoveryPlan};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{Serial, Transport};
 use pyrographer_core::uboot::agent::{PullRoute, UBootAgent};
-use pyrographer_core::uboot::{BootPlan, ConfirmedBoot, InterruptAt};
+use pyrographer_core::uboot::{BootPlan, ConfirmedBoot, InterruptAt, InterruptKeys};
 use pyrographer_core::verbs::{
     self, ClonePlan, ConfirmedClone, ConfirmedFirmwareWrite, ConfirmedSegmentedWrite,
     ConfirmedWrite, FirmwarePlan, SegmentedPlan, WritePlan,
@@ -900,6 +900,8 @@ pub struct ConsoleLine {
     pub reads: u32,
     /// When the first Ctrl-C goes out.
     pub interrupt_at: InterruptAt,
+    /// The keys that answer the countdown.
+    pub interrupt_keys: InterruptKeys,
 }
 
 /// A boot override waiting for a person to agree to it.
