@@ -224,6 +224,26 @@ pub enum Event {
         /// Why it ended.
         why: String,
     },
+    /// A datagram at a listener that is not TFTP, shown as text.
+    ///
+    /// A board can report a result this way. A ZTE MF286D's bootloader sends
+    /// `OK:zte blank download is done` to port 69 once it has written what it
+    /// fetched **\[COMMUNITY\]**. It is reported and never judged.
+    Message {
+        /// Its source.
+        from: SocketAddr,
+        /// Its bytes as [`datagram_text`] shows them.
+        text: String,
+        /// How many bytes it held.
+        bytes: usize,
+    },
+    /// The file is served, and the server listens on for at most `reads` reads of
+    /// [`READ_DEADLINE`] each, for a message from the board. It serves nothing
+    /// more.
+    Lingering {
+        /// How many reads it listens for, at most.
+        reads: u32,
+    },
 }
 
 impl std::fmt::Display for Event {
@@ -294,6 +314,18 @@ impl std::fmt::Display for Event {
                 "ignored a datagram from {from}, which is not part of this transfer"
             ),
             Event::Ignored { from, why } => write!(f, "ignored {why} from {from}"),
+            Event::Message { from, text, bytes } => {
+                write!(f, "{from} sent {bytes} bytes that are not TFTP: \"{text}\"")?;
+                if *bytes > MESSAGE_TEXT {
+                    write!(f, " and more")?;
+                }
+                Ok(())
+            }
+            Event::Lingering { reads } => write!(
+                f,
+                "the file is served. Listening for up to {reads} seconds more, for a message \
+                 from the board, and serving nothing"
+            ),
             Event::NotListening { at } => {
                 write!(f, "the network reports nothing listening at {at} yet")
             }
@@ -898,7 +930,7 @@ async fn serve_pull<N: Datagram>(
             continue;
         };
         quiet = 0;
-        if let Some((code, why)) = read_refusal(&request, &listener.name) {
+        if let Some((code, why)) = read_refusal(&request, Some(&listener.name)) {
             refuse(net, local.ip(), from, code, &why, &request, watch).await?;
             continue;
         }
@@ -921,14 +953,21 @@ async fn serve_pull<N: Datagram>(
 }
 
 /// Why a server that serves `name` refuses `request`, or [`None`] when it serves
-/// it.
-fn read_refusal(request: &Heard, name: &str) -> Option<(ErrorCode, String)> {
+/// it. A server that answers any name is given no name.
+fn read_refusal(request: &Heard, name: Option<&str>) -> Option<(ErrorCode, String)> {
     if request.write {
         Some((
             ErrorCode::AccessViolation,
-            format!("this server takes no writes. It serves {name:?} and nothing else"),
+            match name {
+                Some(name) => {
+                    format!("this server takes no writes. It serves {name:?} and nothing else")
+                }
+                None => "this server takes no writes. It serves one file".to_string(),
+            },
         ))
-    } else if request.name != name.as_bytes() {
+    } else if let Some(name) = name
+        && request.name != name.as_bytes()
+    {
         Some((
             ErrorCode::FileNotFound,
             format!("this server serves {name:?} and nothing else"),
@@ -1011,6 +1050,8 @@ pub async fn listen<N: Datagram>(
 pub struct ServePlan<S> {
     listener: Listener<S>,
     bytes: u64,
+    any_name: bool,
+    linger: u32,
 }
 
 impl<S> ServePlan<S> {
@@ -1024,6 +1065,41 @@ impl<S> ServePlan<S> {
         self.bytes
     }
 
+    /// Serve the file under whatever name a board reads, in place of the listener's
+    /// one name.
+    ///
+    /// Some boards ask for a name made from their own address, and a ZTE MF286D asks
+    /// for a different name on each boot **\[COMMUNITY\]**. Every name is still
+    /// reported as it is asked for. A write is still refused, and so is a mode other
+    /// than octet. Any client that reads from the listener gets this file, so the
+    /// plan says so.
+    pub fn answering_any_name(mut self) -> Self {
+        self.any_name = true;
+        self
+    }
+
+    /// Whether the file is served under any name.
+    pub fn any_name(&self) -> bool {
+        self.any_name
+    }
+
+    /// Listen on after the transfer, for at most `reads` reads of [`READ_DEADLINE`]
+    /// each, and report every datagram that arrives.
+    ///
+    /// A board can report its result in a datagram of its own, as
+    /// [`Event::Message`] describes. A request in that time is refused, because one
+    /// complete transfer still ends the serve. Each datagram ends its read early, so
+    /// the wait is at most `reads` seconds.
+    pub fn lingering(mut self, reads: u32) -> Self {
+        self.linger = reads;
+        self
+    }
+
+    /// How many reads the server listens on for after the transfer.
+    pub fn linger(&self) -> u32 {
+        self.linger
+    }
+
     /// Agree to this serve.
     pub fn confirm(self) -> ConfirmedServe<S> {
         ConfirmedServe(self)
@@ -1034,22 +1110,32 @@ impl<S> ServePlan<S> {
 #[derive(Debug)]
 pub struct ConfirmedServe<S>(ServePlan<S>);
 
-/// Plan to serve a `bytes`-byte file from `listener`.
+/// Plan to serve a `bytes`-byte file from `listener`, under its one name, ending
+/// with the transfer.
 pub fn plan_serve<S>(listener: Listener<S>, bytes: u64) -> ServePlan<S> {
-    ServePlan { listener, bytes }
+    ServePlan {
+        listener,
+        bytes,
+        any_name: false,
+        linger: 0,
+    }
 }
 
 /// Serve `file` to the first board that completes a read of the listener's name.
 ///
 /// Three rules hold:
 ///
-/// - **Only that name is served.** A read of any other name is answered with
-///   [`ErrorCode::FileNotFound`], and a write with
+/// - **Only that name is served**, unless the plan answers any name. A read of any
+///   other name is answered with [`ErrorCode::FileNotFound`], and a write with
 ///   [`ErrorCode::AccessViolation`], each from a socket bound for the answer.
 /// - **Every request is reported**, as [`Event::Requested`], whatever it names.
 /// - **One complete transfer ends the serve.** A transfer that fails partway is
 ///   reported as [`Event::Failed`], and the server listens on, because a board in
 ///   a recovery loop asks again.
+///
+/// A plan that lingers listens on after the transfer, as
+/// [`ServePlan::lingering`] says, and returns once that ends. A cancel then ends
+/// the linger, and the transfer is still returned.
 ///
 /// It agrees to what a client asks within [`LIMITS`]. It ends early only when
 /// canceled, or when the file cannot be read. The transfer is not read back, as
@@ -1062,7 +1148,12 @@ pub async fn serve<N: Datagram>(
     events: EventSink<'_>,
     cancel: &Cancel,
 ) -> Result<Transferred> {
-    let ServePlan { listener, bytes } = confirmed.0;
+    let ServePlan {
+        listener,
+        bytes,
+        any_name,
+        linger,
+    } = confirmed.0;
     let Listener {
         socket: mut listening,
         local,
@@ -1081,13 +1172,19 @@ pub async fn serve<N: Datagram>(
         else {
             continue;
         };
-        if let Some((code, why)) = read_refusal(&request, &name) {
+        let named = (!any_name).then_some(name.as_str());
+        if let Some((code, why)) = read_refusal(&request, named) {
             refuse(net, local.ip(), from, code, &why, &request, &mut watch).await?;
             continue;
         }
 
         match serve_one(net, local.ip(), from, &request, bytes, file, &mut watch).await {
-            Ok(transfer) => return Ok(transfer),
+            Ok(transfer) => {
+                if linger > 0 {
+                    linger_on(net, &mut listening, local, &mut buf, linger, &mut watch).await?;
+                }
+                return Ok(transfer);
+            }
             Err(err) if ends_one_transfer(&err) => {
                 (watch.events)(Event::Failed {
                     with: from,
@@ -1292,11 +1389,37 @@ async fn next_request<S: DatagramSocket>(
     if watch.cancel.is_canceled() {
         return Err(Error::Canceled);
     }
+    Ok(match listen_once(listening, buf, watch).await? {
+        Listened::Request(from, heard) => Some((from, heard)),
+        Listened::Quiet | Listened::Other => None,
+    })
+}
+
+/// What one read of a listener heard.
+enum Listened {
+    /// Nothing, before the deadline.
+    Quiet,
+    /// A request, already reported.
+    Request(SocketAddr, Heard),
+    /// A datagram that is not a request, already reported.
+    Other,
+}
+
+/// Read a listener once, and report what it heard.
+///
+/// A request is reported as [`Event::Requested`]. A TFTP packet that is not a
+/// request is [`Event::Ignored`], and a datagram that is not TFTP is
+/// [`Event::Message`], with its text.
+async fn listen_once<S: DatagramSocket>(
+    listening: &mut S,
+    buf: &mut [u8],
+    watch: &mut Watch<'_, '_>,
+) -> Result<Listened> {
     let (n, from) = match listening.recv_from_within(buf, READ_DEADLINE).await {
         Ok(received) => received,
         // A listener sends nothing, so it hears no ICMP error. One that arrives
         // anyway is about nobody this server is talking to.
-        Err(Error::Timeout { .. } | Error::NotListening(_)) => return Ok(None),
+        Err(Error::Timeout { .. } | Error::NotListening(_)) => return Ok(Listened::Quiet),
         Err(err) => return Err(err),
     };
     let heard = match tftp::parse(&buf[..n]) {
@@ -1307,14 +1430,15 @@ async fn next_request<S: DatagramSocket>(
                 from,
                 why: "a packet that is not a request, at the listener".to_string(),
             });
-            return Ok(None);
+            return Ok(Listened::Other);
         }
-        Err(why) => {
-            (watch.events)(Event::Ignored {
+        Err(_) => {
+            (watch.events)(Event::Message {
                 from,
-                why: format!("a datagram that is not a TFTP packet ({why})"),
+                text: datagram_text(&buf[..n]),
+                bytes: n,
             });
-            return Ok(None);
+            return Ok(Listened::Other);
         }
     };
     let (write, request) = heard;
@@ -1329,7 +1453,68 @@ async fn next_request<S: DatagramSocket>(
         name: heard.name_text(),
         write,
     });
-    Ok(Some((from, heard)))
+    Ok(Listened::Request(from, heard))
+}
+
+/// How many bytes of a datagram that is not TFTP [`datagram_text`] shows.
+pub const MESSAGE_TEXT: usize = 256;
+
+/// The bytes of a datagram that is not TFTP, as text a terminal shows safely.
+///
+/// Printable ASCII stays as it is, apart from a quote and a backslash, which are
+/// escaped. A line end and a tab are written `\n`, `\r` and `\t`, and any other
+/// byte `\xNN`. At most [`MESSAGE_TEXT`] bytes are shown. The bytes come from the
+/// network, and a control character printed to a terminal can move its cursor.
+pub fn datagram_text(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for &byte in bytes.iter().take(MESSAGE_TEXT) {
+        match byte {
+            b'"' => text.push_str("\\\""),
+            b'\\' => text.push_str("\\\\"),
+            b'\n' => text.push_str("\\n"),
+            b'\r' => text.push_str("\\r"),
+            b'\t' => text.push_str("\\t"),
+            0x20..=0x7e => text.push(char::from(byte)),
+            other => text.push_str(&format!("\\x{other:02x}")),
+        }
+    }
+    text
+}
+
+/// Listen on after a serve's transfer, for at most `reads` reads, reporting
+/// everything that arrives.
+///
+/// A request is refused, because one complete transfer ends the serve. A cancel
+/// ends the linger, and is not an error: the transfer already completed.
+async fn linger_on<N: Datagram>(
+    net: &mut N,
+    listening: &mut N::Socket,
+    local: SocketAddr,
+    buf: &mut [u8],
+    reads: u32,
+    watch: &mut Watch<'_, '_>,
+) -> Result<()> {
+    (watch.events)(Event::Lingering { reads });
+    for _ in 0..reads {
+        if watch.cancel.is_canceled() {
+            return Ok(());
+        }
+        if let Listened::Request(from, request) = listen_once(listening, buf, watch).await? {
+            let (code, why) = if request.write {
+                (
+                    ErrorCode::AccessViolation,
+                    "this server takes no writes".to_string(),
+                )
+            } else {
+                (
+                    ErrorCode::FileNotFound,
+                    "this server has served its file once, and serves nothing more".to_string(),
+                )
+            };
+            refuse(net, local.ip(), from, code, &why, &request, watch).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Answer a request with an `ERROR`, from a socket bound for the answer.
@@ -1843,7 +2028,7 @@ mod tests {
     use crate::codec::crc::crc32;
     use crate::image::SyncWriter;
     use crate::transport::testing::{
-        NetStep, ScriptedNetwork, ScriptedSerial, SerialStep, typed_line,
+        NetStep, ScriptedNetwork, ScriptedSerial, ScriptedSocket, SerialStep, typed_line,
     };
     use crate::uboot::{DEFAULT_PROMPT, INTERRUPT};
     use std::io;
@@ -2244,10 +2429,20 @@ mod tests {
         file: &[u8],
         cancel: &Cancel,
     ) -> (Result<Transferred>, Vec<Event>) {
+        run_serve_planned(net, file, cancel, |plan| plan)
+    }
+
+    /// [`run_serve`], with the plan changed by `shape` before it is confirmed.
+    fn run_serve_planned(
+        net: &mut ScriptedNetwork,
+        file: &[u8],
+        cancel: &Cancel,
+        shape: impl FnOnce(ServePlan<ScriptedSocket>) -> ServePlan<ScriptedSocket>,
+    ) -> (Result<Transferred>, Vec<Event>) {
         let mut events = Vec::new();
         let result = pollster::block_on(async {
             let listener = listen(net, at([0, 0, 0, 0], 69), "recovery.itb").await?;
-            let plan = plan_serve(listener, file.len() as u64);
+            let plan = shape(plan_serve(listener, file.len() as u64));
             let mut image = file.to_vec();
             serve(
                 net,
@@ -2414,6 +2609,116 @@ mod tests {
             2
         );
         net.assert_drained();
+    }
+
+    /// A plan that answers any name serves the file under the name a board asks
+    /// for, and reports it. A write is still refused.
+    #[test]
+    fn a_serve_that_answers_any_name_serves_the_name_asked_for() {
+        let file = payload(100);
+        let client = at(BOARD, 1710);
+        let mut steps = listening();
+        steps.push(arrive(
+            0,
+            client,
+            tftp::write_request("C0A80101.img", &Options::default()),
+        ));
+        steps.push(bind(at([0, 0, 0, 0], 0), at([0, 0, 0, 0], 52_000)));
+        steps.push(send(
+            1,
+            client,
+            tftp::error(
+                ErrorCode::AccessViolation,
+                "this server takes no writes. It serves one file",
+            ),
+        ));
+        steps.push(arrive(
+            0,
+            client,
+            tftp::read_request("C0A80101.img", &Options::default()),
+        ));
+        steps.extend(transfer_socket(2, client));
+        steps.extend(lock_step(2, client, &file, 512));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) = run_serve_planned(
+            &mut net,
+            &file,
+            &Cancel::new(),
+            ServePlan::answering_any_name,
+        );
+        result.expect("the name asked for is served");
+        assert!(events.contains(&Event::Requested {
+            from: client,
+            name: "C0A80101.img".to_string(),
+            write: false,
+        }));
+        net.assert_drained();
+    }
+
+    /// A plan that lingers listens on after the transfer. A board's message is
+    /// reported with its text, and a request is refused, because one complete
+    /// transfer ends the serve. The linger ends after its reads.
+    #[test]
+    fn a_lingering_serve_reports_a_message_and_serves_nothing_more() {
+        let file = payload(100);
+        let client = at(BOARD, 1720);
+        let mut steps = listening();
+        steps.push(arrive(
+            0,
+            client,
+            tftp::read_request("recovery.itb", &Options::default()),
+        ));
+        steps.extend(transfer_socket(1, client));
+        steps.extend(lock_step(1, client, &file, 512));
+        steps.push(arrive(
+            0,
+            at(BOARD, 1721),
+            b"OK:zte blank download is done".to_vec(),
+        ));
+        let again = at(BOARD, 1722);
+        steps.push(arrive(
+            0,
+            again,
+            tftp::read_request("recovery.itb", &Options::default()),
+        ));
+        steps.push(bind(at([0, 0, 0, 0], 0), at([0, 0, 0, 0], 52_000)));
+        steps.push(send(
+            2,
+            again,
+            tftp::error(
+                ErrorCode::FileNotFound,
+                "this server has served its file once, and serves nothing more",
+            ),
+        ));
+        steps.push(NetStep::Silence { socket: 0 });
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, events) =
+            run_serve_planned(&mut net, &file, &Cancel::new(), |plan| plan.lingering(3));
+        let served = result.expect("the transfer completed before the linger");
+        assert_eq!(served.peer, client);
+        assert!(events.contains(&Event::Lingering { reads: 3 }));
+        let message = events
+            .iter()
+            .find(|event| matches!(event, Event::Message { .. }))
+            .expect("the message was reported");
+        assert_eq!(
+            message.to_string(),
+            "192.168.1.1:1721 sent 29 bytes that are not TFTP: \"OK:zte blank download is \
+             done\""
+        );
+        net.assert_drained();
+    }
+
+    /// A datagram's text is shown with its control bytes escaped, and cut short.
+    #[test]
+    fn a_datagram_is_shown_as_text_a_terminal_cannot_act_on() {
+        assert_eq!(
+            datagram_text(b"OK\x00\x1b[2J\"q\"\\ \r\n\t"),
+            "OK\\x00\\x1b[2J\\\"q\\\"\\\\ \\r\\n\\t"
+        );
+        assert_eq!(datagram_text(&[b'a'; 300]).len(), MESSAGE_TEXT);
     }
 
     /// A transfer that fails partway leaves the server listening, because a board

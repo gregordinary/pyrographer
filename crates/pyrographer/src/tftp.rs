@@ -134,7 +134,11 @@ fn refuse_switches(
 fn show_tftp_event(verbose: bool, event: Event) {
     let always = matches!(
         event,
-        Event::Requested { .. } | Event::Refused { .. } | Event::Failed { .. }
+        Event::Requested { .. }
+            | Event::Refused { .. }
+            | Event::Failed { .. }
+            | Event::Message { .. }
+            | Event::Lingering { .. }
     );
     show_event(verbose || always, event);
 }
@@ -520,6 +524,10 @@ enum ServeRoute {
         yes: bool,
         /// Print the plan and stop.
         dry_run: bool,
+        /// Serve the file under whatever name a board reads.
+        any_name: bool,
+        /// How many seconds to listen on after the transfer.
+        linger: u32,
     },
     /// A U-Boot prompt on a serial line, which types `tftpboot` and checks the load
     /// with `crc32`.
@@ -543,6 +551,18 @@ fn parse_serve(args: &mut pico_args::Arguments) -> std::result::Result<ServeArgs
                 "is for a serve with no console. A serve through U-Boot's prompt loads RAM, \
                  writes nothing, and asks no confirmation",
             )?;
+            refuse_switches(
+                args,
+                &["--any-name"],
+                "is for a serve with no console. Through U-Boot's prompt, pyrographer types \
+                 the name itself",
+            )?;
+            refuse_flags(
+                args,
+                &["--linger"],
+                "is for a serve with no console. Through U-Boot's prompt, its crc32 reports \
+                 the result",
+            )?;
             let to: Option<String> = args
                 .opt_value_from_str("--to")
                 .map_err(|e| CliError::Usage(format!("--to names the board's address: {e}")))?;
@@ -557,9 +577,23 @@ fn parse_serve(args: &mut pico_args::Arguments) -> std::result::Result<ServeArgs
             let why = "is for a serve through U-Boot's prompt, which --port names";
             refuse_flags(args, &UBOOT_LINE_FLAGS, why)?;
             refuse_flags(args, &["--to"], why)?;
+            let any_name = args.contains("--any-name");
+            if any_name && name.is_some() {
+                return Err(CliError::Usage(
+                    "--any-name serves the file under every name a board asks for, so --as \
+                     has no name to set"
+                        .to_string(),
+                ));
+            }
+            let linger: u32 = args
+                .opt_value_from_str("--linger")
+                .map_err(|e| CliError::Usage(format!("--linger takes a number of seconds: {e}")))?
+                .unwrap_or(0);
             ServeRoute::Recovery {
                 yes: args.contains("--yes"),
                 dry_run: args.contains("--dry-run"),
+                any_name,
+                linger,
             }
         }
     };
@@ -605,8 +639,13 @@ fn tftp_serve(mut args: pico_args::Arguments) -> Run {
     let mut listener = pollster::block_on(tftp::listen(&mut net, bind, &name))?;
     let cancel = Cancel::new();
 
-    let (yes, dry_run) = match route {
-        ServeRoute::Recovery { yes, dry_run } => (yes, dry_run),
+    let (yes, dry_run, any_name, linger) = match route {
+        ServeRoute::Recovery {
+            yes,
+            dry_run,
+            any_name,
+            linger,
+        } => (yes, dry_run, any_name, linger),
         ServeRoute::Console(UBootLine {
             port,
             baud,
@@ -673,7 +712,10 @@ fn tftp_serve(mut args: pico_args::Arguments) -> Run {
         }
     };
 
-    let plan = tftp::plan_serve(listener, len);
+    let mut plan = tftp::plan_serve(listener, len).lingering(linger);
+    if any_name {
+        plan = plan.answering_any_name();
+    }
     print!("{}", render_serve_plan(&path, &plan));
     if dry_run {
         println!("Dry run: the port was bound to check it, and nothing was served.");
@@ -684,8 +726,13 @@ fn tftp_serve(mut args: pico_args::Arguments) -> Run {
         return Ok(());
     }
 
+    let asked = if any_name {
+        "any name".to_string()
+    } else {
+        format!("{name:?}")
+    };
     eprintln!(
-        "Waiting for a board to ask for {name:?} on {}. Press Ctrl-C to stop.",
+        "Waiting for a board to ask for {asked} on {}. Press Ctrl-C to stop.",
         plan.listener().local()
     );
     let mut render = ProgressRenderer::new("Serving", "Served");
@@ -697,8 +744,13 @@ fn tftp_serve(mut args: pico_args::Arguments) -> Run {
         &mut |event| show_tftp_event(verbose, event),
         &cancel,
     ))?;
+    let served_as = if any_name {
+        path.clone()
+    } else {
+        format!("{name:?}")
+    };
     println!(
-        "\nServed {name:?} to {}: {} in {}. Its CRC-32 is {:08x}.",
+        "\nServed {served_as} to {}: {} in {}. Its CRC-32 is {:08x}.",
         served.peer,
         human_bytes(served.bytes),
         blocks_words(&served.agreed),
@@ -712,21 +764,41 @@ fn tftp_serve(mut args: pico_args::Arguments) -> Run {
 /// The plan a person agrees to before a serve.
 fn render_serve_plan<S>(path: &str, plan: &ServePlan<S>) -> String {
     let listener = plan.listener();
+    let local = listener.local();
+    let (name, listens) = if plan.any_name() {
+        (
+            "any name a board asks for, each one printed".to_string(),
+            format!(
+                "on {local}. Every client that reads from it gets this file, and a write is \
+                 refused."
+            ),
+        )
+    } else {
+        (
+            format!("{:?}, the only name served", listener.name()),
+            format!("on {local}. Every other name asked for is refused and reported."),
+        )
+    };
+    let ends = match plan.linger() {
+        0 => "after one complete transfer".to_string(),
+        seconds => format!(
+            "after one complete transfer, then listens up to {seconds} seconds more, serves \
+             nothing, and prints any datagram that is not TFTP"
+        ),
+    };
     format!(
         "\n\
          This will serve a file by TFTP to the first board that asks for it.\n\
          \n  \
          file      {path}, {size}\n  \
-         name      {name:?}, the only name served\n  \
-         listens   on {local}. Every other name asked for is refused and reported.\n  \
-         ends      after one complete transfer\n\
+         name      {name}\n  \
+         listens   {listens}\n  \
+         ends      {ends}\n\
          \n\
          Warning: {not_read_back}\n\
          A board in a recovery mode can write what it fetches to its flash.\n\
          {leave_powered}\n",
         size = human_bytes(plan.bytes()),
-        name = listener.name(),
-        local = listener.local(),
         not_read_back = tftp::NOT_READ_BACK,
         leave_powered = verbs::LEAVE_POWERED,
     )
@@ -1077,6 +1149,38 @@ mod tests {
         assert!(parse_push(&mut console_port_in_to).is_err());
         let mut neither = arguments(&["f.bin"]);
         assert!(parse_push(&mut neither).is_err());
+    }
+
+    /// `--any-name` and `--linger` shape a serve with no console. Through a
+    /// console they are refused, and `--as` beside `--any-name` names nothing.
+    #[test]
+    fn any_name_and_linger_belong_to_a_serve_with_no_console() {
+        let mut args = arguments(&["--any-name", "--linger", "120", "--yes", "f.bin"]);
+        let ServeRoute::Recovery {
+            any_name, linger, ..
+        } = parse_serve(&mut args).unwrap().route
+        else {
+            panic!("a serve with no console");
+        };
+        assert!(any_name);
+        assert_eq!(linger, 120);
+
+        let mut plain = arguments(&["f.bin"]);
+        let ServeRoute::Recovery {
+            any_name, linger, ..
+        } = parse_serve(&mut plain).unwrap().route
+        else {
+            panic!("a serve with no console");
+        };
+        assert!(!any_name);
+        assert_eq!(linger, 0);
+
+        let mut console_any = arguments(&["--port", "/dev/ttyUSB0", "--any-name", "f.bin"]);
+        assert!(parse_serve(&mut console_any).is_err());
+        let mut console_linger = arguments(&["--port", "/dev/ttyUSB0", "--linger", "5", "f.bin"]);
+        assert!(parse_serve(&mut console_linger).is_err());
+        let mut named = arguments(&["--any-name", "--as", "x.bin", "f.bin"]);
+        assert!(parse_serve(&mut named).is_err());
     }
 
     #[test]

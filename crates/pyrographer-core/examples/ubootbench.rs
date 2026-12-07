@@ -313,7 +313,7 @@ const CAPTURED: &str = "captured.bin";
 const CAPTURE_LEN: usize = 4 * 64 * 1024 + 4321;
 
 /// Passes 7 to 10: TFTP in every direction, over a tap device in this namespace,
-/// and a pull through the prompt (9c).
+/// a pull through the prompt (9c), and a serve of any name that lingers (9d).
 fn tftp_passes(args: &Args, bench: &mut Bench) -> Result<(), String> {
     println!();
     println!("== the network: tap0 at {HOST_IP}/24, the board at {BOARD_IP} ==");
@@ -509,6 +509,77 @@ fn tftp_passes(args: &Args, bench: &mut Bench) -> Result<(), String> {
         "and U-Boot's own crc32 of it is the file's",
         loaded.as_deref() == Some(sum.as_str()),
         crc_detail(&loaded, &sum),
+    );
+
+    println!();
+    println!("== pass 9d: a name the board makes up, served by --any-name, then a linger ==");
+    let mut serving = Running::plain(
+        args,
+        &[
+            "tftp",
+            "serve",
+            PAYLOAD,
+            "--bind",
+            HOST_IP,
+            "--any-name",
+            "--linger",
+            "10",
+            "--yes",
+        ],
+    )?;
+    if !wait_for_udp_port(69) {
+        serving.stop();
+        return Err("tftp serve never bound port 69".to_string());
+    }
+    // With no file name and no bootfile, tftpboot asks for one made from the
+    // board's address: C0A80101.img for 192.168.1.1.
+    let pulled = cli(
+        args,
+        &board.pty,
+        &[
+            "uboot",
+            "--cmd",
+            &format!("setenv serverip {HOST_IP}; setenv bootfile; tftpboot 0x40400000"),
+        ],
+    )?;
+    // The load is checked before anything else is typed at the board.
+    let loaded = board_crc32(args, &board.pty)?;
+    // A board's own report, as a ZTE MF286D sends one to port 69.
+    let note = std::net::UdpSocket::bind((HOST_IP, 0))
+        .and_then(|socket| socket.send_to(b"OK:bench", (HOST_IP, 69)));
+    let again = cli(
+        args,
+        &board.pty,
+        &["uboot", "--cmd", "tftpboot 0x41400000 again.bin"],
+    )?;
+    let served = serving.finish()?;
+    bench.record(
+        "tftp serve --any-name serves the name tftpboot makes from the board's address",
+        served.status.success() && served.stderr.contains("asks to read \"C0A80101.img\""),
+        line_with(&served.stderr, "C0A80101.img"),
+    );
+    bench.record(
+        "tftpboot took every byte",
+        pulled.stdout.contains(&transferred),
+        line_with(&pulled.stdout, "Bytes transferred"),
+    );
+    bench.record(
+        "and U-Boot's crc32 of it is the file's",
+        loaded.as_deref() == Some(sum.as_str()),
+        crc_detail(&loaded, &sum),
+    );
+    bench.record(
+        "--linger prints a datagram that is not TFTP, with its text",
+        note.is_ok()
+            && served
+                .stderr
+                .contains("sent 8 bytes that are not TFTP: \"OK:bench\""),
+        line_with(&served.stderr, "not TFTP"),
+    );
+    bench.record(
+        "and refuses a request after the transfer, which tftpboot reports",
+        again.stdout.contains("served its file once"),
+        line_with(&again.stdout, "TFTP error"),
     );
 
     println!();

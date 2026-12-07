@@ -164,10 +164,29 @@ window of blocks when its `tftpwindowsize` is above 1, and the server agrees to 
 Served "recovery.itb" to 192.168.1.1:1625: 3.00 MiB in 1468-byte blocks in windows of 16.
 ```
 
+Some boards ask for a name nobody chose. U-Boot's `tftpboot` with no file name asks for one made
+from its own address, `C0A80101.img` for 192.168.1.1. A ZTE MF286D asks for a different name on
+each boot `[COMMUNITY]`. `--any-name` serves the file under whatever name a board reads, and
+still prints each name. Every client that reads from the port then gets the file, and the plan
+says so. A write is still refused.
+
+Some boards report their result in a datagram of their own once they have written what they
+fetched. A ZTE MF286D sends `OK:zte blank download is done` to port 69 `[COMMUNITY]`. `--linger
+<seconds>` keeps listening that long after the transfer, and prints any datagram that is not TFTP
+with its text, its control bytes escaped. It refuses every request in that time, because one
+complete transfer still ends the serve. The message is printed, not judged:
+
+```text
+  the file is served. Listening for up to 60 seconds more, for a message from the board, and serving nothing
+  192.168.1.1:1026 sent 29 bytes that are not TFTP: "OK:zte blank download is done"
+```
+
 | Option | What it does |
 |---|---|
 | `--bind <address>[:<port>]` | Where to listen. The default is every address on port 69. |
 | `--as <name>` | The name the board asks for. |
+| `--any-name` | Serve the file under whatever name a board reads. |
+| `--linger <seconds>` | Listen this long after the transfer, and print any datagram that is not TFTP. |
 | `--yes` | Confirm without asking. |
 | `--dry-run` | Bind the port, print the plan, and stop. |
 

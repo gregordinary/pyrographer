@@ -506,6 +506,16 @@ TFTP OPTIONS (a board's network port):
                                   or asks for (default the file's own name)
     --wait <seconds>              For push with no console: how long to keep
                                   asking for the server (default 30)
+    --any-name                    For serve with no console: serve the file under
+                                  whatever name a board reads, and print each
+                                  name. For a board that asks for a name made
+                                  from its address, or a new name each boot.
+                                  Every client that reads from this port then
+                                  gets the file.
+    --linger <seconds>            For serve with no console: after the transfer,
+                                  listen this much longer, serve nothing more,
+                                  and print any datagram that is not TFTP. Some
+                                  boards report their result that way.
     --bind <address>[:<port>]     For serve and receive: where to listen
                                   (default 0.0.0.0:69)
     --name <name>                 For receive: the name the board writes. Only
@@ -526,8 +536,9 @@ TFTP OPTIONS (a board's network port):
     is read back. TFTP carries no checksum the board checks, and with no console
     nothing can ask the board what it received.
 
-    serve answers only its one name, refuses every other request, and prints
-    each name a board asks for. It ends after one complete transfer. receive
+    serve answers only its one name unless --any-name, refuses every other
+    request, and prints each name a board asks for. It ends after one complete
+    transfer, or after --linger once that runs out. receive
     takes the first write of its name. It writes <file>.partial and renames it
     to <file> only once the transfer ended whole and agrees with any --crc32 or
     --sha256. A file that disagrees stays under the .partial name.
