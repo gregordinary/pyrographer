@@ -329,8 +329,8 @@ login needs credentials and pyrographer handles none.
 ## Driving a U-Boot prompt
 
 `uboot` drives a U-Boot prompt, the last stage before an operating system, over the same serial
-port. Every form first sends Ctrl-C to interrupt autoboot, and sends nothing else until the prompt
-appears:
+port. Every form first sends Ctrl-C to interrupt autoboot. It sends nothing else until the prompt
+appears, unless `--interrupt` names other keys:
 
 | Where the board is | What Ctrl-C does |
 |---|---|
@@ -342,10 +342,10 @@ Any other key is unsafe at a boot menu. Enter runs the highlighted entry, and fr
 a letter or digit runs the entry it labels. On OpenWrt's BPI-R3 U-Boot, entries 6 and 7 install
 a bootloader to NOR and NAND.
 
-`uboot` stops and reports two cases it cannot interrupt. A boot menu from U-Boot 2021.01 or
-earlier has no key that closes it, and reaching its console means choosing an entry. A U-Boot
-built with `AUTOBOOT_KEYED` stops only for its own key or string. In either case, stop the board
-at a terminal, then run `uboot` again.
+`uboot` stops and reports two cases that Ctrl-C cannot interrupt. A boot menu from U-Boot 2021.01
+or earlier has no key that closes it, and reaching its console means choosing an entry. Stop such
+a board at a terminal, then run `uboot` again. A U-Boot built with `AUTOBOOT_KEYED` stops only for
+its own key or string, which `--interrupt` names.
 
 `--interrupt-at` sets when the first Ctrl-C goes out:
 
@@ -363,6 +363,20 @@ start gets one Ctrl-C:
 ```sh
 pyrographer uboot --port /dev/ttyUSB0 --prompt 'ECNT> ' --interrupt-at countdown --cmd version
 ```
+
+`--interrupt` names the keys a board's countdown asks for, in order and separated by commas. The
+default is `ctrl-c`. Three keys go by name: `ctrl-c`, `esc` and `space`. Letters are typed as
+written, case included. Some vendor loaders stop only for Esc, and a keyed build stops only for
+its own string. Hasivo's RTL930x switches stop for Ctrl-C, then `z`, then `h` `[COMMUNITY]`:
+
+```sh
+pyrographer uboot --port /dev/ttyUSB0 --baud 38400 --prompt 'RTL9300#' --interrupt ctrl-c,z,h --cmd version
+```
+
+The keys answer the first countdown or autoboot notice. A boot menu still gets Ctrl-C alone,
+because a letter selects the menu entry it labels. A digit and Enter are refused outright. Once
+the prompt appears, `uboot` sends one Ctrl-C, which clears whatever the keys left on the command
+line. Under `--interrupt-at start`, the key sent at once is still Ctrl-C.
 
 `uboot` checks each command before it runs. It types the text, waits for the board to echo it,
 and only then presses Enter. If the echo differs from what was typed, a byte was lost on the way.

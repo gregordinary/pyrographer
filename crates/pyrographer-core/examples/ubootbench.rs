@@ -24,13 +24,14 @@
 //!
 //! # Running
 //!
-//! `bench/run-uboot-bench.sh` builds the two U-Boot images and runs this. By hand:
+//! `bench/run-uboot-bench.sh` builds the three U-Boot images and runs this. By hand:
 //!
 //! ```text
 //! cargo build --release -p pyrographer --bin pyrographer
 //! cargo build --release -p pyrographer-core --example ubootbench
 //! ./target/release/examples/ubootbench --cli target/release/pyrographer \
-//!     --base <u-boot.bin> --menu <u-boot.bin with AUTOBOOT_MENU_SHOW>
+//!     --base <u-boot.bin> --menu <u-boot.bin with AUTOBOOT_MENU_SHOW> \
+//!     --keyed <u-boot.bin with AUTOBOOT_KEYED>
 //! ```
 //!
 //! It needs no privilege. Linux only: it watches `/proc` to know when the CLI has
@@ -74,6 +75,8 @@ const DEFAULT_RAN: &str = "DEFAULT-RAN";
 const DANGER_RAN: &str = "DANGER-RAN";
 /// What every boot menu prints beneath its entries.
 const BOOT_MENU: &str = "Press UP/DOWN to move, ENTER to select";
+/// What a keyed autoboot prints in place of the plain banner, by default.
+const KEYED_NOTICE: &str = "Autoboot in ";
 
 /// How long one CLI command may take before the bench gives up on it.
 const CLI_DEADLINE: Duration = Duration::from_secs(90);
@@ -186,6 +189,13 @@ fn run(args: &Args, bench: &mut Bench) -> Result<(), String> {
     );
     drop(board);
 
+    match &args.keyed {
+        Some(keyed) => keyed_pass(args, keyed, bench)?,
+        None => {
+            println!();
+            println!("no --keyed: the keyed-autoboot pass was not run.");
+        }
+    }
     match &args.menu {
         Some(menu) => menu_passes(args, menu, bench)?,
         None => {
@@ -202,6 +212,34 @@ fn run(args: &Args, bench: &mut Bench) -> Result<(), String> {
              own, which run-uboot-bench.sh makes with unshare -rn where the host allows it."
         );
     }
+    Ok(())
+}
+
+/// Pass 3c, against the build whose autoboot stops only for its own string.
+fn keyed_pass(args: &Args, keyed: &Path, bench: &mut Bench) -> Result<(), String> {
+    println!();
+    println!("== pass 3c: a keyed autoboot, stopped by named keys ==");
+    let mut board = Board::start(args, keyed, "keyed", false)?;
+    let version = cli_from_boot(
+        args,
+        &mut board,
+        &["uboot", "--interrupt", "ctrl-c,z,h", "--cmd", "version"],
+    )?;
+    bench.record(
+        "the named keys stop a keyed autoboot, and the prompt answers",
+        version.status.success() && version.stdout.contains("U-Boot 20"),
+        version.verdict(),
+    );
+    bench.record(
+        "the countdown was the keyed one, stopped, not run out",
+        version.stderr.contains(KEYED_NOTICE) && !version.stderr.contains("Scanning for bootflows"),
+        "the keyed notice is in the transcript, and no boot was attempted",
+    );
+    bench.record(
+        "the line was cleared once the prompt appeared",
+        version.stderr.contains("<INTERRUPT>"),
+        "U-Boot printed <INTERRUPT> for the Ctrl-C at its prompt",
+    );
     Ok(())
 }
 
@@ -1276,6 +1314,8 @@ struct Args {
     cli: PathBuf,
     base: PathBuf,
     menu: Option<PathBuf>,
+    /// The same with `AUTOBOOT_KEYED`, stopped only by `zh`.
+    keyed: Option<PathBuf>,
     qemu: String,
     work: PathBuf,
     /// Run the TFTP passes, which need root of a network namespace.
@@ -1286,12 +1326,14 @@ struct Args {
 
 const USAGE: &str = "\
 usage: ubootbench --cli <pyrographer> --base <u-boot.bin> [--menu <u-boot.bin>]
-                  [--qemu <qemu-system-aarch64>] [--work <dir>] [--net]
+                  [--keyed <u-boot.bin>] [--qemu <qemu-system-aarch64>]
+                  [--work <dir>] [--net]
 
     --cli <path>     the pyrographer binary to drive
     --base <path>    a qemu_arm64 U-Boot with a plain countdown
     --menu <path>    the same with AUTOBOOT_MENU_SHOW, whose default entry prints
                      DEFAULT-RAN and whose second prints DANGER-RAN
+    --keyed <path>   the same with AUTOBOOT_KEYED, which stops only for zh
     --qemu <path>    the emulator (default qemu-system-aarch64)
     --work <dir>     where QEMU's QMP sockets go (default the system's temp dir)
     --net            run the TFTP passes too, on a tap device this makes. The
@@ -1303,6 +1345,7 @@ impl Args {
         let mut cli = None;
         let mut base = None;
         let mut menu = None;
+        let mut keyed = None;
         let mut qemu = "qemu-system-aarch64".to_string();
         let mut work = std::env::temp_dir();
         let mut net = false;
@@ -1318,6 +1361,7 @@ impl Args {
                 "--cli" => cli = Some(PathBuf::from(value()?)),
                 "--base" => base = Some(PathBuf::from(value()?)),
                 "--menu" => menu = Some(PathBuf::from(value()?)),
+                "--keyed" => keyed = Some(PathBuf::from(value()?)),
                 "--qemu" => qemu = value()?,
                 "--work" => work = PathBuf::from(value()?),
                 "--net" => net = true,
@@ -1332,6 +1376,7 @@ impl Args {
             cli: cli.ok_or_else(|| format!("--cli is required\n\n{USAGE}"))?,
             base: base.ok_or_else(|| format!("--base is required\n\n{USAGE}"))?,
             menu,
+            keyed,
             qemu,
             work,
             net,

@@ -41,7 +41,7 @@ use pyrographer_core::transport::{
     DEFAULT_BAUD, SerialTransport, UdpTransport, UsbTransport, Wiretap,
 };
 use pyrographer_core::uboot::agent::{PullRoute, UBootAgent};
-use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, InterruptAt, UBoot};
+use pyrographer_core::uboot::{BootPlan, Gadget, GadgetDevice, InterruptAt, InterruptKeys, UBoot};
 use pyrographer_core::verbs::{
     ClonePlan, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer, ParamAuthorSource,
     ParamMedium, SegmentedPlan, TableAction, Touches, Unpartitioned, WritePlan,
@@ -430,11 +430,20 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   during its boot. A line silent from the start
                                   gets one Ctrl-C, for a board already at its
                                   prompt.
+    --interrupt <keys>            The keys that stop the countdown, in order and
+                                  separated by commas (default ctrl-c). A key is
+                                  ctrl-c, esc, space, or letters, as in
+                                  ctrl-c,z,h. They answer the countdown or the
+                                  board's own autoboot notice, and never a boot
+                                  menu, which gets Ctrl-C. A digit and Enter are
+                                  refused, because a boot menu runs the entry
+                                  they pick. One Ctrl-C at the prompt then clears
+                                  what the keys left on the line.
 
     uboot takes exactly one of --gadget, --boot-from, --cmd and --capture. Every
     form first sends Ctrl-C to interrupt autoboot, and sends nothing else until
-    the prompt appears. Ctrl-C stops a countdown and closes a boot menu without
-    running an entry. On a board already at a prompt it only produces another
+    the prompt appears, unless --interrupt names other keys. Ctrl-C stops a
+    countdown and closes a boot menu without running an entry. On a board already at a prompt it only produces another
     prompt. A command is typed and its echo checked before Enter is pressed. A
     line that comes back different is discarded with Ctrl-C and typed again one
     byte at a time, so a loader that drops bytes never runs a command nobody
@@ -475,8 +484,9 @@ TFTP OPTIONS (a board's network port):
                                   crc32. Nothing is written to the board's
                                   storage, so neither asks a confirmation. --to
                                   then sets U-Boot's ipaddr for this session,
-                                  and --baud, --prompt, --reads, --interrupt-at
-                                  and --wire-log work as they do for uboot.
+                                  and --baud, --prompt, --reads, --interrupt-at,
+                                  --interrupt and --wire-log work as they do for
+                                  uboot.
     --addr <hex>                  For push and serve with --port: where U-Boot
                                   loads the file (default its loadaddr)
     --as <name>                   For push and serve: the name the board is told
@@ -4828,6 +4838,21 @@ fn interrupt_at_option(
     }
 }
 
+/// Read `--interrupt`, the keys that answer the countdown.
+fn interrupt_keys_option(
+    args: &mut pico_args::Arguments,
+) -> std::result::Result<InterruptKeys, CliError> {
+    let spec: Option<String> = args.opt_value_from_str("--interrupt").map_err(|e| {
+        CliError::Usage(format!(
+            "--interrupt takes keys separated by commas, as in ctrl-c,z,h: {e}"
+        ))
+    })?;
+    match spec {
+        Some(spec) => Ok(InterruptKeys::parse(&spec)?),
+        None => Ok(InterruptKeys::default()),
+    }
+}
+
 /// What `console` reads off the command line.
 struct ConsoleArgs {
     line: LineArgs,
@@ -4928,6 +4953,8 @@ struct UbootArgs {
     prompt: String,
     /// When the first Ctrl-C goes out.
     interrupt_at: InterruptAt,
+    /// The keys that answer the countdown.
+    interrupt_keys: InterruptKeys,
     action: UbootAction,
     /// Skip the confirmation a boot override asks for.
     yes: bool,
@@ -5025,11 +5052,13 @@ fn parse_uboot(args: &mut pico_args::Arguments) -> std::result::Result<UbootArgs
     };
 
     let interrupt_at = interrupt_at_option(args)?;
+    let interrupt_keys = interrupt_keys_option(args)?;
     let line = parse_line(args)?;
     Ok(UbootArgs {
         line,
         prompt,
         interrupt_at,
+        interrupt_keys,
         action,
         yes,
         dry_run,
@@ -5054,6 +5083,7 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
         line,
         prompt,
         interrupt_at,
+        interrupt_keys,
         action,
         yes,
         dry_run,
@@ -5082,7 +5112,8 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
         let mut uboot = UBoot::new(serial)
             .with_prompt(&prompt)
             .with_reads(line.reads)
-            .with_interrupt_at(interrupt_at);
+            .with_interrupt_at(interrupt_at)
+            .with_interrupt_keys(interrupt_keys);
 
         pollster::block_on(uboot.interrupt_autoboot(&mut echo_console, &cancel))?;
         eprintln!("\nAt the prompt.");
@@ -6257,6 +6288,36 @@ mod tests {
             "dfu",
         ]));
         assert!(result.is_err(), "dfu is not a gadget uboot starts");
+    }
+
+    /// `--interrupt` names the keys that answer the countdown, Ctrl-C alone when it
+    /// is absent. A digit is refused before the port is opened.
+    #[test]
+    fn uboot_reads_the_interrupt_keys() {
+        let parsed = parse_uboot(&mut arguments(&[
+            "--port",
+            "/dev/ttyUSB0",
+            "--interrupt",
+            "ctrl-c,z,h",
+            "--cmd",
+            "version",
+        ]))
+        .expect("keys and a command");
+        assert_eq!(parsed.interrupt_keys.bytes(), &[0x03, b'z', b'h']);
+
+        let plain =
+            parse_uboot(&mut arguments(&["--port", "p", "--cmd", "version"])).expect("a command");
+        assert!(plain.interrupt_keys.is_ctrl_c());
+
+        let digit = parse_uboot(&mut arguments(&[
+            "--port",
+            "p",
+            "--interrupt",
+            "ctrl-c,1",
+            "--cmd",
+            "version",
+        ]));
+        assert!(digit.is_err(), "a digit runs a boot-menu entry");
     }
 
     /// A capture names its address, its length and its file, all three, and in

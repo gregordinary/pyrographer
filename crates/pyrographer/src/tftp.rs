@@ -18,12 +18,13 @@ use pyrographer_core::image::{FileAt, SyncWriter};
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::tftp::{self, Event, PushPlan, ServePlan, UBootPull, UBootPush};
 use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UdpTransport};
-use pyrographer_core::uboot::{self, InterruptAt, UBoot};
+use pyrographer_core::uboot::{self, InterruptAt, InterruptKeys, UBoot};
 use pyrographer_core::verbs;
 
 use super::{
     CliError, Hashing, ProgressRenderer, Run, baud_flag, confirmed_that, echo_console, hex_lower,
-    human_bytes, interrupt_at_option, no_more, show_event, tapped, wire_log_option,
+    human_bytes, interrupt_at_option, interrupt_keys_option, no_more, show_event, tapped,
+    wire_log_option,
 };
 
 /// Run a `tftp` action.
@@ -207,6 +208,8 @@ struct UBootLine {
     reads: u32,
     /// When the first Ctrl-C goes out.
     interrupt_at: InterruptAt,
+    /// The keys that answer the countdown.
+    interrupt_keys: InterruptKeys,
     /// The board's address, set for this session when it differs.
     board: Option<IpAddr>,
     /// Where U-Boot loads the file, where it is not `loadaddr`.
@@ -255,12 +258,14 @@ fn uboot_line(
     }
     let wire_log = wire_log_option(args)?;
     let interrupt_at = interrupt_at_option(args)?;
+    let interrupt_keys = interrupt_keys_option(args)?;
     Ok(UBootLine {
         port,
         baud,
         prompt,
         reads,
         interrupt_at,
+        interrupt_keys,
         board,
         address,
         wire_log,
@@ -269,12 +274,13 @@ fn uboot_line(
 
 /// The flags of a load through a U-Boot prompt, which the form with no console
 /// refuses.
-const UBOOT_LINE_FLAGS: [&str; 6] = [
+const UBOOT_LINE_FLAGS: [&str; 7] = [
     "--addr",
     "--baud",
     "--prompt",
     "--reads",
     "--interrupt-at",
+    "--interrupt",
     "--wire-log",
 ];
 
@@ -415,6 +421,7 @@ fn tftp_push(mut args: pico_args::Arguments) -> Run {
             prompt,
             reads,
             interrupt_at,
+            interrupt_keys,
             board,
             address,
             wire_log,
@@ -424,7 +431,8 @@ fn tftp_push(mut args: pico_args::Arguments) -> Run {
                 let mut uboot = UBoot::new(serial)
                     .with_prompt(&prompt)
                     .with_reads(reads)
-                    .with_interrupt_at(interrupt_at);
+                    .with_interrupt_at(interrupt_at)
+                    .with_interrupt_keys(interrupt_keys);
                 pollster::block_on(uboot.interrupt_autoboot(&mut echo_console, &cancel))?;
                 eprintln!("\nAt the prompt.");
                 Ok(pollster::block_on(tftp::push_through_uboot(
@@ -605,6 +613,7 @@ fn tftp_serve(mut args: pico_args::Arguments) -> Run {
             prompt,
             reads,
             interrupt_at,
+            interrupt_keys,
             board,
             address,
             wire_log,
@@ -615,7 +624,8 @@ fn tftp_serve(mut args: pico_args::Arguments) -> Run {
                 let mut uboot = UBoot::new(serial)
                     .with_prompt(&prompt)
                     .with_reads(reads)
-                    .with_interrupt_at(interrupt_at);
+                    .with_interrupt_at(interrupt_at)
+                    .with_interrupt_keys(interrupt_keys);
                 pollster::block_on(uboot.interrupt_autoboot(&mut echo_console, &cancel))?;
                 eprintln!("\nAt the prompt.");
                 Ok(pollster::block_on(tftp::pull_through_uboot(
@@ -1030,9 +1040,18 @@ mod tests {
         assert_eq!(line.port, "/dev/ttyUSB0");
         assert_eq!(line.board, Some("192.168.0.1".parse().unwrap()));
         assert_eq!(line.address, Some(0x8180_0000));
+        assert!(line.interrupt_keys.is_ctrl_c());
+
+        let mut keyed = arguments(&["--port", "/dev/ttyUSB0", "--interrupt", "esc", "f.bin"]);
+        let ServeRoute::Console(line) = parse_serve(&mut keyed).unwrap().route else {
+            panic!("a console serve");
+        };
+        assert_eq!(line.interrupt_keys.bytes(), &[0x1b]);
 
         let mut console_yes = arguments(&["--port", "/dev/ttyUSB0", "--yes", "f.bin"]);
         assert!(parse_serve(&mut console_yes).is_err());
+        let mut recovery_keys = arguments(&["--interrupt", "esc", "f.bin"]);
+        assert!(parse_serve(&mut recovery_keys).is_err());
         let mut recovery_to = arguments(&["--to", "192.168.0.1", "f.bin"]);
         assert!(parse_serve(&mut recovery_to).is_err());
         let mut recovery_addr = arguments(&["--addr", "0x1000", "f.bin"]);
@@ -1050,6 +1069,9 @@ mod tests {
         assert!(parse_push(&mut console_wait).is_err());
         let mut recovery_addr = arguments(&["--to", "10.0.0.1", "--addr", "0x1000", "f.bin"]);
         assert!(parse_push(&mut recovery_addr).is_err());
+        let mut recovery_keys =
+            arguments(&["--to", "10.0.0.1", "--interrupt", "ctrl-c,z,h", "f.bin"]);
+        assert!(parse_push(&mut recovery_keys).is_err());
         let mut console_port_in_to =
             arguments(&["--port", "/dev/ttyUSB0", "--to", "192.168.1.1:69", "f.bin"]);
         assert!(parse_push(&mut console_port_in_to).is_err());

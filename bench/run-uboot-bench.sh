@@ -2,7 +2,7 @@
 #
 # The U-Boot bench: pyrographer's serial console against mainline U-Boot, in QEMU.
 #
-# It fetches U-Boot at a pinned release into a cache directory, builds two
+# It fetches U-Boot at a pinned release into a cache directory, builds three
 # qemu_arm64 images from the fragments in bench/uboot/, and runs the `ubootbench`
 # harness against them. U-Boot is GPL-2.0, so neither its source nor an image
 # built from it is kept in this tree: the cache lives outside it, and only the
@@ -128,6 +128,8 @@ build() {
 BASE="$(build base "$HERE/bench/uboot/base.config")" || die "the base image did not build"
 MENU="$(build bootmenu "$HERE/bench/uboot/base.config" "$HERE/bench/uboot/bootmenu.config")" ||
     die "the boot-menu image did not build"
+KEYED="$(build keyed "$HERE/bench/uboot/base.config" "$HERE/bench/uboot/keyed.config")" ||
+    die "the keyed-autoboot image did not build"
 
 # The TFTP passes run where an unprivileged network namespace can be made.
 WRAP=()
@@ -156,5 +158,6 @@ echo "building pyrographer and the harness"
     echo "rustc:  $(rustc --version)"
     echo
     "${WRAP[@]}" "$HERE/target/release/examples/ubootbench" \
-        --cli "$HERE/target/release/pyrographer" --base "$BASE" --menu "$MENU" "${NET[@]}"
+        --cli "$HERE/target/release/pyrographer" --base "$BASE" --menu "$MENU" \
+        --keyed "$KEYED" "${NET[@]}"
 } 2>&1 | tee "$LOG"

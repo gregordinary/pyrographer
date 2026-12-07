@@ -71,7 +71,7 @@ option, so a push to it always runs at 512-byte blocks, one at a time.
 | `--to <address>` | Sets U-Boot's `ipaddr` to this address for this session, where it differs. Nothing is saved. Without it, the push goes to U-Boot's own `ipaddr`. |
 | `--addr <hex>` | Where U-Boot loads the file. The default is U-Boot's `loadaddr`. |
 | `--as <name>` | The name U-Boot is told. The default is the file's own name. |
-| `--baud`, `--prompt`, `--reads`, `--interrupt-at`, `--wire-log` | As for `uboot`. The wire log holds the console, not the network. |
+| `--baud`, `--prompt`, `--reads`, `--interrupt-at`, `--interrupt`, `--wire-log` | As for `uboot`. The wire log holds the console, not the network. |
 
 A load whose checksum disagrees with the file is refused:
 
@@ -201,7 +201,7 @@ and printed.
 | `--addr <hex>` | Where U-Boot loads the file. The default is U-Boot's `loadaddr`. |
 | `--bind <address>` | Where to listen. U-Boot asks port 69. With the default, every address, `serverip` is set to the one that faces the board. |
 | `--as <name>` | The name U-Boot is told to fetch. |
-| `--baud`, `--prompt`, `--reads`, `--interrupt-at`, `--wire-log` | As for `uboot`. |
+| `--baud`, `--prompt`, `--reads`, `--interrupt-at`, `--interrupt`, `--wire-log` | As for `uboot`. |
 
 A board that never asks within about twenty seconds is stopped with Ctrl-C, which ends its
 `tftpboot`, and the error names where this machine listened:

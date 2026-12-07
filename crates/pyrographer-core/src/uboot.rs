@@ -27,8 +27,9 @@
 //!
 //! # Interrupting autoboot
 //!
-//! **Until the prompt appears, Ctrl-C is the only key the driver sends.** A board can
-//! show a boot menu in place of a plain countdown, and a menu acts on other keys.
+//! **Until the prompt appears, Ctrl-C is the only key the driver sends**, unless the
+//! caller names others. A board can show a boot menu in place of a plain countdown,
+//! and a menu acts on other keys.
 //! Enter runs the highlighted entry. From U-Boot 2025.10, a letter or a digit runs
 //! the entry it is the shortcut for. On an OpenWrt router, such an entry can
 //! install a bootloader. **\[DOC\]**
@@ -49,6 +50,15 @@
 //! A build with `AUTOBOOT_KEYED` stops only for its own key or string, and prints a
 //! notice of its own in place of the countdown banner. The driver names that in its
 //! error too. **\[DOC\]** (U-Boot's source, from 2016.01 to 2026.10.)
+//!
+//! A board that does not stop for Ctrl-C alone takes [`InterruptKeys`]. These are the
+//! keys its own countdown asks for, named by whoever knows the board. A vendor loader
+//! can want ESC, or a sequence such as Ctrl-C, `z`, `h`.
+//!
+//! Those keys go only to a countdown banner or an autoboot notice. They never go out
+//! once a boot menu has appeared, because a menu runs the entry a letter labels. A
+//! menu still gets Ctrl-C alone. A digit and Enter are never interrupt keys. Once the
+//! prompt appears, one Ctrl-C clears whatever the keys left on the command line.
 //!
 //! **When** the first Ctrl-C goes out is the caller's choice, an [`InterruptAt`].
 //! By default it goes out at once, so a board with `bootdelay=0`, which looks for a
@@ -244,8 +254,9 @@ pub struct Captured {
 
 /// When [`UBoot::interrupt_autoboot`] sends its first Ctrl-C.
 ///
-/// Either way, Ctrl-C is the only key sent before the prompt, and the first
-/// countdown banner or boot menu is answered with one.
+/// Either way, the first countdown banner or boot menu is answered once. A menu gets
+/// Ctrl-C, and a countdown gets the [`InterruptKeys`], Ctrl-C unless the caller named
+/// others.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InterruptAt {
     /// At once, and again when the countdown banner appears.
@@ -286,6 +297,130 @@ impl InterruptAt {
                      once, or countdown, which waits for the countdown banner"
                 ))
             })
+    }
+}
+
+/// The most keys an [`InterruptKeys`] holds. An autoboot stop string is a few
+/// characters, and a longer sequence is more likely a mistake than a key.
+pub const MAX_INTERRUPT_KEYS: usize = 16;
+
+/// The keys [`UBoot::interrupt_autoboot`] sends to a countdown.
+///
+/// The default is Ctrl-C alone, which stops a mainline countdown and closes a boot
+/// menu. A board whose countdown wants other keys is given them here, by name. A
+/// vendor loader can ask for ESC, and a build with `AUTOBOOT_KEYED` stops only for
+/// its own string. pyrographer keeps no catalog of boards, so the person names the
+/// keys and nothing guesses them.
+///
+/// The keys answer the first countdown banner or autoboot notice, and never a boot
+/// menu, as the [module documentation](self#interrupting-autoboot) says. The first
+/// key sent at once under [`InterruptAt::Start`] is still Ctrl-C, because nothing is
+/// known yet about what is reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterruptKeys {
+    bytes: Vec<u8>,
+}
+
+impl Default for InterruptKeys {
+    fn default() -> Self {
+        Self {
+            bytes: INTERRUPT.to_vec(),
+        }
+    }
+}
+
+impl InterruptKeys {
+    /// Read keys named in order and separated by commas, as in `ctrl-c,z,h`.
+    ///
+    /// Each name is `ctrl-c`, `esc` or `space`, or letters typed as they are written,
+    /// such as `s` or `stop`. Letters keep their case. A named key is matched first,
+    /// so the letters e, s and c are written `e,s,c`. A digit and Enter are refused,
+    /// because from U-Boot 2025.10 a boot menu runs the entry a digit labels, and
+    /// Enter runs the highlighted one.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let mut bytes = Vec::new();
+        for name in spec.split(',').map(str::trim) {
+            match name.to_ascii_lowercase().as_str() {
+                "" => {
+                    return Err(Error::InvalidRequest(format!(
+                        "{spec:?} names an empty key. Separate keys with single commas, as in \
+                         ctrl-c,z,h"
+                    )));
+                }
+                "ctrl-c" => bytes.push(0x03),
+                "esc" => bytes.push(0x1b),
+                "space" => bytes.push(b' '),
+                "enter" | "return" | "cr" | "lf" => {
+                    return Err(Error::InvalidRequest(
+                        "Enter is never an interrupt key. A boot menu runs its highlighted entry \
+                         on Enter"
+                            .to_string(),
+                    ));
+                }
+                _ => {
+                    for c in name.chars() {
+                        if c.is_ascii_digit() {
+                            return Err(Error::InvalidRequest(format!(
+                                "{c:?} is a digit, and a digit is never an interrupt key. From \
+                                 U-Boot 2025.10 a boot menu runs the entry a digit labels"
+                            )));
+                        }
+                        if !c.is_ascii_alphabetic() {
+                            return Err(Error::InvalidRequest(format!(
+                                "{c:?} is not a key pyrographer sends. An interrupt key is \
+                                 ctrl-c, esc, space, or letters"
+                            )));
+                        }
+                        bytes.push(c as u8);
+                    }
+                }
+            }
+        }
+        if bytes.len() > MAX_INTERRUPT_KEYS {
+            return Err(Error::InvalidRequest(format!(
+                "{spec:?} names {} keys, and an interrupt takes at most {MAX_INTERRUPT_KEYS}",
+                bytes.len()
+            )));
+        }
+        Ok(Self { bytes })
+    }
+
+    /// The bytes that go out, in order.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Whether these are the default, Ctrl-C alone.
+    pub fn is_ctrl_c(&self) -> bool {
+        self.bytes == INTERRUPT
+    }
+
+    /// The keys in the form [`parse`](Self::parse) reads, as in `ctrl-c,z,h`.
+    pub fn spec(&self) -> String {
+        self.bytes
+            .iter()
+            .map(|&byte| match byte {
+                0x03 => "ctrl-c".to_string(),
+                0x1b => "esc".to_string(),
+                b' ' => "space".to_string(),
+                letter => char::from(letter).to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// The keys as a sentence names them, as in "Ctrl-C, z, h".
+    pub fn describe(&self) -> String {
+        self.bytes
+            .iter()
+            .map(|&byte| match byte {
+                0x03 => "Ctrl-C".to_string(),
+                0x1b => "Esc".to_string(),
+                b' ' => "Space".to_string(),
+                letter => char::from(letter).to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -486,6 +621,7 @@ pub struct UBoot<S: Serial> {
     prompt: String,
     reads: u32,
     interrupt_at: InterruptAt,
+    interrupt_keys: InterruptKeys,
 }
 
 impl<S: Serial> UBoot<S> {
@@ -502,6 +638,7 @@ impl<S: Serial> UBoot<S> {
             prompt: DEFAULT_PROMPT.to_string(),
             reads: DEFAULT_READS,
             interrupt_at: InterruptAt::Start,
+            interrupt_keys: InterruptKeys::default(),
         }
     }
 
@@ -514,6 +651,12 @@ impl<S: Serial> UBoot<S> {
     /// Send the first Ctrl-C at another moment. See [`InterruptAt`].
     pub fn with_interrupt_at(mut self, at: InterruptAt) -> Self {
         self.interrupt_at = at;
+        self
+    }
+
+    /// Answer the countdown with other keys than Ctrl-C. See [`InterruptKeys`].
+    pub fn with_interrupt_keys(mut self, keys: InterruptKeys) -> Self {
+        self.interrupt_keys = keys;
         self
     }
 
@@ -542,7 +685,10 @@ impl<S: Serial> UBoot<S> {
     /// Stop the autoboot countdown, or close a boot menu, and reach the prompt.
     ///
     /// It sends Ctrl-C ([`INTERRUPT`]) and nothing else, for the reasons in the
-    /// [module documentation](self#interrupting-autoboot). Ctrl-C at a prompt only
+    /// [module documentation](self#interrupting-autoboot). Named [`InterruptKeys`] are
+    /// the exception. They go to the first countdown banner or autoboot notice, and a
+    /// boot menu gets Ctrl-C in their place. Once they went out, one Ctrl-C at the
+    /// prompt clears whatever they left on the line. Ctrl-C at a prompt only
     /// brings another prompt, so the call is idempotent against a board already at
     /// one.
     ///
@@ -614,9 +760,17 @@ impl<S: Serial> UBoot<S> {
             self.console.consume(&found);
 
             match found.pattern {
-                0 => return Ok(()),
+                0 => {
+                    // Keys other than Ctrl-C can outlast the countdown and land on the
+                    // command line, where the next command would follow them.
+                    if shown.keys_sent {
+                        self.stop(sink).await?;
+                    }
+                    return Ok(());
+                }
                 // A countdown or a menu: the board is reading keys now. The first
-                // of the two is answered, once.
+                // of the two is answered, once. A menu gets Ctrl-C, whatever the
+                // keys are, because it runs the entry a letter labels.
                 1 | 2 => {
                     if found.pattern == 1 {
                         shown.banner = true;
@@ -625,12 +779,31 @@ impl<S: Serial> UBoot<S> {
                     }
                     if !shown.answered {
                         shown.answered = true;
-                        self.serial.write_all(INTERRUPT).await?;
+                        if shown.menu {
+                            self.serial.write_all(INTERRUPT).await?;
+                        } else {
+                            self.send_interrupt_keys(&mut shown).await?;
+                        }
                     }
                 }
-                _ => shown.notice = true,
+                // A notice of the board's own: only keys a person named answer it.
+                _ => {
+                    shown.notice = true;
+                    if !shown.answered && !shown.menu && !self.interrupt_keys.is_ctrl_c() {
+                        shown.answered = true;
+                        self.send_interrupt_keys(&mut shown).await?;
+                    }
+                }
             }
         }
+    }
+
+    /// Send the interrupt keys to a countdown, and note when they are other than
+    /// Ctrl-C.
+    async fn send_interrupt_keys(&mut self, shown: &mut Shown) -> Result<()> {
+        self.serial.write_all(self.interrupt_keys.bytes()).await?;
+        shown.keys_sent = !self.interrupt_keys.is_ctrl_c();
+        Ok(())
     }
 
     /// Run one command and return what it printed.
@@ -1504,7 +1677,12 @@ impl<S: Serial> UBoot<S> {
     /// Say why an interrupt never reached the prompt, from what the console showed
     /// while it waited.
     fn not_interrupted(&self, shown: Shown, received: u64) -> Error {
-        let cause = if shown.menu {
+        let cause = if shown.keys_sent {
+            format!(
+                "The interrupt keys ({}) went out at the board's countdown, and the prompt did                  not follow. Check the keys against what the board asks for. A loader whose                  vendor locked it ignores every key.",
+                self.interrupt_keys.describe()
+            )
+        } else if shown.menu {
             "The board is showing U-Boot's boot menu, and Ctrl-C did not close it. A boot \
              menu from U-Boot 2021.01 or earlier has no key that closes it. Choose its \
              \"U-Boot console\" entry at a terminal, then run this again. pyrographer does \
@@ -1513,8 +1691,8 @@ impl<S: Serial> UBoot<S> {
         } else if shown.notice && !shown.banner {
             "The board printed an autoboot notice of its own, not U-Boot's \"Hit any key to \
              stop autoboot\". A U-Boot built with AUTOBOOT_KEYED stops only for its own key \
-             or string, and pyrographer sends only Ctrl-C. Stop the autoboot at a terminal \
-             with that key, then run this again."
+             or string, and pyrographer sends only Ctrl-C until it is given other keys. Name \
+             the board's key or string as the interrupt keys, then run this again."
                 .to_string()
         } else {
             self.prompt_hint()
@@ -1545,10 +1723,12 @@ struct Shown {
     banner: bool,
     /// A boot menu.
     menu: bool,
-    /// Whether the first banner or menu has been answered with a Ctrl-C.
+    /// Whether the first banner, menu or notice has been answered.
     answered: bool,
     /// An autoboot notice other than the countdown banner.
     notice: bool,
+    /// Whether interrupt keys other than Ctrl-C went out.
+    keys_sent: bool,
 }
 
 /// Check a boot order, and return the tidied form that will be set.
@@ -1890,6 +2070,169 @@ mod tests {
             InterruptAt::parse("banner"),
             Err(Error::InvalidRequest(_))
         ));
+    }
+
+    /// Keys are read by name, in order, and render back to the same names.
+    #[test]
+    fn interrupt_keys_are_read_by_name_in_order() {
+        let keys = InterruptKeys::parse("ctrl-c,z,h").unwrap();
+        assert_eq!(keys.bytes(), &[0x03, b'z', b'h']);
+        assert_eq!(keys.describe(), "Ctrl-C, z, h");
+        assert_eq!(keys.spec(), "ctrl-c,z,h");
+        assert_eq!(InterruptKeys::parse(&keys.spec()).unwrap(), keys);
+
+        assert_eq!(InterruptKeys::parse("ESC").unwrap().bytes(), &[0x1b]);
+        assert_eq!(
+            InterruptKeys::parse(" esc , ctrl-c ").unwrap().bytes(),
+            &[0x1b, 0x03]
+        );
+        assert_eq!(InterruptKeys::parse("space").unwrap().bytes(), b" ");
+        assert_eq!(InterruptKeys::parse("Stop").unwrap().bytes(), b"Stop");
+        assert_eq!(InterruptKeys::parse("e,s,c").unwrap().bytes(), b"esc");
+
+        assert_eq!(InterruptKeys::default().bytes(), INTERRUPT);
+        assert!(InterruptKeys::default().is_ctrl_c());
+        assert!(InterruptKeys::parse("ctrl-c").unwrap().is_ctrl_c());
+        assert!(!keys.is_ctrl_c());
+    }
+
+    /// A digit and Enter run boot-menu entries, so neither is ever a key. Nor is
+    /// anything outside the vocabulary, an empty name, or a sequence too long to
+    /// be one.
+    #[test]
+    fn interrupt_keys_refuse_what_would_run_a_menu_entry() {
+        for spec in [
+            "1",
+            "ctrl-c,6",
+            "s1",
+            "enter",
+            "ctrl-c,CR",
+            "z,,h",
+            "",
+            "ctrl-x",
+            "!",
+            "\r",
+            "abcdefghijklmnopq",
+        ] {
+            assert!(
+                matches!(InterruptKeys::parse(spec), Err(Error::InvalidRequest(_))),
+                "{spec:?} was read as keys"
+            );
+        }
+        let Err(Error::InvalidRequest(message)) = InterruptKeys::parse("ctrl-c,7") else {
+            panic!("a digit was read as a key");
+        };
+        assert!(message.contains("2025.10"), "{message}");
+    }
+
+    /// Named keys answer the countdown banner in one write, and the Ctrl-C sent at
+    /// once is still Ctrl-C alone. Once the prompt appears, one Ctrl-C clears
+    /// whatever the keys left on the line, and the new prompt ends the wait.
+    #[test]
+    fn named_keys_answer_the_countdown_and_the_line_is_cleared() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"Hit any key to stop autoboot:  3 ".to_vec()),
+            SerialStep::ExpectTx(vec![0x03, b'z', b'h']),
+            SerialStep::Rx(b"\x08\x08\x08 0 \r\nRTL9300# zh".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\nRTL9300# ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("RTL9300# ")
+            .with_interrupt_keys(InterruptKeys::parse("ctrl-c,z,h").unwrap());
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the keys stopped the countdown");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A keyed autoboot prints a notice of its own. Named keys answer it, where
+    /// Ctrl-C alone leaves it unanswered.
+    #[test]
+    fn named_keys_answer_a_keyed_autoboot_notice() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(
+                b"Net:   eth0\r\nAutoboot in 3 seconds, to stop use 's' key\r\n".to_vec(),
+            ),
+            SerialStep::ExpectTx(b"s".to_vec()),
+            SerialStep::Rx(b"=> ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_interrupt_keys(InterruptKeys::parse("s").unwrap());
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the keyed autoboot stopped");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A boot menu gets Ctrl-C whatever the named keys are, because it runs the
+    /// entry a letter labels. Its own countdown banner follows its statusline, and is
+    /// not answered again. No named key went out, so the line needs no clearing.
+    #[test]
+    fn a_boot_menu_gets_ctrl_c_whatever_the_named_keys_are() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(R3_MENU.to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"\x1b[15;1H\x1b[2K\x1b[?25h\x1b[2J\x1b[1;1HMT7986> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("MT7986> ")
+            .with_interrupt_keys(InterruptKeys::parse("ctrl-c,z,h").unwrap());
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the menu closed to the prompt");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// Interrupting at the countdown with named keys sends nothing during the boot
+    /// log, and the keys once the banner appears.
+    #[test]
+    fn named_keys_wait_for_the_countdown_when_asked_to() {
+        let steps = vec![
+            SerialStep::Rx(b"U-Boot 2011.12\r\nDRAM:  256 MiB\r\n".to_vec()),
+            SerialStep::Rx(b"Hit Esc key to stop autoboot:  1 ".to_vec()),
+            SerialStep::ExpectTx(vec![0x1b]),
+            SerialStep::Rx(b"\x08\x08\x08 0 \r\nRTL9300# ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\nRTL9300# ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("RTL9300# ")
+            .with_interrupt_at(InterruptAt::Countdown)
+            .with_interrupt_keys(InterruptKeys::parse("esc").unwrap());
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("Esc stopped the countdown");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// Keys that went out and brought no prompt are named in the error, ahead of
+    /// the prompt hint, because the keys are the likelier cause.
+    #[test]
+    fn named_keys_that_bring_no_prompt_are_named() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"Hit any key to stop autoboot:  3 ".to_vec()),
+            SerialStep::ExpectTx(vec![0x03, b'z', b'h']),
+            SerialStep::Rx(b"\x08\x08\x08 2 ".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("RTL9300# ")
+            .with_reads(2)
+            .with_interrupt_keys(InterruptKeys::parse("ctrl-c,z,h").unwrap());
+        let result = pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(message.contains("Ctrl-C, z, h"), "{message}");
+        assert!(
+            !message.contains("Boards use different prompts"),
+            "{message}"
+        );
+        uboot.into_serial().assert_drained();
     }
 
     /// What `md.b` prints for `bytes` at `address`, as U-Boot 2014.04 lays it out:
