@@ -426,6 +426,22 @@ pub enum Error {
         file: u32,
     },
 
+    /// The bytes held from an earlier capture are not what the board holds now.
+    ///
+    /// A resumed capture asks the board's `crc32` of the range it already holds,
+    /// and the two CRC-32s differ. The held bytes come from another capture, or the
+    /// board's RAM there has changed since they were read. Nothing more was read.
+    ResumeMismatch {
+        /// Where the held bytes begin on the board.
+        address: u64,
+        /// How many bytes are held.
+        bytes: u64,
+        /// The board's CRC-32 of those bytes.
+        board: u32,
+        /// The CRC-32 of the bytes held.
+        held: u32,
+    },
+
     /// The caller asked for something the backend cannot address.
     ///
     /// Examples are a read that is not a whole number of sectors, and a range that
@@ -667,6 +683,13 @@ impl Error {
                 "the board received other bytes than the file holds. U-Boot checks neither a TFTP \
                  load nor a YMODEM one end to end, so damage on the way arrives unnoticed. Nothing \
                  was written to the board's storage. Send the file again."
+                    .to_string(),
+            ),
+            Error::ResumeMismatch { .. } => Some(
+                "the bytes held are not this range's. They are from another capture, or the \
+                 board's RAM there changed since they were read: RAM that a command filled from \
+                 flash holds other bytes after a reset, until it is filled again. Nothing more \
+                 was read. Capture the range from the beginning."
                     .to_string(),
             ),
             Error::FlashRemapped { .. } => Some(
@@ -931,6 +954,16 @@ impl fmt::Display for Error {
                 f,
                 "the board's RAM at {address:#x} has a CRC-32 of {board:08x} over {bytes} bytes, \
                  and the file's is {file:08x}"
+            ),
+            Error::ResumeMismatch {
+                address,
+                bytes,
+                board,
+                held,
+            } => write!(
+                f,
+                "the board's RAM at {address:#x} has a CRC-32 of {board:08x} over {bytes} bytes, \
+                 and the bytes held from an earlier capture have {held:08x}"
             ),
             Error::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             Error::Io(m) => write!(f, "I/O error: {m}"),

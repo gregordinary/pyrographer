@@ -121,6 +121,15 @@
 //! prints five characters for each byte. That suits a partition of a few MiB, such
 //! as the one holding a router's calibration data, and not a whole flash.
 //!
+//! A capture can continue one that stopped. [`UBoot::resume_capture`] takes the
+//! first bytes of the range that the caller already holds, and their CRC-32. Before
+//! it reads anything, it asks the board's `crc32` of the same bytes. It goes on from
+//! where they end only if the two agree.
+//!
+//! The board vouches for the bytes. A file cut short partway through a write is
+//! caught that way, and so is RAM that holds other bytes than it did. A board with no
+//! `crc32` cannot vouch for them, and a capture from it starts from the beginning.
+//!
 //! # Exit status
 //!
 //! U-Boot's hush shell sets `$?`. Whether a given build has hush or the simple
@@ -282,17 +291,32 @@ impl CaptureCheck {
 /// What a [`UBoot::capture`] read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Captured {
-    /// The first address read.
+    /// The first address of the range.
     pub address: u64,
-    /// How many bytes were read and written out.
+    /// How many bytes the range holds: those [`held`](Self::held) from an earlier
+    /// capture, and those read and written out this time.
     pub bytes: u64,
-    /// The CRC-32 of all of them, the value `crc32 <address> <bytes>` prints on the
-    /// board for the same range.
+    /// How many bytes at the start of the range were held from an earlier capture,
+    /// vouched for by the board's `crc32`, and not read again. Zero for a capture
+    /// from the beginning.
+    pub held: u64,
+    /// The CRC-32 of the whole range, the value `crc32 <address> <bytes>` prints on
+    /// the board for it.
     pub crc32: u32,
-    /// How each chunk was checked.
+    /// How each chunk read this time was checked.
     pub check: CaptureCheck,
     /// How many chunks were read again because they disagreed at first.
     pub retries: u32,
+}
+
+/// What a caller already holds of a capture it continues with
+/// [`UBoot::resume_capture`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resume {
+    /// How many bytes from the start of the range are held.
+    pub held: u64,
+    /// Their CRC-32, as [`crc32`] computes it.
+    pub crc32: u32,
 }
 
 /// When [`UBoot::interrupt_autoboot`] sends its first Ctrl-C.
@@ -921,7 +945,9 @@ impl<S: Serial> UBoot<S> {
     ///
     /// A chunk that still disagrees after [`CAPTURE_RETRIES`] more reads returns
     /// [`Error::Protocol`] naming the chunk. The bytes before it are already in
-    /// `out`, and the caller decides what to do with a partial capture.
+    /// `out`, and the caller decides what to do with a partial capture. Every chunk
+    /// in `out` has been checked, so [`resume_capture`](Self::resume_capture) can
+    /// continue from them.
     pub async fn capture(
         &mut self,
         address: u64,
@@ -931,22 +957,129 @@ impl<S: Serial> UBoot<S> {
         sink: ConsoleSink<'_>,
         cancel: &Cancel,
     ) -> Result<Captured> {
-        if len == 0 {
-            return Err(Error::InvalidRequest(
-                "a capture needs a length of at least one byte".to_string(),
-            ));
-        }
-        if address.checked_add(len).is_none() {
+        check_capture_range(address, len)?;
+        self.capture_from(
+            address,
+            len,
+            Resume::default(),
+            None,
+            out,
+            progress,
+            sink,
+            cancel,
+        )
+        .await
+    }
+
+    /// Continue a capture of `len` bytes from `address`, of which the caller already
+    /// holds the first [`Resume::held`].
+    ///
+    /// The board vouches for those bytes first. The driver types `crc32` over them
+    /// and compares its answer with [`Resume::crc32`], before it reads anything. A
+    /// difference is [`Error::ResumeMismatch`], and nothing is written to `out`.
+    /// Otherwise it reads the rest as [`capture`](Self::capture) does, and `out`
+    /// receives only the bytes after the held ones. The [`Captured`] it returns
+    /// describes the whole range, its CRC-32 included. [`Progress`] counts the bytes
+    /// read this time.
+    ///
+    /// A board with no `crc32` cannot vouch for the held bytes, and the call returns
+    /// [`Error::InvalidRequest`] after that one command. A [`Resume`] holding nothing
+    /// is a capture from the beginning.
+    // A resumed capture takes what `capture` takes and what is already held.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_capture(
+        &mut self,
+        address: u64,
+        len: u64,
+        resume: Resume,
+        out: &mut dyn ImageWriter,
+        progress: ProgressSink<'_>,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<Captured> {
+        check_capture_range(address, len)?;
+        if resume.held > len {
             return Err(Error::InvalidRequest(format!(
-                "{len:#x} bytes from {address:#x} run past the end of the address space"
+                "{:#x} bytes are held of a capture {len:#x} bytes long, so they are from \
+                 another capture",
+                resume.held
             )));
         }
+        let check = if resume.held == 0 {
+            None
+        } else {
+            self.vouch(address, resume, sink, cancel).await?;
+            Some(CaptureCheck::BoardCrc32)
+        };
+        self.capture_from(address, len, resume, check, out, progress, sink, cancel)
+            .await
+    }
 
-        progress(Progress::Started { total_bytes: len });
-        let mut check = None;
-        let mut whole = 0u32;
+    /// Ask the board's `crc32` whether it holds the bytes a resumed capture begins
+    /// with.
+    async fn vouch(
+        &mut self,
+        address: u64,
+        resume: Resume,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let command = format!("crc32 {address:#x} {:#x}", resume.held);
+        let printed = self.run(&command, sink, cancel).await?;
+        let Some(sum) = uboot_reply::crc32(&printed) else {
+            if uboot_reply::unknown_command(&printed) {
+                return Err(Error::InvalidRequest(
+                    "this board has no crc32, so it cannot vouch for the bytes held from an \
+                     earlier capture. Capture the range from the beginning instead."
+                        .to_string(),
+                ));
+            }
+            return Err(Error::Protocol(format!(
+                "`{command}` printed something pyrographer does not read as a checksum: {}",
+                text(&printed)
+            )));
+        };
+        if !sum.covers(address, resume.held) {
+            return Err(Error::Protocol(format!(
+                "`{command}` answered for {:#x} to {:#x}, not the range it was asked for",
+                sum.first, sum.last
+            )));
+        }
+        if sum.value != resume.crc32 {
+            return Err(Error::ResumeMismatch {
+                address,
+                bytes: resume.held,
+                board: sum.value,
+                held: resume.crc32,
+            });
+        }
+        Ok(())
+    }
+
+    /// Read the range after the bytes `resume` holds, a chunk at a time, each one
+    /// checked, and continue its CRC-32 from theirs.
+    ///
+    /// `check` is how earlier chunks were checked, if anything is known of it.
+    // The loop behind both captures takes theirs, and what a resumed one knows.
+    #[allow(clippy::too_many_arguments)]
+    async fn capture_from(
+        &mut self,
+        address: u64,
+        len: u64,
+        resume: Resume,
+        mut check: Option<CaptureCheck>,
+        out: &mut dyn ImageWriter,
+        progress: ProgressSink<'_>,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<Captured> {
+        let to_read = len - resume.held;
+        progress(Progress::Started {
+            total_bytes: to_read,
+        });
+        let mut whole = resume.crc32;
         let mut retries = 0u32;
-        let mut done = 0u64;
+        let mut done = resume.held;
         while done < len {
             if cancel.is_canceled() {
                 return Err(Error::Canceled);
@@ -990,16 +1123,19 @@ impl<S: Serial> UBoot<S> {
             whole = crc32_update(whole, &bytes);
             done += n;
             progress(Progress::Advanced {
-                done_bytes: done,
-                total_bytes: len,
+                done_bytes: done - resume.held,
+                total_bytes: to_read,
             });
         }
         out.flush().await?;
-        progress(Progress::Finished { done_bytes: done });
+        progress(Progress::Finished {
+            done_bytes: to_read,
+        });
 
         Ok(Captured {
             address,
             bytes: len,
+            held: resume.held,
             crc32: whole,
             check: check.unwrap_or(CaptureCheck::BoardCrc32),
             retries,
@@ -1881,6 +2017,22 @@ fn seen(index: usize) -> Seen {
     }
 }
 
+/// Refuse a capture of nothing, or of a range past the end of the address space,
+/// before anything is typed.
+fn check_capture_range(address: u64, len: u64) -> Result<()> {
+    if len == 0 {
+        return Err(Error::InvalidRequest(
+            "a capture needs a length of at least one byte".to_string(),
+        ));
+    }
+    if address.checked_add(len).is_none() {
+        return Err(Error::InvalidRequest(format!(
+            "{len:#x} bytes from {address:#x} run past the end of the address space"
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse a command the driver cannot type and check, before any byte goes out.
 ///
 /// A command is printable ASCII. A control character would act on the line: a
@@ -2718,6 +2870,166 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    /// Run a resumed capture against `steps`, returning what it reported and wrote,
+    /// and the serial line so a test can check it was used up.
+    fn resumed(
+        steps: Vec<SerialStep>,
+        address: u64,
+        len: u64,
+        held: &[u8],
+    ) -> (Result<Captured>, Vec<u8>, Vec<Progress>, ScriptedSerial) {
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let mut out = crate::image::SyncWriter::new(Vec::new());
+        let mut events = Vec::new();
+        let resume = Resume {
+            held: held.len() as u64,
+            crc32: crate::codec::crc::crc32(held),
+        };
+        let result = pollster::block_on(uboot.resume_capture(
+            address,
+            len,
+            resume,
+            &mut out,
+            &mut |event| events.push(event),
+            &mut |_| {},
+            &Cancel::new(),
+        ));
+        (result, out.into_inner(), events, uboot.into_serial())
+    }
+
+    /// A resumed capture asks the board's crc32 of what is held, and only then reads
+    /// on. The file receives the rest, and the report covers the whole range.
+    #[test]
+    fn a_resumed_capture_reads_on_once_the_board_vouches_for_what_is_held() {
+        let address = 0x8180_0000u64;
+        let ram = some_ram(2 * CAPTURE_CHUNK as usize + 0x30);
+        let (held, rest) = ram.split_at(CAPTURE_CHUNK as usize);
+        let (second, third) = rest.split_at(CAPTURE_CHUNK as usize);
+        let second_at = address + CAPTURE_CHUNK;
+        let third_at = second_at + CAPTURE_CHUNK;
+        let steps = script![
+            typed("crc32 0x81800000 0x10000"),
+            answered(&crc_line(address, held)),
+            typed("md.b 0x81810000 0x10000"),
+            answered(&md_lines(second_at, second)),
+            typed("crc32 0x81810000 0x10000"),
+            answered(&crc_line(second_at, second)),
+            typed("md.b 0x81820000 0x30"),
+            answered(&md_lines(third_at, third)),
+            typed("crc32 0x81820000 0x30"),
+            answered(&crc_line(third_at, third)),
+        ];
+        let (result, written, events, serial) = resumed(steps, address, ram.len() as u64, held);
+        let captured = result.expect("the held chunk was vouched for and the rest agreed");
+        serial.assert_drained();
+        assert_eq!(written, rest, "only what was not held is written");
+        assert_eq!(captured.bytes, ram.len() as u64);
+        assert_eq!(captured.held, CAPTURE_CHUNK);
+        assert_eq!(captured.crc32, crate::codec::crc::crc32(&ram));
+        assert_eq!(captured.check, CaptureCheck::BoardCrc32);
+        assert_eq!(
+            events.first(),
+            Some(&Progress::Started {
+                total_bytes: rest.len() as u64
+            }),
+            "progress counts what is read this time"
+        );
+    }
+
+    /// Held bytes the board does not vouch for stop the capture before anything is
+    /// read, and the error carries both checksums.
+    #[test]
+    fn a_resume_the_board_does_not_vouch_for_reads_nothing() {
+        let ram = some_ram(0x40);
+        let mut changed = ram[..0x20].to_vec();
+        changed[3] ^= 0x10;
+        let steps = script![
+            typed("crc32 0x400 0x20"),
+            answered(&crc_line(0x400, &changed)),
+        ];
+        let (result, written, _, serial) = resumed(steps, 0x400, 0x40, &ram[..0x20]);
+        serial.assert_drained();
+        let Err(Error::ResumeMismatch {
+            address,
+            bytes,
+            board,
+            held,
+        }) = result
+        else {
+            panic!("{result:?}");
+        };
+        assert_eq!((address, bytes), (0x400, 0x20));
+        assert_eq!(board, crate::codec::crc::crc32(&changed));
+        assert_eq!(held, crate::codec::crc::crc32(&ram[..0x20]));
+        assert!(
+            written.is_empty(),
+            "nothing is read past held bytes in doubt"
+        );
+    }
+
+    /// A board with no crc32 cannot vouch for held bytes, and says so after the one
+    /// command that found out.
+    #[test]
+    fn a_resume_on_a_board_without_crc32_is_refused() {
+        let ram = some_ram(0x40);
+        let steps = script![
+            typed("crc32 0x400 0x20"),
+            answered("Unknown command 'crc32' - try 'help'\r\n"),
+        ];
+        let (result, written, _, serial) = resumed(steps, 0x400, 0x40, &ram[..0x20]);
+        serial.assert_drained();
+        let Err(Error::InvalidRequest(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(message.contains("no crc32"), "{message}");
+        assert!(written.is_empty());
+    }
+
+    /// A resume that holds the whole range has nothing left to read. The board
+    /// vouches for it, and the report covers it all.
+    #[test]
+    fn a_resume_that_holds_the_whole_range_only_asks_the_board() {
+        let ram = some_ram(0x40);
+        let steps = script![typed("crc32 0x400 0x40"), answered(&crc_line(0x400, &ram))];
+        let (result, written, _, serial) = resumed(steps, 0x400, 0x40, &ram);
+        serial.assert_drained();
+        let captured = result.expect("the board vouched for the whole range");
+        assert!(written.is_empty());
+        assert_eq!((captured.bytes, captured.held), (0x40, 0x40));
+        assert_eq!(captured.crc32, crate::codec::crc::crc32(&ram));
+    }
+
+    /// More held than the range holds cannot be this capture's, and is refused
+    /// before anything is typed.
+    #[test]
+    fn more_held_than_the_range_holds_is_refused() {
+        let ram = some_ram(0x40);
+        let (result, _, _, serial) = resumed(vec![], 0x400, 0x20, &ram);
+        serial.assert_drained();
+        assert!(
+            matches!(result, Err(Error::InvalidRequest(_))),
+            "{result:?}"
+        );
+    }
+
+    /// A resume that holds nothing is a capture from the beginning, and asks the
+    /// board nothing first.
+    #[test]
+    fn a_resume_that_holds_nothing_is_a_capture_from_the_beginning() {
+        let ram = some_ram(0x20);
+        let steps = script![
+            typed("md.b 0x400 0x20"),
+            answered(&md_lines(0x400, &ram)),
+            typed("crc32 0x400 0x20"),
+            answered(&crc_line(0x400, &ram)),
+        ];
+        let (result, written, _, serial) = resumed(steps, 0x400, 0x20, &[]);
+        serial.assert_drained();
+        let captured = result.expect("a capture from the beginning");
+        assert_eq!(written, ram);
+        assert_eq!(captured.held, 0);
     }
 
     /// A far end that prints `chunks`, one per read, whatever it is sent, and then

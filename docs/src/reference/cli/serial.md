@@ -562,9 +562,23 @@ same chunk and compares the board's answer with the CRC-32 of what arrived. On a
 again, up to three more times.
 
 The bytes go to `<file>.partial`, which is renamed to `<file>` only once the whole range has
-arrived. A capture that stops leaves `<file>` as it was. An existing file is refused unless
-`--force` is given. None of the bytes are printed, because RAM can hold a board's secrets, and
+arrived. A capture that stops leaves `<file>` as it was. An existing `<file>` is refused unless
+`--force` is given. An existing `<file>.partial` is refused too, unless `--resume` continues it or
+`--force` replaces it. None of the bytes are printed, because RAM can hold a board's secrets, and
 an error names addresses rather than bytes. A `--wire-log` does record them.
+
+`--resume` continues a capture that stopped, from the `<file>.partial` it left:
+
+```sh
+pyrographer uboot --port /dev/ttyUSB0 --capture 0x40400000 --length 0x410e1 --out captured.bin --resume
+```
+
+A capture writes each chunk only once it is checked, so `uboot` cuts the file back to its last
+whole chunk. It then types `crc32` over the bytes the file keeps, and reads on only if the board's
+answer matches them. The board vouches for those bytes. A file cut short partway through a write
+is caught this way, and so is RAM that holds other bytes after a reset. A board with no `crc32`
+cannot vouch for them, and `--resume` refuses there. With no `<file>.partial`, `--resume` starts at
+the beginning, so a script can pass it every time.
 
 `--capture` types `md.b` and `crc32`, which read RAM and write nothing. To capture a part of the
 board's flash, load it into RAM first with `--cmd`, using the command the board's U-Boot has for
