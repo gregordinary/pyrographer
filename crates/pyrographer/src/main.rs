@@ -35,7 +35,7 @@ use pyrographer_core::firmware::{self, Package};
 use pyrographer_core::image::{SyncReader, SyncWriter};
 use pyrographer_core::layout::{Layout, ListTarget};
 use pyrographer_core::partition::{Partition, PartitionTable, TableFormat};
-use pyrographer_core::progress::{Cancel, Progress};
+use pyrographer_core::progress::{Cancel, Progress, describe_seconds, seconds_left};
 use pyrographer_core::recovery::{self, RecoveryPlan, RecoveryRequest};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{
@@ -6360,11 +6360,13 @@ fn clone_raw_lba_unsupported() -> Error {
 }
 
 /// The width the in-place progress line is padded to, past the longest line it
-/// prints (`  100.0%  116.48 GiB of 116.48 GiB  26.00 MiB/s` is ~50 columns).
+/// prints (`  99.9%  116.48 GiB of 116.48 GiB  26.00 MiB/s  999h 59m left` is 66
+/// columns), and short of an 80-column terminal, where a wrapped line would break
+/// the rewind.
 ///
 /// A shorter frame, rewound with `\r`, then overwrites the tail of the previous
 /// one with spaces.
-const PROGRESS_WIDTH: usize = 64;
+const PROGRESS_WIDTH: usize = 76;
 
 /// Renders [`Progress`] events to the terminal.
 ///
@@ -6419,12 +6421,15 @@ impl ProgressRenderer {
                 // showing (a fast rate settling from "12.3 MiB/s" to "2.27
                 // MiB/s" would strand "iB/s"). Padding past the longest line
                 // this prints overwrites that residue with spaces.
-                let line = format!(
+                let mut line = format!(
                     "  {percent:5.1}%  {} of {}  {}/s",
                     human_bytes(done_bytes),
                     human_bytes(total_bytes),
                     human_bytes(rate as u64),
                 );
+                if let Some(left) = seconds_left(done_bytes, total_bytes, elapsed) {
+                    line.push_str(&format!("  {} left", describe_seconds(left)));
+                }
                 eprint!("\r{line:<PROGRESS_WIDTH$}");
                 let _ = std::io::stderr().flush();
             }
@@ -6433,12 +6438,15 @@ impl ProgressRenderer {
                 if self.interactive {
                     eprintln!();
                 }
-                eprintln!(
-                    "{} {} in {:.1}s.",
-                    self.did,
-                    human_bytes(done_bytes),
-                    elapsed.as_secs_f64()
-                );
+                // Tenths of a second say something about a short job. A long one
+                // reads in minutes and hours.
+                let took = elapsed.as_secs_f64();
+                let took = if took < 60.0 {
+                    format!("{took:.1}s")
+                } else {
+                    describe_seconds(took)
+                };
+                eprintln!("{} {} in {took}.", self.did, human_bytes(done_bytes));
             }
         }
     }

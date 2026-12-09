@@ -553,7 +553,8 @@ CRC-32:       3cfa2317, the value `crc32 0x40400000 0x410e1` prints on the board
 ```
 
 The example is U-Boot in QEMU, whose console has no baud rate, and a real UART at 115200 moves
-about 2.3 KiB a second. `--capture` and `--length` are hexadecimal, as U-Boot reads them.
+about 2.3 KiB a second. `--capture` and `--length` are hexadecimal, as U-Boot reads them. While a
+capture runs, its progress line shows the time left at the rate so far.
 
 `uboot` reads the range 64 KiB at a time. It types `md.b` for each chunk and reads the hex back
 into bytes, checking that every line's address follows the last. It then types `crc32` for the

@@ -4,7 +4,9 @@
 //! moved by emitting [`Progress`] events to a sink the caller supplies. It checks
 //! a [`Cancel`] token between windows, so the caller can stop a transfer already
 //! running. The caller renders percentages, throughput and progress bars.
-//! Throughput needs a clock, and only the caller reads one.
+//! Throughput needs a clock, and only the caller reads one. [`seconds_left`] and
+//! [`describe_seconds`] turn the caller's clock into the time a job has left, worded
+//! once for every front-end.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,9 +111,60 @@ pub(crate) async fn settle(millis: u32) {
     }
 }
 
+/// How many seconds the rest of a job takes at the rate it has kept so far.
+///
+/// `elapsed` is the caller's clock, the seconds since the job began. Core reads no
+/// clock, because `Instant::now()` panics on `wasm32`. The answer is `None` before
+/// any bytes have moved, and once all of them have.
+pub fn seconds_left(done_bytes: u64, total_bytes: u64, elapsed: f64) -> Option<f64> {
+    if done_bytes == 0 || done_bytes >= total_bytes || elapsed <= 0.0 {
+        return None;
+    }
+    let rate = done_bytes as f64 / elapsed;
+    Some((total_bytes - done_bytes) as f64 / rate)
+}
+
+/// A span of seconds the way a person reads one: `42s`, `18m 05s`, or `5h 50m`.
+///
+/// It rounds to the second, and past an hour to the minute. A long job's estimate
+/// is good to the minute at best.
+pub fn describe_seconds(seconds: f64) -> String {
+    let whole = seconds.max(0.0).round() as u64;
+    if whole >= 3600 {
+        let minutes = (whole + 30) / 60;
+        format!("{}h {:02}m", minutes / 60, minutes % 60)
+    } else if whole >= 60 {
+        format!("{}m {:02}s", whole / 60, whole % 60)
+    } else {
+        format!("{whole}s")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The time left is what remains at the rate so far, and there is none to
+    /// give before a byte has moved, or after the last one.
+    #[test]
+    fn the_time_left_is_the_rest_at_the_rate_so_far() {
+        assert_eq!(seconds_left(100, 400, 10.0), Some(30.0));
+        assert_eq!(seconds_left(0, 400, 10.0), None);
+        assert_eq!(seconds_left(400, 400, 10.0), None);
+        assert_eq!(seconds_left(100, 400, 0.0), None);
+    }
+
+    /// Seconds under a minute, minutes and seconds under an hour, and hours and
+    /// minutes past one, the minutes rounded.
+    #[test]
+    fn a_span_reads_in_the_units_a_person_uses() {
+        assert_eq!(describe_seconds(42.4), "42s");
+        assert_eq!(describe_seconds(92.5), "1m 33s");
+        assert_eq!(describe_seconds(1085.0), "18m 05s");
+        assert_eq!(describe_seconds(21_475.0), "5h 58m");
+        assert_eq!(describe_seconds(3599.6), "1h 00m");
+        assert_eq!(describe_seconds(-3.0), "0s");
+    }
 
     #[test]
     fn clones_share_one_flag() {

@@ -24,7 +24,7 @@ use pyrographer_core::codec::rockusb::{ResetMode, StorageMedium};
 use pyrographer_core::discovery::{DeviceInfo, Mode};
 use pyrographer_core::fill::FillReport;
 use pyrographer_core::partition::{Partition, PartitionTable, TableFormat};
-use pyrographer_core::progress::Progress;
+use pyrographer_core::progress::{Progress, describe_seconds, seconds_left};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::uboot::{Gadget, InterruptAt};
 use pyrographer_core::verbs::{
@@ -3879,9 +3879,12 @@ fn progress_panel(ui: &mut egui::Ui, now: f64, job: &impl Measured, what: &Panel
         if let Some(fraction) = job.fraction() {
             let done = job.done_bytes();
             let total = job.total_bytes().unwrap_or(0);
+            let left = seconds_left(done, total, job.elapsed(now))
+                .map(|left| format!(", {} left", describe_seconds(left)))
+                .unwrap_or_default();
             let text = match job.rate(now) {
                 Some(rate) => format!(
-                    "{} of {}  ({}/s)",
+                    "{} of {}  ({}/s{left})",
                     human_bytes(done),
                     human_bytes(total),
                     human_bytes(rate as u64)
