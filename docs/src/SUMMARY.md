@@ -16,6 +16,7 @@
 
 - [Rockchip RK3576](boards/rk3576.md)
 - [Rockchip RK3588](boards/rk3588.md)
+- [Realtek RTL9300](boards/rtl9300.md)
 
 # Reference
 

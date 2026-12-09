@@ -375,8 +375,11 @@ pyrographer uboot --port /dev/ttyUSB0 --prompt 'ECNT> ' --interrupt-at countdown
 
 `--interrupt` names the keys a board's countdown asks for, in order and separated by commas. The
 default is `ctrl-c`. Three keys go by name: `ctrl-c`, `esc` and `space`. Letters are typed as
-written, case included. Some vendor loaders stop only for Esc, and a keyed build stops only for
-its own string. Hasivo's RTL930x switches stop for Ctrl-C, then `z`, then `h` `[COMMUNITY]`:
+written, case included.
+
+Some vendor loaders stop only for Esc, and a keyed build stops only for its own string. Hasivo's
+RTL930x switches stop for Ctrl-C, then `z`, then `h`. The sequence is measured on an
+S600WP-5XGT-1S+, typed by hand, and reported on other models `[COMMUNITY]`:
 
 ```sh
 pyrographer uboot --port /dev/ttyUSB0 --baud 38400 --prompt 'RTL9300#' --interrupt ctrl-c,z,h --cmd version
@@ -410,7 +413,9 @@ crc32 for 40000000 ... 400000ff ==> e417ec0a
 stays silent through a long DRAM calibration needs more than the default 30. A warm reboot of an
 RTL838x switch can stay silent for over 30 seconds `[COMMUNITY]`.
 
-The `uboot` driver is `[UNVERIFIED]` against hardware.
+`uboot --capture` has run on a Realtek RTL9300 switch, as
+[Hardware support](../../getting-started/hardware-support.md) records. The rest of the `uboot`
+driver is `[UNVERIFIED]` against hardware.
 
 ### Rebooting a running Linux
 
@@ -552,9 +557,10 @@ SHA-256:      2ce12a53e34c096e820b2028575574c95df76b4cfe1b3143d415ff34f5e0102b
 CRC-32:       3cfa2317, the value `crc32 0x40400000 0x410e1` prints on the board
 ```
 
-The example is U-Boot in QEMU, whose console has no baud rate, and a real UART at 115200 moves
-about 2.3 KiB a second. `--capture` and `--length` are hexadecimal, as U-Boot reads them. While a
-capture runs, its progress line shows the time left at the rate so far.
+The example is U-Boot in QEMU, whose console has no baud rate. A real UART at 115200 moves about
+2.3 KiB a second, and a Realtek switch's console at 38400 moves 708 bytes a second. `--capture`
+and `--length` are hexadecimal, as U-Boot reads them. While a capture runs, its progress line
+shows the time left at the rate so far.
 
 `uboot` reads the range 64 KiB at a time. It types `md.b` for each chunk and reads the hex back
 into bytes, checking that every line's address follows the last. It then types `crc32` for the
@@ -584,7 +590,9 @@ the beginning, so a script can pass it every time.
 `--capture` types `md.b` and `crc32`, which read RAM and write nothing. To capture a part of the
 board's flash, load it into RAM first with `--cmd`, using the command the board's U-Boot has for
 its flash. Read what that command prints before the capture. On some vendor loaders, a flash read
-that meets a worn block rewrites the bad-block table.
+that meets a worn block rewrites the bad-block table. Some SoCs map their NOR flash into the
+address space, and `--capture` reads it there with no command first. A Realtek RTL9300 maps its
+32 MiB at `0xb4000000`.
 
 `--capture-baud` runs the console faster for the capture, and puts it back at `--baud`
 afterward:

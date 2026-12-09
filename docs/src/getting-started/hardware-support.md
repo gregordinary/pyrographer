@@ -4,9 +4,11 @@ This page lists what has run against real hardware, and on which board. Everythi
 built and tested against a scripted device, which replays the bytes a real device sends. The
 reference pages carry the same evidence tags beside each command they describe.
 
-The board results here come from two Rockchip boards. The H96 Max M9 is an RK3576 TV box, and
-the NanoPi R6S is an RK3588S router board. [Rockchip RK3576](../boards/rk3576.md) and
-[Rockchip RK3588](../boards/rk3588.md) hold what is measured on each.
+The board results here come from two Rockchip boards and a switch. The H96 Max M9 is an RK3576
+TV box, and the NanoPi R6S is an RK3588S router board. The Hasivo S600WP-5XGT-1S+ is a 10G switch
+built on a Realtek RTL9300. [Rockchip RK3576](../boards/rk3576.md),
+[Rockchip RK3588](../boards/rk3588.md) and [Realtek RTL9300](../boards/rtl9300.md) hold what is
+measured on each.
 
 ## Evidence tags
 
@@ -86,9 +88,26 @@ These results come from
 | Writing the eMMC through either gadget | `[UNVERIFIED]` |
 | Booting from USB | `[UNVERIFIED]` |
 
-The U-Boot commands in these steps ran from a terminal program. `console`, `uboot` and `term`,
-which drive the same prompt, are `[UNVERIFIED]` against hardware. All three have run against
-mainline U-Boot in QEMU.
+The U-Boot commands in these steps ran from a terminal program. On a Rockchip board, `console`,
+`uboot` and `term`, which drive the same prompt, are `[UNVERIFIED]`. All three run against
+mainline U-Boot in QEMU, and `uboot` and `term` have run on the switch below.
+
+## A U-Boot prompt on a Realtek switch
+
+These results come from a Hasivo S600WP-5XGT-1S+, whose Realtek U-Boot 2011.12 answers at
+38400 baud:
+
+| Command | On hardware |
+|---|---|
+| `term` | Measured. It carries the keys that stop the countdown, and keeps a wire log. |
+| `uboot --capture` | Measured. Two 64 KiB ranges of the flash the SoC maps are read, and every chunk matches the board's own `crc32`. |
+| `uboot --capture --resume` | `[UNVERIFIED]` |
+| `uboot --capture-baud` | `[UNVERIFIED]` |
+| Stopping the countdown with `uboot --interrupt` | `[UNVERIFIED]`. The keys, Ctrl-C then `z` then `h`, are measured, typed by hand. |
+| `console` | `[UNVERIFIED]` |
+
+The board's countdown prints no banner. `uboot` sends its keys to the first second the countdown
+prints, as [Realtek RTL9300](../boards/rtl9300.md) describes.
 
 ## Ingenic XBurst
 
