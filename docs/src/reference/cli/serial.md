@@ -347,6 +347,15 @@ or earlier has no key that closes it, and reaching its console means choosing an
 a board at a terminal, then run `uboot` again. A U-Boot built with `AUTOBOOT_KEYED` stops only for
 its own key or string, which `--interrupt` names.
 
+Some loaders count down with no banner at all. Mainline U-Boot prints each second of its
+countdown as three backspaces and the next number. A build with its banner taken out prints only
+those, as the loader of a Hasivo S600WP-5XGT-1S+ switch does. `uboot` treats a second from 9
+down to 1 as the countdown, and answers it as it would the banner.
+
+A board that runs out its countdown boots, and U-Boot prints `Starting kernel ...` as it hands
+over. If no prompt follows, `uboot` reports that the board booted, and whether a key went out at
+its countdown first.
+
 `--interrupt-at` sets when the first Ctrl-C goes out:
 
 | Value | When Ctrl-C goes out |

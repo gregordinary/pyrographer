@@ -445,7 +445,9 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   menu, which gets Ctrl-C. A digit and Enter are
                                   refused, because a boot menu runs the entry
                                   they pick. One Ctrl-C at the prompt then clears
-                                  what the keys left on the line.
+                                  what the keys left on the line. A countdown is
+                                  U-Boot's own banner, or the bare seconds a
+                                  loader with no banner prints.
     --from-linux sysrq            The board is running Linux on this console.
                                   Reboot it into its bootloader first, with no
                                   login: a BREAK and SysRq s (sync), a BREAK and

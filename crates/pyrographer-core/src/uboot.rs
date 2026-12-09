@@ -51,11 +51,28 @@
 //! notice of its own in place of the countdown banner. The driver names that in its
 //! error too. **\[DOC\]** (U-Boot's source, from 2016.01 to 2026.10.)
 //!
+//! A board can count down with no banner at all. Mainline prints each second of its
+//! countdown as `\b\b\b%2d `: three backspaces over the last number, then the next.
+//! A build with its banner taken out prints those ticks alone. **\[DOC\]**
+//!
+//! The Realtek loader of a Hasivo S600WP-5XGT-1S+ switch counts down that way, on
+//! U-Boot 2011.12. The driver takes a tick from 9 down to 1 as the countdown. It
+//! leaves a tick of 0 alone, because the board is booting by then. A tick needs its
+//! trailing space. Without it, a percentage that overwrites itself would match too,
+//! such as `\b\b\b\b 50%`.
+//!
+//! A board that runs out its countdown boots. As it hands over, `bootm` prints
+//! `Starting kernel ...` on ARM, MIPS, RISC-V and x86. **\[DOC\]**
+//!
+//! The driver notes that line and goes on waiting, because what boots can be a
+//! second U-Boot with a countdown of its own. If no prompt follows, the error says
+//! the board booted, and does not suggest another prompt.
+//!
 //! A board that does not stop for Ctrl-C alone takes [`InterruptKeys`]. These are the
 //! keys its own countdown asks for, named by whoever knows the board. A vendor loader
 //! can want ESC, or a sequence such as Ctrl-C, `z`, `h`.
 //!
-//! Those keys go only to a countdown banner or an autoboot notice. They never go out
+//! Those keys go only to a countdown or an autoboot notice. They never go out
 //! once a boot menu has appeared, because a menu runs the entry a letter labels. A
 //! menu still gets Ctrl-C alone. A digit and Enter are never interrupt keys. Once the
 //! prompt appears, one Ctrl-C clears whatever the keys left on the command line.
@@ -66,7 +83,7 @@
 //! arrives during their boot, before the countdown. The stock loader of a Gemtek
 //! W1700K stopped twice that way, and only a power cycle brought it back
 //! **\[UNVERIFIED\]** (two runs on one unit). [`InterruptAt::Countdown`] sends
-//! nothing while the board prints, and Ctrl-C once the countdown banner appears.
+//! nothing while the board prints, and Ctrl-C once the countdown appears.
 //!
 //! # Typing a line
 //!
@@ -174,6 +191,31 @@ const BOOT_MENU: &[u8] = b"Press UP/DOWN to move, ENTER to select";
 /// the same byte. The banner begins first, so the earliest match is the banner.
 const AUTOBOOT_NOTICE: &[u8] = b"utoboot";
 
+/// Each second of a countdown from 9 down to 1, as mainline U-Boot prints it.
+///
+/// `printf("\b\b\b%2d ", bootdelay)` moves back over the last number and writes
+/// the next. A build with no countdown banner prints these alone. A tick of 0 is
+/// left out, because the board is booting by then. The trailing space keeps a
+/// percentage counter that overwrites itself, `\b\b\b\b 50%`, from matching.
+/// **\[DOC\]**
+const COUNTDOWN_TICKS: [&[u8]; 9] = [
+    b"\x08\x08\x08 9 ",
+    b"\x08\x08\x08 8 ",
+    b"\x08\x08\x08 7 ",
+    b"\x08\x08\x08 6 ",
+    b"\x08\x08\x08 5 ",
+    b"\x08\x08\x08 4 ",
+    b"\x08\x08\x08 3 ",
+    b"\x08\x08\x08 2 ",
+    b"\x08\x08\x08 1 ",
+];
+
+/// What U-Boot prints as it hands control to an operating system.
+///
+/// `bootm` prints `Starting kernel ...` on ARM, MIPS, RISC-V and x86. A board that
+/// printed it has run out its countdown. **\[DOC\]**
+const BOOTING: &[u8] = b"Starting kernel";
+
 /// The environment variable that names U-Boot's boot order.
 pub const BOOT_TARGETS: &str = "boot_targets";
 
@@ -255,18 +297,18 @@ pub struct Captured {
 
 /// When [`UBoot::interrupt_autoboot`] sends its first Ctrl-C.
 ///
-/// Either way, the first countdown banner or boot menu is answered once. A menu gets
+/// Either way, the first countdown or boot menu is answered once. A menu gets
 /// Ctrl-C, and a countdown gets the [`InterruptKeys`], Ctrl-C unless the caller named
 /// others.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum InterruptAt {
-    /// At once, and again when the countdown banner appears.
+    /// At once, and again when the countdown appears.
     ///
     /// A board with `bootdelay=0` looks for a key once, and only a key already
     /// waiting stops it. This is the default.
     #[default]
     Start,
-    /// Only once the countdown banner appears.
+    /// Only once the countdown appears: its banner, or a tick of one with none.
     ///
     /// Nothing is sent while the board prints its boot log. A line silent from the
     /// start is asked once, with one Ctrl-C, because a board already at its prompt
@@ -295,7 +337,7 @@ impl InterruptAt {
             .ok_or_else(|| {
                 Error::InvalidRequest(format!(
                     "'{word}' is not a moment to interrupt at. Use start, which sends Ctrl-C at \
-                     once, or countdown, which waits for the countdown banner"
+                     once, or countdown, which waits for the countdown"
                 ))
             })
     }
@@ -313,7 +355,7 @@ pub const MAX_INTERRUPT_KEYS: usize = 16;
 /// its own string. pyrographer keeps no catalog of boards, so the person names the
 /// keys and nothing guesses them.
 ///
-/// The keys answer the first countdown banner or autoboot notice, and never a boot
+/// The keys answer the first countdown or autoboot notice, and never a boot
 /// menu, as the [module documentation](self#interrupting-autoboot) says. The first
 /// key sent at once under [`InterruptAt::Start`] is still Ctrl-C, because nothing is
 /// known yet about what is reading.
@@ -691,17 +733,18 @@ impl<S: Serial> UBoot<S> {
     ///
     /// It sends Ctrl-C ([`INTERRUPT`]) and nothing else, for the reasons in the
     /// [module documentation](self#interrupting-autoboot). Named [`InterruptKeys`] are
-    /// the exception. They go to the first countdown banner or autoboot notice, and a
+    /// the exception. They go to the first countdown or autoboot notice, and a
     /// boot menu gets Ctrl-C in their place. Once they went out, one Ctrl-C at the
     /// prompt clears whatever they left on the line. Ctrl-C at a prompt only
     /// brings another prompt, so the call is idempotent against a board already at
     /// one.
     ///
     /// At [`InterruptAt::Start`] it sends one Ctrl-C at once. The first can go out
-    /// before the board is reading, so the first countdown banner or boot menu is
-    /// answered with one more. At [`InterruptAt::Countdown`] nothing goes out until
-    /// the banner or menu appears. The one exception is a Ctrl-C to a line silent
-    /// from the start.
+    /// before the board is reading, so the first countdown or boot menu is answered
+    /// with one more. At [`InterruptAt::Countdown`] nothing goes out until the
+    /// countdown or menu appears. The one exception is a Ctrl-C to a line silent from
+    /// the start. A countdown is U-Boot's banner, or a tick of a countdown that prints
+    /// none.
     ///
     /// Either way it then waits for the prompt at the start of a line. A board's
     /// boot log comes first, so the wait counts quiet reads, as every wait here
@@ -709,7 +752,7 @@ impl<S: Serial> UBoot<S> {
     ///
     /// A wait that ends with no prompt returns [`Error::Protocol`] with the
     /// transcript. From what the console showed, the error names a boot menu that
-    /// Ctrl-C did not close, or a keyed autoboot.
+    /// Ctrl-C did not close, a keyed autoboot, or a board that booted.
     pub async fn interrupt_autoboot(
         &mut self,
         sink: ConsoleSink<'_>,
@@ -765,8 +808,8 @@ impl<S: Serial> UBoot<S> {
             };
             self.console.consume(&found);
 
-            match found.pattern {
-                0 => {
+            match seen(found.pattern) {
+                Seen::Prompt => {
                     // Keys other than Ctrl-C can outlast the countdown and land on the
                     // command line, where the next command would follow them.
                     if shown.keys_sent {
@@ -777,9 +820,9 @@ impl<S: Serial> UBoot<S> {
                 // A countdown or a menu: the board is reading keys now. The first
                 // of the two is answered, once. A menu gets Ctrl-C, whatever the
                 // keys are, because it runs the entry a letter labels.
-                1 | 2 => {
-                    if found.pattern == 1 {
-                        shown.banner = true;
+                seen @ (Seen::Countdown | Seen::Menu) => {
+                    if seen == Seen::Countdown {
+                        shown.countdown = true;
                     } else {
                         shown.menu = true;
                     }
@@ -793,13 +836,17 @@ impl<S: Serial> UBoot<S> {
                     }
                 }
                 // A notice of the board's own: only keys a person named answer it.
-                _ => {
+                Seen::Notice => {
                     shown.notice = true;
                     if !shown.answered && !shown.menu && !self.interrupt_keys.is_ctrl_c() {
                         shown.answered = true;
                         self.send_interrupt_keys(&mut shown).await?;
                     }
                 }
+                // The board is booting. The wait goes on, because what boots can be
+                // a second U-Boot with a countdown of its own. Nothing is sent: a
+                // key now reaches whatever is starting.
+                Seen::Booted => shown.booted = true,
             }
         }
     }
@@ -1683,9 +1730,16 @@ impl<S: Serial> UBoot<S> {
     /// Say why an interrupt never reached the prompt, from what the console showed
     /// while it waited.
     fn not_interrupted(&self, shown: Shown, received: u64) -> Error {
+        let booted = if shown.booted {
+            " The board booted instead: U-Boot printed \"Starting kernel\"."
+        } else {
+            ""
+        };
         let cause = if shown.keys_sent {
             format!(
-                "The interrupt keys ({}) went out at the board's countdown, and the prompt did                  not follow. Check the keys against what the board asks for. A loader whose                  vendor locked it ignores every key.",
+                "The interrupt keys ({}) went out at the board's countdown, and the prompt did \
+                 not follow.{booted} Check the keys against what the board asks for. A loader \
+                 whose vendor locked it ignores every key.",
                 self.interrupt_keys.describe()
             )
         } else if shown.menu {
@@ -1694,11 +1748,23 @@ impl<S: Serial> UBoot<S> {
              \"U-Boot console\" entry at a terminal, then run this again. pyrographer does \
              not move through a menu, because Enter on the wrong entry runs it."
                 .to_string()
-        } else if shown.notice && !shown.banner {
+        } else if shown.notice && !shown.countdown {
             "The board printed an autoboot notice of its own, not U-Boot's \"Hit any key to \
              stop autoboot\". A U-Boot built with AUTOBOOT_KEYED stops only for its own key \
              or string, and pyrographer sends only Ctrl-C until it is given other keys. Name \
              the board's key or string as the interrupt keys, then run this again."
+                .to_string()
+        } else if shown.booted && shown.countdown {
+            "Ctrl-C went out at the board's countdown, and the board booted anyway: U-Boot \
+             printed \"Starting kernel\". Its loader wants other keys, or ignores every key. \
+             Name the keys it asks for as the interrupt keys, then run this again."
+                .to_string()
+        } else if shown.booted {
+            "The board booted before any countdown pyrographer recognizes: U-Boot printed \
+             \"Starting kernel\". pyrographer answers U-Boot's \"Hit any key to stop \
+             autoboot\", the bare seconds of a countdown with no banner, a boot menu, and a \
+             keyed autoboot's notice. Stop this board's countdown at a terminal, then run \
+             this again. At a prompt, the first Ctrl-C only brings another prompt."
                 .to_string()
         } else {
             self.prompt_hint()
@@ -1725,16 +1791,18 @@ impl<S: Serial> UBoot<S> {
 /// prompt.
 #[derive(Debug, Default, Clone, Copy)]
 struct Shown {
-    /// U-Boot's own countdown banner.
-    banner: bool,
+    /// The countdown: U-Boot's banner, or a tick of a countdown with none.
+    countdown: bool,
     /// A boot menu.
     menu: bool,
-    /// Whether the first banner, menu or notice has been answered.
+    /// Whether the first countdown, menu or notice has been answered.
     answered: bool,
     /// An autoboot notice other than the countdown banner.
     notice: bool,
     /// Whether interrupt keys other than Ctrl-C went out.
     keys_sent: bool,
+    /// Whether U-Boot announced it was handing control to an operating system.
+    booted: bool,
 }
 
 /// Check a boot order, and return the tidied form that will be set.
@@ -1762,16 +1830,55 @@ fn check_targets(targets: &str) -> Result<String> {
     Ok(tidied)
 }
 
-/// What [`UBoot::interrupt_autoboot`] watches for, in the order its match arms
-/// read them: the prompt, the countdown banner, a boot menu, and a keyed
-/// autoboot's notice.
-fn interrupt_patterns(prompt: &str) -> [Pattern<'_>; 4] {
-    [
-        Pattern::line_start(prompt.as_bytes()),
-        Pattern::anywhere(AUTOBOOT_BANNER),
-        Pattern::anywhere(BOOT_MENU),
-        Pattern::anywhere(AUTOBOOT_NOTICE),
-    ]
+/// What a match in [`UBoot::interrupt_autoboot`]'s watch is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// The prompt, at the start of a line.
+    Prompt,
+    /// The countdown: U-Boot's banner, or a tick of a countdown with none.
+    Countdown,
+    /// A boot menu.
+    Menu,
+    /// A keyed autoboot's notice.
+    Notice,
+    /// U-Boot handing control to an operating system.
+    Booted,
+}
+
+/// What [`UBoot::interrupt_autoboot`] watches for besides the prompt, and what each
+/// one is.
+const WATCHED: [(Seen, &[u8]); 13] = [
+    (Seen::Countdown, AUTOBOOT_BANNER),
+    (Seen::Menu, BOOT_MENU),
+    (Seen::Notice, AUTOBOOT_NOTICE),
+    (Seen::Booted, BOOTING),
+    (Seen::Countdown, COUNTDOWN_TICKS[0]),
+    (Seen::Countdown, COUNTDOWN_TICKS[1]),
+    (Seen::Countdown, COUNTDOWN_TICKS[2]),
+    (Seen::Countdown, COUNTDOWN_TICKS[3]),
+    (Seen::Countdown, COUNTDOWN_TICKS[4]),
+    (Seen::Countdown, COUNTDOWN_TICKS[5]),
+    (Seen::Countdown, COUNTDOWN_TICKS[6]),
+    (Seen::Countdown, COUNTDOWN_TICKS[7]),
+    (Seen::Countdown, COUNTDOWN_TICKS[8]),
+];
+
+/// What [`UBoot::interrupt_autoboot`] watches for: the prompt at the start of a
+/// line, then [`WATCHED`] in its order. [`seen`] says what a match is.
+fn interrupt_patterns(prompt: &str) -> [Pattern<'_>; WATCHED.len() + 1] {
+    let mut patterns = [Pattern::line_start(prompt.as_bytes()); WATCHED.len() + 1];
+    for (slot, (_, bytes)) in patterns[1..].iter_mut().zip(WATCHED) {
+        *slot = Pattern::anywhere(bytes);
+    }
+    patterns
+}
+
+/// What the pattern at `index` of [`interrupt_patterns`] is.
+fn seen(index: usize) -> Seen {
+    match index.checked_sub(1) {
+        None => Seen::Prompt,
+        Some(index) => WATCHED[index].0,
+    }
 }
 
 /// Refuse a command the driver cannot type and check, before any byte goes out.
@@ -2238,7 +2345,176 @@ mod tests {
             !message.contains("Boards use different prompts"),
             "{message}"
         );
+        let cause = message.rsplit('\n').next().unwrap_or_default();
+        assert!(!cause.contains("  "), "one space between words: {cause}");
         uboot.into_serial().assert_drained();
+    }
+
+    /// A countdown with no banner, as the Realtek loader of a Hasivo switch prints it:
+    /// mainline's ticks alone. The bytes are the switch's own, from a wire log, the
+    /// tick's trailing space in a read of its own. The first tick is answered with
+    /// the named keys, and the line is cleared at the prompt.
+    #[test]
+    fn a_countdown_with_no_banner_is_answered_at_its_first_tick() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"Net:   Net Initialization Skipped\r\nNo ethernet found.\r\n".to_vec()),
+            SerialStep::Rx(b"\x08\x08\x08 2".to_vec()),
+            SerialStep::Rx(b" ".to_vec()),
+            SerialStep::ExpectTx(vec![0x03, b'z', b'h']),
+            SerialStep::Rx(b"\x08\x08\x08 0 \r\nRTL9300# # ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\nRTL9300# # ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("RTL9300# ")
+            .with_interrupt_keys(InterruptKeys::parse("ctrl-c,z,h").unwrap());
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the keys answered the first tick");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// Waiting for the countdown, nothing goes out during the boot log, and the keys
+    /// go to the first tick of a countdown with no banner.
+    #[test]
+    fn a_countdown_with_no_banner_is_waited_for_when_asked_to() {
+        let steps = vec![
+            SerialStep::Rx(b"U-Boot 2011.12.(3.6.8.55120)\r\nNo ethernet found.\r\n".to_vec()),
+            SerialStep::Rx(b"\x08\x08\x08 2 ".to_vec()),
+            SerialStep::ExpectTx(vec![0x03, b'z', b'h']),
+            SerialStep::Rx(b"\x08\x08\x08 0 \r\nRTL9300# # ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\nRTL9300# # ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("RTL9300# ")
+            .with_interrupt_at(InterruptAt::Countdown)
+            .with_interrupt_keys(InterruptKeys::parse("ctrl-c,z,h").unwrap());
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the keys answered the first tick");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A percentage that overwrites itself backs up over its digits as a tick does.
+    /// It is no countdown, and no key goes out at it.
+    #[test]
+    fn a_percentage_that_overwrites_itself_is_not_a_countdown() {
+        let steps = vec![
+            SerialStep::Rx(
+                b"Loading: \x08\x08\x08\x08  5%\x08\x08\x08\x08 50%\x08\x08\x08\x08100%\r\n"
+                    .to_vec(),
+            ),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_reads(2)
+            .with_interrupt_at(InterruptAt::Countdown)
+            .with_interrupt_keys(InterruptKeys::parse("ctrl-c,z,h").unwrap());
+        let result = pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()));
+        assert!(matches!(result, Err(Error::Protocol(_))), "{result:?}");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A board that boots before any countdown the driver knows is named as booted,
+    /// and the error does not send a person looking for another prompt.
+    #[test]
+    fn a_board_that_boots_past_a_countdown_it_never_showed_is_named_as_booted() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(
+                b"No ethernet found.\r\n## Booting kernel from Legacy Image at 81000000 ...\r\n\
+                  \r\nStarting kernel ...\r\n\r\n"
+                    .to_vec(),
+            ),
+            SerialStep::Rx(b"console [ttyS0] enabled\r\n".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("RTL9300# ")
+            .with_reads(2);
+        let result = pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(message.contains("booted before any countdown"), "{message}");
+        assert!(
+            !message.contains("Boards use different prompts"),
+            "{message}"
+        );
+        uboot.into_serial().assert_drained();
+    }
+
+    /// Ctrl-C that went out at a countdown the board then ran out is named with the
+    /// boot, because the loader wants other keys. These are the switch's bytes when
+    /// it is sent Ctrl-C alone.
+    #[test]
+    fn ctrl_c_at_a_countdown_that_booted_anyway_asks_for_the_boards_keys() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"No ethernet found.\r\n\x08\x08\x08 2 ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(
+                b"\x08\x08\x08 1 \x08\x08\x08 0 \r\n## Booting image from partition ... 0\r\n\
+                  \r\nStarting kernel ...\r\n\r\n"
+                    .to_vec(),
+            ),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_prompt("RTL9300# ")
+            .with_reads(2);
+        let result = pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(
+            message.contains("Ctrl-C went out at the board's countdown"),
+            "{message}"
+        );
+        assert!(message.contains("interrupt keys"), "{message}");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// Named keys followed by a boot say both: the keys went out, and the board
+    /// booted.
+    #[test]
+    fn named_keys_followed_by_a_boot_say_the_board_booted() {
+        let steps = vec![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"\x08\x08\x08 2 ".to_vec()),
+            SerialStep::ExpectTx(vec![0x1b]),
+            SerialStep::Rx(b"\x08\x08\x08 1 \x08\x08\x08 0 \r\nStarting kernel ...\r\n".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_reads(2)
+            .with_interrupt_keys(InterruptKeys::parse("esc").unwrap());
+        let result = pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(message.contains("The board booted instead"), "{message}");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// The watch list and what each entry is stay index for index, the prompt
+    /// first.
+    #[test]
+    fn every_watched_pattern_says_what_it_is() {
+        let patterns = interrupt_patterns("=> ");
+        assert_eq!(seen(0), Seen::Prompt);
+        assert!(patterns[0].line_start);
+        for (index, (kind, bytes)) in WATCHED.iter().enumerate() {
+            assert_eq!(seen(index + 1), *kind);
+            assert_eq!(patterns[index + 1].bytes, *bytes);
+            assert!(!patterns[index + 1].line_start);
+        }
     }
 
     /// What `md.b` prints for `bytes` at `address`, as U-Boot 2014.04 lays it out:
