@@ -159,6 +159,8 @@
 //! [`bootstrap::download_boot`]: crate::bootstrap::download_boot
 //! [`Serial`]: crate::transport::Serial
 
+use std::time::Duration;
+
 use crate::codec::console::{Console, Pattern, text};
 use crate::codec::crc::{crc32, crc32_update};
 use crate::codec::{uboot_reply, xmodem};
@@ -267,6 +269,32 @@ pub const CAPTURE_CHUNK: u64 = 64 * 1024;
 /// How many times a capture reads one chunk again after it disagrees with its
 /// check, before it stops.
 pub const CAPTURE_RETRIES: u32 = 3;
+
+/// What U-Boot prints as it switches its console to a new rate, at the old one.
+/// **\[DOC\]**
+const SWITCH_BANNER: &[u8] = b"## Switch baudrate to";
+
+/// How long the line must stay quiet before [`UBoot::switch_baud`] switches this
+/// end.
+///
+/// U-Boot pauses 50 ms after its banner, switches, and pauses 50 ms more before it
+/// reads. A quiet spell of 200 ms is past both pauses with room to spare.
+/// **\[DOC\]**
+const SETTLE_READ: Duration = Duration::from_millis(200);
+
+/// How many reads that bring bytes the settling wait allows, before it switches
+/// anyway.
+const SETTLE_READS: u32 = 32;
+
+/// How many times [`UBoot::switch_baud`] sends its carriage return at the new rate
+/// before it gives up.
+pub const SWITCH_ATTEMPTS: u32 = 3;
+
+/// How long each attempt waits for the prompt at the new rate.
+const SWITCH_WAIT: Patience = Patience {
+    silent_reads: 3,
+    max_bytes: 64 * 1024,
+};
 
 /// How a [`UBoot::capture`] checked each chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1713,6 +1741,111 @@ impl<S: Serial> UBoot<S> {
         }
     }
 
+    /// Switch the console to `baud`, at the board and on this line, and find the
+    /// prompt at the new rate.
+    ///
+    /// It types `setenv baudrate <baud>`. U-Boot keeps the variable in RAM, and this
+    /// module sends no `saveenv`. The next reset therefore brings the board back at
+    /// the rate its stored environment names. U-Boot answers `## Switch baudrate to <baud> bps
+    /// and press ENTER ...`, switches, and waits for a carriage return at the new
+    /// rate. **\[DOC\]** (U-Boot's `setenv` in 2011.12, and its `baudrate` callback
+    /// from 2012.10 on.)
+    ///
+    /// The driver waits for the line to fall quiet, past the pause U-Boot takes on
+    /// each side of its switch. Then it switches this end with
+    /// [`Serial::set_baud`] and sends the carriage return. A Ctrl-C after it brings
+    /// a prompt on a line of its own, past anything the switch left on the line. A
+    /// return lost in the switch is sent again, up to [`SWITCH_ATTEMPTS`] times.
+    ///
+    /// A board that refuses the rate says why and comes back to its prompt at the
+    /// old one. The call then returns [`Error::Protocol`] with what the board
+    /// printed, and the line keeps its rate. A board that switches and is not heard
+    /// at the new rate is [`Error::Protocol`] too. Its rate is unknown then, and a
+    /// power cycle brings it back.
+    pub async fn switch_baud(
+        &mut self,
+        baud: u32,
+        sink: ConsoleSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        let command = format!("setenv baudrate {baud}");
+        self.send(&command, sink, cancel).await?;
+        let found = console::look_for_patiently(
+            &mut self.serial,
+            &mut self.console,
+            &[
+                Pattern::anywhere(SWITCH_BANNER),
+                Pattern::line_start(self.prompt.as_bytes()),
+            ],
+            Patience::quiet_for(self.reads),
+            sink,
+            cancel,
+        )
+        .await?;
+        let Some(found) = found else {
+            return Err(Error::Protocol(format!(
+                "U-Boot did not answer `{command}`. Recent console output:\n{}",
+                self.console.tail_text()
+            )));
+        };
+        if found.pattern == 1 {
+            let printed = text(trim_ends(self.console.before(&found)));
+            self.console.consume(&found);
+            let printed = if printed.is_empty() {
+                "nothing".to_string()
+            } else {
+                printed
+            };
+            return Err(Error::Protocol(format!(
+                "U-Boot stayed at its rate rather than switch to {baud} baud. It printed: \
+                 {printed}"
+            )));
+        }
+        self.console.consume(&found);
+        self.settle(sink).await?;
+        self.serial.set_baud(baud).await?;
+
+        for _ in 0..SWITCH_ATTEMPTS {
+            self.serial.write_all(LINE_END).await?;
+            self.serial.write_all(INTERRUPT).await?;
+            let found = console::look_for_patiently(
+                &mut self.serial,
+                &mut self.console,
+                &[Pattern::line_start(self.prompt.as_bytes())],
+                SWITCH_WAIT,
+                sink,
+                cancel,
+            )
+            .await?;
+            if let Some(found) = found {
+                self.console.consume(&found);
+                return Ok(());
+            }
+        }
+        Err(Error::Protocol(format!(
+            "U-Boot switched to {baud} baud and did not answer at that rate. The board's rate is \
+             unknown now. A power cycle brings it back at the rate its stored environment \
+             names, because nothing was saved."
+        )))
+    }
+
+    /// Read until the line falls quiet for [`SETTLE_READ`], streaming what arrives,
+    /// and give up waiting after [`SETTLE_READS`] reads that brought bytes.
+    async fn settle(&mut self, sink: ConsoleSink<'_>) -> Result<()> {
+        let mut buf = [0u8; 256];
+        for _ in 0..SETTLE_READS {
+            match self.serial.read_within(&mut buf, SETTLE_READ).await {
+                Ok(0) | Err(Error::Timeout { .. }) => return Ok(()),
+                Ok(n) => {
+                    sink(&buf[..n]);
+                    self.console.push(&buf[..n]);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(())
+    }
+
     /// Read whatever the board says next for `reads` reads, streaming it to `sink`.
     ///
     /// A caller uses this to watch a `boot` start. It matches nothing and waits for
@@ -3012,6 +3145,101 @@ mod tests {
             matches!(result, Err(Error::InvalidRequest(_))),
             "{result:?}"
         );
+    }
+
+    /// U-Boot's banner at the old rate, the rest of its line read while the line
+    /// settles, then the switch here, the carriage return U-Boot waits for, and a
+    /// prompt at the new rate.
+    #[test]
+    fn a_rate_switch_is_answered_and_the_prompt_found_at_the_new_rate() {
+        let steps = script![
+            typed("setenv baudrate 115200"),
+            SerialStep::Rx(b"\r\n## Switch baudrate to 115200 bps".to_vec()),
+            SerialStep::Rx(b" and press ENTER ...\r\n".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::SetBaud(115_200),
+            SerialStep::ExpectTx(b"\r".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"RTL9300# # <INTERRUPT>\r\nRTL9300# # ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_prompt("RTL9300# ");
+        pollster::block_on(uboot.switch_baud(115_200, &mut |_| {}, &Cancel::new()))
+            .expect("the console switched");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A rate the board refuses leaves both ends where they were, and the error
+    /// carries what the board said.
+    #[test]
+    fn a_rate_the_board_refuses_leaves_the_line_alone() {
+        let steps = script![
+            typed("setenv baudrate 460800"),
+            answered("## Baudrate 460800 bps not supported\r\n"),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let result = pollster::block_on(uboot.switch_baud(460_800, &mut |_| {}, &Cancel::new()));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(message.contains("stayed at its rate"), "{message}");
+        assert!(message.contains("not supported"), "{message}");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A carriage return lost in the switch is sent again. The Ctrl-C that went
+    /// with it reached a board still waiting for its return, which ignores it.
+    #[test]
+    fn a_return_lost_in_the_switch_is_sent_again() {
+        let steps = script![
+            typed("setenv baudrate 115200"),
+            SerialStep::Rx(
+                b"\r\n## Switch baudrate to 115200 bps and press ENTER ...\r\n".to_vec()
+            ),
+            SerialStep::Timeout,
+            SerialStep::SetBaud(115_200),
+            SerialStep::ExpectTx(b"\r".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::ExpectTx(b"\r".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"=> <INTERRUPT>\r\n=> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        pollster::block_on(uboot.switch_baud(115_200, &mut |_| {}, &Cancel::new()))
+            .expect("the second return was heard");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A board that switches and is never heard at the new rate is named, with
+    /// the power cycle that brings it back.
+    #[test]
+    fn a_board_not_heard_at_the_new_rate_is_named() {
+        let mut steps = script![
+            typed("setenv baudrate 115200"),
+            SerialStep::Rx(
+                b"\r\n## Switch baudrate to 115200 bps and press ENTER ...\r\n".to_vec()
+            ),
+            SerialStep::Timeout,
+            SerialStep::SetBaud(115_200),
+        ];
+        for _ in 0..SWITCH_ATTEMPTS {
+            steps.push(SerialStep::ExpectTx(b"\r".to_vec()));
+            steps.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
+            steps.extend([
+                SerialStep::Timeout,
+                SerialStep::Timeout,
+                SerialStep::Timeout,
+            ]);
+        }
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let result = pollster::block_on(uboot.switch_baud(115_200, &mut |_| {}, &Cancel::new()));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(message.contains("power cycle"), "{message}");
+        uboot.into_serial().assert_drained();
     }
 
     /// A resume that holds nothing is a capture from the beginning, and asks the

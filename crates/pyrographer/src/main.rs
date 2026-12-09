@@ -39,7 +39,7 @@ use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::recovery::{self, RecoveryPlan, RecoveryRequest};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{
-    DEFAULT_BAUD, SerialTransport, Transport, UdpTransport, UsbTransport, Wiretap,
+    DEFAULT_BAUD, Serial, SerialTransport, Transport, UdpTransport, UsbTransport, Wiretap,
 };
 use pyrographer_core::uboot::agent::{PullRoute, UBootAgent};
 use pyrographer_core::uboot::sysrq::LinuxReboot;
@@ -437,6 +437,13 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   vouch for those bytes first, so a board with no
                                   crc32 cannot resume. With no <file>.partial, the
                                   capture starts at the beginning.
+    --capture-baud <rate>         Run the console at this rate for the capture,
+                                  then go back to --baud. It types setenv
+                                  baudrate, which U-Boot keeps in RAM, and never
+                                  saveenv, so a reset restores the board's own
+                                  rate. 115200 reads three times as fast as 38400.
+                                  A capture stopped with Ctrl-C leaves the board
+                                  at the faster rate until a power cycle.
 
     --interrupt-at start|countdown
                                   When the first Ctrl-C goes out (default start,
@@ -5144,6 +5151,9 @@ enum UbootAction {
         len: u64,
         /// The file the bytes land in.
         path: String,
+        /// The rate the console runs at for the capture, and goes back from once
+        /// it ends, or `None` to stay at the line's own.
+        at_baud: Option<u32>,
     },
 }
 
@@ -5191,6 +5201,9 @@ fn parse_uboot(args: &mut pico_args::Arguments) -> std::result::Result<UbootArgs
     let out: Option<String> = args
         .opt_value_from_str("--out")
         .map_err(|e| CliError::Usage(format!("--out names the file to write: {e}")))?;
+    let at_baud: Option<u32> = args
+        .opt_value_from_str("--capture-baud")
+        .map_err(|e| CliError::Usage(format!("--capture-baud takes a baud rate: {e}")))?;
 
     let prompt: String = args
         .opt_value_from_str("--prompt")
@@ -5213,11 +5226,16 @@ fn parse_uboot(args: &mut pico_args::Arguments) -> std::result::Result<UbootArgs
                 .to_string(),
         ));
     }
-    if capture.is_none() && (length.is_some() || out.is_some()) {
+    if capture.is_none() && (length.is_some() || out.is_some() || at_baud.is_some()) {
         return Err(CliError::Usage(
-            "--length and --out say what --capture reads and where it goes, so they require \
-             --capture"
+            "--length, --out and --capture-baud say what --capture reads, where it goes and how \
+             fast, so they require --capture"
                 .to_string(),
+        ));
+    }
+    if at_baud == Some(0) {
+        return Err(CliError::Usage(
+            "--capture-baud takes a rate above zero, such as 115200".to_string(),
         ));
     }
     if gadget_dev.is_some() && gadget.is_none() {
@@ -5249,7 +5267,12 @@ fn parse_uboot(args: &mut pico_args::Arguments) -> std::result::Result<UbootArgs
                 "--length must be at least 1 byte".to_string(),
             ));
         }
-        UbootAction::Capture { address, len, path }
+        UbootAction::Capture {
+            address,
+            len,
+            path,
+            at_baud,
+        }
     } else {
         UbootAction::Command(command.expect("exactly one form was named"))
     };
@@ -5275,6 +5298,113 @@ fn parse_uboot(args: &mut pico_args::Arguments) -> std::result::Result<UbootArgs
 /// It is long enough for a person to see the first banners, and short enough that
 /// the command ends instead of acting as a terminal.
 const BOOT_WATCH_READS: u32 = 6;
+
+/// Copy `len` bytes of the board's RAM from `address` to `path`, continuing its
+/// `.partial` when `resume` is set, and say what landed.
+///
+/// The file lands as `dump`'s does: under `<path>.partial`, renamed over `<path>`
+/// only once whole, with its SHA-256 printed.
+fn capture_to_file<S: Serial>(
+    uboot: &mut UBoot<S>,
+    address: u64,
+    len: u64,
+    path: &str,
+    resume: bool,
+    cancel: &Cancel,
+) -> std::result::Result<(), CliError> {
+    let partial = format!("{path}.partial");
+    let held = if resume {
+        held_capture(&partial, len)?
+    } else {
+        None
+    };
+    let (file, from, hasher) = match held {
+        Some(held) => (held.file, held.resume, held.hasher),
+        None => (
+            File::create(&partial)
+                .map_err(|e| Error::Io(format!("cannot create {partial}: {e}")))?,
+            Resume::default(),
+            Sha256::new(),
+        ),
+    };
+    let mut out = SyncWriter::new(Hashing::continuing(BufWriter::new(file), hasher));
+    if from.held > 0 {
+        eprintln!(
+            "Continuing {partial}. The board's crc32 must vouch for the {} it holds \
+             before anything more is read.",
+            human_bytes(from.held)
+        );
+    } else if resume {
+        eprintln!("There is no capture to continue, so this one starts at the beginning.");
+    }
+    eprintln!(
+        "Reading {} of RAM from {:#x} with md.b. The bytes go to the file, and none \
+         are shown.",
+        human_bytes(len - from.held),
+        address + from.held
+    );
+    let mut render = ProgressRenderer::new("Reading", "Read");
+    let outcome = pollster::block_on(uboot.resume_capture(
+        address,
+        len,
+        from,
+        &mut out,
+        &mut |event| render.render(event),
+        // What md.b prints is the bytes themselves, which can be a
+        // board's secrets, so none of it reaches the terminal.
+        &mut |_| {},
+        cancel,
+    ));
+    let captured = match outcome {
+        Ok(captured) => captured,
+        Err(error @ Error::ResumeMismatch { .. }) => {
+            eprintln!(
+                "Warning: nothing more was read into {partial}. Pass --force in place \
+                 of --resume to start over."
+            );
+            return Err(error.into());
+        }
+        Err(error) => {
+            eprintln!(
+                "Warning: the capture did not finish. What was read is in {partial}, \
+                 and {path} was left as it was. Run the same command with --resume \
+                 to continue it."
+            );
+            return Err(error.into());
+        }
+    };
+    let digest = out.into_inner().finish();
+    std::fs::rename(&partial, path)
+        .map_err(|e| Error::Io(format!("cannot rename {partial} to {path}: {e}")))?;
+
+    println!(
+        "Wrote {path}: {} of RAM from {address:#x}.",
+        human_bytes(len)
+    );
+    if captured.held > 0 {
+        println!(
+            "The first {} were held from an earlier run, and the board's own crc32 \
+             vouched for them.",
+            human_bytes(captured.held)
+        );
+    }
+    if captured.held < captured.bytes {
+        println!("Every chunk agreed with {}.", captured.check.describe());
+    }
+    if captured.retries > 0 {
+        println!(
+            "{} chunk reads disagreed at first and were read again.",
+            captured.retries
+        );
+    }
+    println!("SHA-256:      {}", hex_lower(&digest));
+    println!(
+        "CRC-32:       {:08x}, the value `crc32 {address:#x} {len:#x}` prints on the \
+         board",
+        captured.crc32
+    );
+    Ok(())
+}
 
 /// What a capture continued with `--resume` holds.
 struct HeldCapture {
@@ -5454,101 +5584,43 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
                 Ok(())
             }
 
-            UbootAction::Capture { address, len, path } => {
-                let partial = format!("{path}.partial");
-                let held = if resume {
-                    held_capture(&partial, len)?
-                } else {
-                    None
-                };
-                let (file, from, hasher) = match held {
-                    Some(held) => (held.file, held.resume, held.hasher),
-                    None => (
-                        File::create(&partial)
-                            .map_err(|e| Error::Io(format!("cannot create {partial}: {e}")))?,
-                        Resume::default(),
-                        Sha256::new(),
-                    ),
-                };
-                let mut out = SyncWriter::new(Hashing::continuing(BufWriter::new(file), hasher));
-                if from.held > 0 {
-                    eprintln!(
-                        "Continuing {partial}. The board's crc32 must vouch for the {} it holds \
-                         before anything more is read.",
-                        human_bytes(from.held)
-                    );
-                } else if resume {
-                    eprintln!(
-                        "There is no capture to continue, so this one starts at the beginning."
-                    );
-                }
-                eprintln!(
-                    "Reading {} of RAM from {:#x} with md.b. The bytes go to the file, and none \
-                     are shown.",
-                    human_bytes(len - from.held),
-                    address + from.held
-                );
-                let mut render = ProgressRenderer::new("Reading", "Read");
-                let outcome = pollster::block_on(uboot.resume_capture(
-                    address,
-                    len,
-                    from,
-                    &mut out,
-                    &mut |event| render.render(event),
-                    // What md.b prints is the bytes themselves, which can be a
-                    // board's secrets, so none of it reaches the terminal.
-                    &mut |_| {},
-                    &cancel,
-                ));
-                let captured = match outcome {
-                    Ok(captured) => captured,
-                    Err(error @ Error::ResumeMismatch { .. }) => {
+            UbootAction::Capture {
+                address,
+                len,
+                path,
+                at_baud,
+            } => {
+                // A faster console for the capture, and the line's own rate after
+                // it, whether the capture finished or not.
+                let switched = match at_baud {
+                    Some(rate) if rate != line.baud => {
                         eprintln!(
-                            "Warning: nothing more was read into {partial}. Pass --force in place \
-                             of --resume to start over."
+                            "Switching the console to {rate} baud for the capture. U-Boot keeps \
+                             the rate in RAM, and it goes back to {} baud afterward.",
+                            line.baud
                         );
-                        return Err(error.into());
+                        pollster::block_on(uboot.switch_baud(rate, &mut echo_console, &cancel))?;
+                        eprintln!("\nThe console is at {rate} baud.");
+                        true
                     }
-                    Err(error) => {
-                        eprintln!(
-                            "Warning: the capture did not finish. What was read is in {partial}, \
-                             and {path} was left as it was. Run the same command with --resume \
-                             to continue it."
-                        );
-                        return Err(error.into());
-                    }
+                    _ => false,
                 };
-                let digest = out.into_inner().finish();
-                std::fs::rename(&partial, &path)
-                    .map_err(|e| Error::Io(format!("cannot rename {partial} to {path}: {e}")))?;
-
-                println!(
-                    "Wrote {path}: {} of RAM from {address:#x}.",
-                    human_bytes(len)
-                );
-                if captured.held > 0 {
-                    println!(
-                        "The first {} were held from an earlier run, and the board's own crc32 \
-                         vouched for them.",
-                        human_bytes(captured.held)
-                    );
+                let outcome = capture_to_file(&mut uboot, address, len, &path, resume, &cancel);
+                if switched {
+                    match pollster::block_on(uboot.switch_baud(
+                        line.baud,
+                        &mut echo_console,
+                        &cancel,
+                    )) {
+                        Ok(()) => eprintln!("\nThe console is back at {} baud.", line.baud),
+                        Err(error) => eprintln!(
+                            "\nWarning: the console did not go back to {} baud: {error}. A power \
+                             cycle brings it back, because nothing was saved.",
+                            line.baud
+                        ),
+                    }
                 }
-                if captured.held < captured.bytes {
-                    println!("Every chunk agreed with {}.", captured.check.describe());
-                }
-                if captured.retries > 0 {
-                    println!(
-                        "{} chunk reads disagreed at first and were read again.",
-                        captured.retries
-                    );
-                }
-                println!("SHA-256:      {}", hex_lower(&digest));
-                println!(
-                    "CRC-32:       {:08x}, the value `crc32 {address:#x} {len:#x}` prints on the \
-                     board",
-                    captured.crc32
-                );
-                Ok(())
+                outcome
             }
 
             UbootAction::BootFrom(targets) => {
@@ -6751,14 +6823,41 @@ mod tests {
             "dsd.bin",
         ]))
         .expect("a capture");
-        let UbootAction::Capture { address, len, path } = parsed.action else {
+        let UbootAction::Capture {
+            address,
+            len,
+            path,
+            at_baud,
+        } = parsed.action
+        else {
             panic!("--capture is the capture form");
         };
         assert_eq!(
-            (address, len, path.as_str()),
-            (0x8180_0000, 0x20_0000, "dsd.bin")
+            (address, len, path.as_str(), at_baud),
+            (0x8180_0000, 0x20_0000, "dsd.bin", None)
         );
         assert_eq!(parsed.interrupt_at, InterruptAt::Countdown);
+
+        let parsed = parse_uboot(&mut arguments(&[
+            "--port",
+            "p",
+            "--baud",
+            "38400",
+            "--capture",
+            "0xb4000000",
+            "--length",
+            "0xe0000",
+            "--out",
+            "loader.bin",
+            "--capture-baud",
+            "115200",
+        ]))
+        .expect("a capture at another rate");
+        let UbootAction::Capture { at_baud, .. } = parsed.action else {
+            panic!("--capture is the capture form");
+        };
+        assert_eq!(at_baud, Some(115_200));
+        assert_eq!(parsed.line.baud, 38_400, "the line keeps its own rate");
 
         for words in [
             &["--port", "p", "--capture", "0x1000", "--out", "f"][..],
@@ -6775,6 +6874,26 @@ mod tests {
             ],
             &["--port", "p", "--cmd", "version", "--out", "f"],
             &["--port", "p", "--cmd", "version", "--capture", "0x1000"],
+            &[
+                "--port",
+                "p",
+                "--cmd",
+                "version",
+                "--capture-baud",
+                "115200",
+            ],
+            &[
+                "--port",
+                "p",
+                "--capture",
+                "0x1000",
+                "--length",
+                "0x10",
+                "--out",
+                "f",
+                "--capture-baud",
+                "0",
+            ],
         ] {
             let result = parse_uboot(&mut arguments(words));
             assert!(

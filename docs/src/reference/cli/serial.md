@@ -585,6 +585,23 @@ board's flash, load it into RAM first with `--cmd`, using the command the board'
 its flash. Read what that command prints before the capture. On some vendor loaders, a flash read
 that meets a worn block rewrites the bad-block table.
 
+`--capture-baud` runs the console faster for the capture, and puts it back at `--baud`
+afterward:
+
+```sh
+pyrographer uboot --port /dev/ttyUSB0 --baud 38400 --capture 0x40400000 --length 0x410e1 --out captured.bin --capture-baud 115200
+```
+
+`uboot` types `setenv baudrate`, and U-Boot answers `## Switch baudrate to` the new rate. Once
+the line falls quiet, `uboot` switches its own end and sends the carriage return U-Boot waits for.
+U-Boot keeps the variable in RAM, and `uboot` sends no `saveenv`. A reset therefore brings the
+board back at the rate its stored environment names. A board that refuses the rate says why, and
+the capture does not start.
+
+The board's `crc32` still checks every chunk, so a faster rate cannot let a damaged byte into the
+file. A capture stopped with Ctrl-C leaves the board at the faster rate until a power cycle.
+`--capture-baud` is `[UNVERIFIED]` against hardware.
+
 ## The vendor flash behind a stock loader
 
 `--device ecnt@<port>` names the vendor flash behind the stock loader of a Gemtek W1700K, an
