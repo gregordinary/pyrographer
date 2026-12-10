@@ -1816,10 +1816,9 @@ async fn back_up<T: Transport>(
     let fill = match outcome {
         Ok(fill) => fill,
         Err(error) => {
-            eprintln!(
-                "Warning: the backup did not finish, so nothing was written to the flash. What \
-                 was read is in {partial}."
-            );
+            // The error says that nothing was written. This says where the part of
+            // the copy that was read is.
+            eprintln!("Warning: the backup did not finish. What was read is in {partial}.");
             return Err(error.into());
         }
     };

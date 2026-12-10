@@ -1440,6 +1440,10 @@ fn plan(
 /// The read is [`dump`]'s, and so is the [`FillReport`] it returns. A copy that
 /// reads back as constant fill can be a loader's silent read failure. A front-end
 /// warns on it before the write starts.
+///
+/// A copy that does not finish is [`Error::BackupFailed`], around whatever stopped
+/// it. The error says that nothing was written, because the write had not
+/// started.
 pub async fn back_up<T: Transport>(
     agent: &mut FlashAgent<T>,
     write: &ConfirmedWrite,
@@ -1448,7 +1452,9 @@ pub async fn back_up<T: Transport>(
     cancel: &Cancel,
 ) -> Result<FillReport> {
     let plan = write.plan();
-    dump(agent, plan.lba, plan.sectors, out, progress, cancel).await
+    dump(agent, plan.lba, plan.sectors, out, progress, cancel)
+        .await
+        .map_err(|why| Error::BackupFailed(Box::new(why)))
 }
 
 /// Write a confirmed image to flash, and read back every window of it.
@@ -4651,6 +4657,37 @@ mod tests {
         assert!(
             on_disk[..8 * 512].iter().all(|b| *b == 0),
             "the write landed where the plan said and nowhere else"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A backup that does not finish says so in an error of its own, which says
+    /// that nothing was written and carries what stopped it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_backup_that_stops_says_nothing_was_written() {
+        let (path, mut agent) = a_block_agent("backup-stopped", 64);
+        let plan = pollster::block_on(plan_write(&mut agent, 8, 1000, None)).expect("a plan");
+        let write = plan.confirm();
+        let cancel = Cancel::new();
+        cancel.cancel();
+
+        let error = pollster::block_on(back_up(
+            &mut agent,
+            &write,
+            &mut SyncWriter::new(Vec::new()),
+            &mut |_| {},
+            &cancel,
+        ))
+        .expect_err("a canceled copy does not finish");
+        assert!(
+            matches!(&error, Error::BackupFailed(why) if matches!(**why, Error::Canceled)),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "the copy of what the write overwrites did not finish, so nothing was written to \
+             the flash: canceled"
         );
         std::fs::remove_file(&path).ok();
     }

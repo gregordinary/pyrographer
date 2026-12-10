@@ -463,6 +463,14 @@ pub enum Error {
     /// acted on.
     Internal(String),
 
+    /// The copy of what a write overwrites did not finish, so the write did not
+    /// start, and the flash is as it was.
+    ///
+    /// [`verbs::back_up`](crate::verbs::back_up) raises it around whatever stopped
+    /// the copy, a cancel included. A front-end raises it for a copy it could not
+    /// finish writing out. The error inside is what went wrong.
+    BackupFailed(Box<Error>),
+
     /// The caller canceled the operation.
     Canceled,
 
@@ -705,6 +713,8 @@ impl Error {
                  pyrographer from a terminal to capture them, and include them in a report."
                     .to_string(),
             ),
+            // What stopped the copy has the remedy, where there is one.
+            Error::BackupFailed(why) => why.hint(),
             _ => None,
         }
     }
@@ -968,6 +978,11 @@ impl fmt::Display for Error {
             Error::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             Error::Io(m) => write!(f, "I/O error: {m}"),
             Error::Internal(m) => write!(f, "internal fault: {m}"),
+            Error::BackupFailed(why) => write!(
+                f,
+                "the copy of what the write overwrites did not finish, so nothing was written \
+                 to the flash: {why}"
+            ),
             Error::Canceled => write!(f, "canceled"),
             Error::NotImplemented(m) => write!(f, "not yet implemented: {m}"),
         }
@@ -1097,6 +1112,11 @@ mod tests {
 
         // And it is not a cancellation: nobody asked for this.
         assert!(Error::Canceled.hint().is_none());
+        assert!(
+            Error::BackupFailed(Box::new(Error::Canceled))
+                .hint()
+                .is_none()
+        );
     }
 
     /// A refusal shows what is pinned. Where the pin is the whole reply, it shows
@@ -1151,6 +1171,11 @@ mod tests {
     #[test]
     fn a_failure_with_no_next_step_offers_none() {
         assert!(Error::Canceled.hint().is_none());
+        assert!(
+            Error::BackupFailed(Box::new(Error::Canceled))
+                .hint()
+                .is_none()
+        );
         assert!(Error::NotImplemented("rockusb write").hint().is_none());
         assert!(
             Error::InvalidRequest("not a whole sector".to_string())

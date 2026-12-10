@@ -166,8 +166,9 @@ To put back what was there: pyrographer flash --device 003:12 --soc rk3576 16384
 ```
 
 The copy lands as a dump does: under `uboot-before.img.partial`, renamed once whole, with its
-SHA-256 printed. A copy that fails stops the command before anything is written. A name that is
-already taken is refused before a device is opened, because a backup never overwrites a file.
+SHA-256 printed. A copy that fails stops the command before anything is written, and the error
+says so. A name that is already taken is refused before a device is opened, because a backup
+never overwrites a file.
 
 The copy costs a read of the whole range. On a NOR flash that is quick. On an eMMC it takes
 about as long as the write.
