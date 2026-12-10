@@ -979,16 +979,16 @@ async fn execute<T: Transport>(
             if let Some(refusal) = verbs::image_refusal(&head[..head_len]) {
                 return Err(refusal);
             }
-            match aim {
-                Aim::Lba(lba) => verbs::plan_write(target, lba, image_bytes, soc)
-                    .await
-                    .map(Report::Planned),
+            let mut plan = match aim {
+                Aim::Lba(lba) => verbs::plan_write(target, lba, image_bytes, soc).await?,
                 Aim::Partition(name) => {
-                    verbs::plan_write_partition(target, &name, image_bytes, soc)
-                        .await
-                        .map(Report::Planned)
+                    verbs::plan_write_partition(target, &name, image_bytes, soc).await?
                 }
-            }
+            };
+            // The same bytes say whether the image is a bootloader, and the plan
+            // says so where the write would start it at a sector no BootROM reads.
+            plan.note_placement(target, &head[..head_len]);
+            Ok(Report::Planned(plan))
         }
 
         Task::Write {

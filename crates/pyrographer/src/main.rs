@@ -1630,7 +1630,7 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
 
     // A file a tool unpacks first, written raw, is refused before a device is
     // chosen. `flash` makes the same refusal on the image's first bytes.
-    refuse_packed_image(&path)?;
+    let head = refuse_packed_image(&path)?;
 
     // A backup never overwrites a file. It is what puts the flash back if the
     // write was the wrong one, so a name already taken is refused before the
@@ -1716,7 +1716,7 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
         // and both read back every window. What naming a partition buys is that
         // core can refuse an image too big for it -- which the LBA form cannot
         // do, because an LBA does not know where anything ends.
-        let plan = match &target {
+        let mut plan = match &target {
             Target::Lba(lba) => {
                 // As in `dump` and `verify`: a DFU board serves a named region,
                 // not a raw LBA. Core's plan refuses it too, and this refusal
@@ -1730,6 +1730,9 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
                 verbs::plan_write_partition(&mut agent, name, image_bytes, soc).await?
             }
         };
+        // A bootloader image aimed at a sector its BootROM does not read is said
+        // on the plan, where the person deciding reads it.
+        plan.note_placement(&agent, &head);
         print!("{}", render_plan(&device, &path, &plan, backup.as_deref()));
 
         if dry_run {
@@ -1980,6 +1983,7 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan, backup: Option<&st
          {}\n\
          {}\
          {}\
+         {}\
          Nothing here can be undone.\n",
         human_bytes(total),
         device.subject(),
@@ -1998,7 +2002,17 @@ fn render_plan(device: &Chosen, path: &str, plan: &WritePlan, backup: Option<&st
         plan.read_back.describe(),
         route_line(plan),
         backup_line(plan, backup),
+        misplaced_line(plan),
     )
+}
+
+/// The plan's caution for a bootloader image aimed at a sector its BootROM does
+/// not read, in core's words, or nothing.
+fn misplaced_line(plan: &WritePlan) -> String {
+    plan.misplaced
+        .as_ref()
+        .map(|misplaced| format!("Warning: {}\n", misplaced.describe()))
+        .unwrap_or_default()
 }
 
 /// The plan's sentence about the copy `--backup` makes, or nothing.
@@ -3143,14 +3157,18 @@ fn loader_claim(chip: Option<[u8; 4]>) -> String {
     }
 }
 
-/// Refuse a file a tool unpacks before it is written, before a device is chosen.
+/// Refuse a file a tool unpacks before it is written, before a device is chosen,
+/// and hand back the first bytes it was judged by.
 ///
 /// Core's [`verbs::image_refusal`] judges the file's first bytes, and `flash`
 /// makes the same refusal on the image it is given. Asked here first, the person
 /// is told what to do with what they picked. A Rockchip container gets the
 /// command that writes it. A compressed or archived file gets the refusal alone,
 /// which already names what to run on it.
-fn refuse_packed_image(path: &str) -> std::result::Result<(), CliError> {
+///
+/// The bytes go on to [`WritePlan::note_placement`], which reads the bootloader
+/// an image begins with.
+fn refuse_packed_image(path: &str) -> std::result::Result<Vec<u8>, CliError> {
     let mut head = Vec::with_capacity(verbs::IMAGE_HEAD_LEN);
     File::open(path)
         .and_then(|file| {
@@ -3159,7 +3177,7 @@ fn refuse_packed_image(path: &str) -> std::result::Result<(), CliError> {
         })
         .map_err(|e| Error::Io(format!("cannot read {path}: {e}")))?;
     let Some(refusal) = verbs::image_refusal(&head) else {
-        return Ok(());
+        return Ok(head);
     };
     let next = match rkfw::identify(&head) {
         Some(rkfw::Container::Package) => {
@@ -7329,6 +7347,7 @@ mod tests {
                     complete: true,
                 },
             }),
+            misplaced: None,
         };
 
         let rendered = render_write_touches(&plan);
@@ -7391,6 +7410,7 @@ mod tests {
                 read_back: ReadBack::PerWindow,
                 unpartitioned: None,
                 fit: None,
+                misplaced: None,
             },
         };
 
@@ -7705,6 +7725,7 @@ mod tests {
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         };
 
         let rendered = render_plan(&Chosen::Block(a_card()), "boot.img", &plan, None);
@@ -7782,6 +7803,7 @@ mod tests {
             read_back: ReadBack::PerWindowOnBoard,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         };
         let device = Chosen::Ecnt("/dev/ttyUSB0".to_string());
 
@@ -7835,6 +7857,7 @@ mod tests {
                 read_back: ReadBack::PerWindow,
                 unpartitioned: None,
                 fit: None,
+                misplaced: None,
             },
         };
 
@@ -7969,6 +7992,7 @@ mod tests {
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         };
 
         let rendered = render_plan(&a_chosen_board(), "boot.img", &plan, None);
@@ -8033,6 +8057,7 @@ mod tests {
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         };
         let rendered = render_plan(&a_chosen_board(), "boot.img", &plan, Some("before.img"));
         assert!(
@@ -8044,6 +8069,25 @@ mod tests {
         );
         let plain = render_plan(&a_chosen_board(), "boot.img", &plan, None);
         assert!(!plain.contains("copied"), "{plain}");
+        assert!(!plain.contains("Warning:"), "{plain}");
+
+        // A bootloader image aimed at a sector its BootROM does not read is the
+        // plan's last word before the line that says nothing can be undone.
+        let mut misplaced = plan.clone();
+        misplaced.misplaced = Some(verbs::Misplaced {
+            holds: pyrographer_core::codec::contents::Format::RockchipIdBlock,
+            lba: 0,
+            sector_size: 512,
+        });
+        let rendered = render_plan(&a_chosen_board(), "idbloader.img", &misplaced, None);
+        assert!(
+            rendered.contains(
+                "Warning: The image begins with a Rockchip ID block (RKNS). A Rockchip BootROM \
+                 reads an ID block from sector 64 of an eMMC or an SD card. This write starts \
+                 at sector 0.\nNothing here can be undone."
+            ),
+            "{rendered}"
+        );
     }
 
     /// A plan for a named SoC says whether an image write to it has run on a
@@ -8069,6 +8113,7 @@ mod tests {
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         };
         let rendered = render_plan(&a_chosen_board(), "boot.img", &plan(Some("rk3588")), None);
         assert!(
@@ -8108,6 +8153,7 @@ mod tests {
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         };
         let per_window = render_plan(&a_chosen_board(), "boot.img", &plan, None);
         assert!(
@@ -8150,6 +8196,7 @@ mod tests {
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         };
         let rendered = render_plan(&a_chosen_board(), "boot.img", &plan, None);
         assert!(
@@ -8186,6 +8233,7 @@ mod tests {
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         };
 
         let rendered = render_plan(&a_chosen_board(), "boot.img", &plan, None);

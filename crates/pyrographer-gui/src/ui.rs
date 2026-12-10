@@ -6659,6 +6659,14 @@ fn write_plan(app: &App, plan: &WritePlan, ui: &mut egui::Ui) {
             range_rows(plan, ui);
             ui.end_row();
 
+            // A bootloader image aimed at a sector its BootROM does not read, in
+            // core's words, under the range it is about.
+            if let Some(misplaced) = &plan.misplaced {
+                ui.label("placement");
+                guard(ui, misplaced.describe());
+                ui.end_row();
+            }
+
             ui.label("touches");
             ui.vertical(|ui| {
                 touches(&plan.touches, plan.unpartitioned.as_ref(), ui);
@@ -8618,6 +8626,33 @@ mod tests {
         assert!(words.contains("no partition:"), "{words}");
     }
 
+    /// A bootloader image aimed at a sector its BootROM does not read is drawn on
+    /// the plan as a row of its own, in core's sentence. A plan with nothing to say
+    /// draws no such row.
+    #[test]
+    fn the_plan_screen_says_when_a_bootloader_image_is_aimed_off_its_sector() {
+        let app = an_app();
+        let mut plan = a_plan();
+        let words = drawn(|ui| write_plan(&app, &plan, ui));
+        assert!(!words.contains("placement"), "{words}");
+
+        plan.misplaced = Some(pyrographer_core::verbs::Misplaced {
+            holds: Format::RockchipIdBlock,
+            lba: plan.lba,
+            sector_size: 512,
+        });
+        let words = drawn(|ui| write_plan(&app, &plan, ui));
+        assert!(words.contains("placement"), "{words}");
+        assert!(
+            words.contains("The image begins with a Rockchip ID block (RKNS)."),
+            "{words}"
+        );
+        assert!(
+            words.contains(&format!("This write starts at sector {}.", plan.lba)),
+            "{words}"
+        );
+    }
+
     /// The caution for an untried mode is drawn, not hidden behind a hover.
     ///
     /// The plain reboot, which a board has answered, draws none. A caution on every
@@ -8826,6 +8861,7 @@ mod tests {
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         }
     }
 

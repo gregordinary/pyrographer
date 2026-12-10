@@ -406,6 +406,11 @@ of `uboot`, and 100 sectors of `trust`" names what the write replaces. If you me
 A write that begins outside every partition is read there too. The line then leads with the
 bootloader it found, in the sentence the CLI prints.
 
+A *placement* row appears when the image begins with a bootloader and the write starts at a
+sector its BootROM does not read.
+[A bootloader aimed at the wrong sector](cli/flash.md#a-bootloader-aimed-at-the-wrong-sector)
+lists the sectors. The row is a caution, and the plan can still be confirmed.
+
 ### Typed confirmation
 
 To confirm, type the destination's bus address, such as `003:12`. It is the same string the

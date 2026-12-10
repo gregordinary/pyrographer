@@ -838,6 +838,14 @@ pub struct WritePlan {
     /// [`describe_fit`](Self::describe_fit) says which of its images the write
     /// covers.
     pub fit: Option<FitInRange>,
+    /// The bootloader the image begins with, where this write starts it at a sector
+    /// its BootROM does not read, or `None`.
+    ///
+    /// A plan is made from a length, and knows nothing of the image's bytes. This is
+    /// `None` until [`note_placement`](Self::note_placement) is given the image's
+    /// first bytes. It is a caution for the person confirming the write, and
+    /// refuses nothing.
+    pub misplaced: Option<Misplaced>,
 }
 
 /// A FIT a write covers, and the images its tree lists.
@@ -855,6 +863,82 @@ pub struct FitInRange {
 /// It is the map's convention and not a BootROM fact. The BootROM reads only the
 /// ID block at sector 64, and the ID block's SPL decides where U-Boot is.
 pub const ROCKCHIP_UBOOT_SECTOR: u64 = 16384;
+
+/// A bootloader image aimed at a sector its BootROM does not read it from.
+///
+/// A BootROM reads its bootloader from a fixed place on an SD card or an eMMC,
+/// ahead of every partition. An image that begins with such a bootloader boots
+/// only when the write starts there. A bare `idbloader.img` written from sector 0
+/// is the usual way to get it wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Misplaced {
+    /// The bootloader the image begins with.
+    pub holds: Format,
+    /// The sector the write starts at, in the device's own sectors.
+    pub lba: u64,
+    /// The device's sector size in bytes.
+    pub sector_size: u32,
+}
+
+/// Where a BootROM reads the bootloader `format` on an SD card or an eMMC's user
+/// area: the 512-byte sectors, and the sentence that says so. `None` for a format
+/// no BootROM reads from a fixed sector.
+///
+/// Each is from U-Boot's own board documentation. **\[DOC\]**
+///
+/// - A Rockchip ID block goes to sector 64 (`doc/board/rockchip/rockchip.rst`).
+/// - An Allwinner boot0 goes to sector 16. SoCs from the H3 on also look at sector
+///   256. On an eMMC boot partition it goes to sector 0
+///   (`doc/board/allwinner/sunxi.rst`).
+/// - An Amlogic boot image goes to sector 1 (`doc/board/amlogic/spl.rst`).
+///
+/// Other media differ. U-Boot's Rockchip image for SPI flash is written from
+/// offset 0, so the table speaks only of a card.
+fn card_boot_sectors(format: &Format) -> Option<(&'static [u64], &'static str)> {
+    match format {
+        Format::RockchipIdBlock | Format::RockchipLegacyIdBlock => Some((
+            &[64],
+            "A Rockchip BootROM reads an ID block from sector 64 of an eMMC or an SD card.",
+        )),
+        Format::AllwinnerBoot0(_) => Some((
+            &[16, 256],
+            "An Allwinner BootROM reads a boot0 from sector 16 of an SD card or an eMMC, and \
+             SoCs from the H3 on also read sector 256. It reads sector 0 only on an eMMC boot \
+             partition or SPI flash.",
+        )),
+        Format::AmlogicBoot => Some((
+            &[1],
+            "An Amlogic BootROM reads its boot image from sector 1 of an SD card or an eMMC.",
+        )),
+        _ => None,
+    }
+}
+
+impl Misplaced {
+    /// The caution, as sentences for a plan.
+    ///
+    /// For example, `The image begins with a Rockchip ID block (RKNS). A Rockchip
+    /// BootROM reads an ID block from sector 64 of an eMMC or an SD card. This
+    /// write starts at sector 0.`
+    pub fn describe(&self) -> String {
+        let rule = card_boot_sectors(&self.holds).map_or("", |(_, rule)| rule);
+        let counted = if self.sector_size == 512 {
+            String::new()
+        } else {
+            format!(
+                " Those sectors are 512 bytes each, and this device's are {}, so the write \
+                 starts at byte {}.",
+                self.sector_size,
+                self.lba.saturating_mul(u64::from(self.sector_size))
+            )
+        };
+        format!(
+            "The image begins with {}. {rule} This write starts at sector {}.{counted}",
+            self.holds.describe(),
+            self.lba
+        )
+    }
+}
 
 /// The stretch of a planned write that lies outside every partition, from the
 /// write's first sector, and the format its first sectors hold.
@@ -940,6 +1024,54 @@ impl MediumAnswer {
 }
 
 impl WritePlan {
+    /// Note in [`misplaced`](Self::misplaced) whether the image begins with a
+    /// bootloader that this write starts at a sector its BootROM does not read.
+    ///
+    /// `first` is the image's first bytes, the [`IMAGE_HEAD_LEN`] a front-end
+    /// already reads for [`image_refusal`]. [`contents::boot_stage`] names the
+    /// bootloader, and the write's first byte is compared with the sectors its
+    /// BootROM reads on an SD card or an eMMC.
+    ///
+    /// Nothing is noted where those sectors do not apply:
+    ///
+    /// - A device with no device-wide LBA space, by [`raw_lba_refusal`].
+    /// - A vendor flash behind a U-Boot prompt, whose sectors are erase blocks of a
+    ///   logical disk.
+    /// - A loader that answered with a medium other than an eMMC or an SD card.
+    ///   A loader that refused the question is treated as a card, and the sentence
+    ///   names the media it speaks of.
+    pub fn note_placement<T: Transport>(&mut self, agent: &FlashAgent<T>, first: &[u8]) {
+        self.misplaced = None;
+        if raw_lba_refusal(agent).is_some() || matches!(agent, FlashAgent::UBoot(_)) {
+            return;
+        }
+        if let MediumAnswer::Answered(medium) = &self.medium
+            && !matches!(
+                medium,
+                rockusb::StorageMedium::Emmc
+                    | rockusb::StorageMedium::Sd0
+                    | rockusb::StorageMedium::Sd1
+            )
+        {
+            return;
+        }
+        let Some(holds) = contents::boot_stage(first) else {
+            return;
+        };
+        let Some((sectors, _)) = card_boot_sectors(&holds) else {
+            return;
+        };
+        let start = self.lba.saturating_mul(u64::from(self.flash.sector_size));
+        if sectors.iter().any(|sector| sector * 512 == start) {
+            return;
+        }
+        self.misplaced = Some(Misplaced {
+            holds,
+            lba: self.lba,
+            sector_size: self.flash.sector_size,
+        });
+    }
+
     /// Whether an image write to the SoC this plan names has run on a board, as a
     /// sentence for the plan. `None` where the plan names no SoC.
     ///
@@ -1287,6 +1419,8 @@ fn plan(
         // Read by the caller once the plan has a range, as the holdings are.
         unpartitioned: None,
         fit: None,
+        // Noted by a front-end, which holds the image's first bytes.
+        misplaced: None,
     })
 }
 
@@ -5729,7 +5863,147 @@ mod tests {
             read_back: ReadBack::PerWindow,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         }
+    }
+
+    /// A rockusb agent that is asked nothing, for a check that reads only what
+    /// kind of agent it is.
+    fn a_loader() -> FlashAgent<ScriptedTransport> {
+        FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(vec![])))
+    }
+
+    /// The first bytes of an image that begins with an Amlogic boot image.
+    fn an_amlogic_head() -> Vec<u8> {
+        let mut head = vec![0u8; IMAGE_HEAD_LEN];
+        head[16..20].copy_from_slice(b"@AML");
+        head
+    }
+
+    /// The first bytes of an image that begins with a Rockchip ID block.
+    fn an_id_block_head() -> Vec<u8> {
+        let mut head = vec![0u8; IMAGE_HEAD_LEN];
+        head[..4].copy_from_slice(b"RKNS");
+        head
+    }
+
+    /// What a plan from `lba` notes of an image beginning `head`, on a loader that
+    /// gave `medium`.
+    fn placed(lba: u64, medium: MediumAnswer, head: &[u8]) -> Option<Misplaced> {
+        let mut plan = plan_at(lba, 64 * 1024);
+        plan.medium = medium;
+        plan.note_placement(&a_loader(), head);
+        plan.misplaced
+    }
+
+    /// **A bare ID block written from sector 0 is said on the plan.** A Rockchip
+    /// BootROM reads it at sector 64 of an eMMC or an SD card, so the same image
+    /// started there is noted as nothing.
+    #[test]
+    fn an_id_block_aimed_off_sector_64_is_noted_and_one_at_it_is_not() {
+        let emmc = MediumAnswer::Answered(rockusb::StorageMedium::Emmc);
+        let head = an_id_block_head();
+
+        let misplaced = placed(0, emmc.clone(), &head).expect("sector 0 is not sector 64");
+        assert_eq!(misplaced.holds, Format::RockchipIdBlock);
+        assert_eq!(
+            misplaced.describe(),
+            "The image begins with a Rockchip ID block (RKNS). A Rockchip BootROM reads an ID \
+             block from sector 64 of an eMMC or an SD card. This write starts at sector 0."
+        );
+        assert_eq!(placed(64, emmc.clone(), &head), None);
+        // Where U-Boot goes, which is where a wrong `--partition` would put it.
+        assert!(placed(ROCKCHIP_UBOOT_SECTOR, emmc, &head).is_some());
+    }
+
+    /// The table speaks of a card. A loader addressing SPI flash is told nothing,
+    /// because U-Boot's own SPI image is written from offset 0. A loader that
+    /// refused the question is treated as a card, and the sentence names the media.
+    #[test]
+    fn the_placement_rule_follows_the_medium_the_loader_names() {
+        let head = an_id_block_head();
+        for elsewhere in [
+            rockusb::StorageMedium::SpiNor,
+            rockusb::StorageMedium::SpiNand,
+            rockusb::StorageMedium::Nand,
+            rockusb::StorageMedium::Unknown(40),
+        ] {
+            assert_eq!(placed(0, MediumAnswer::Answered(elsewhere), &head), None);
+        }
+        for card in [
+            MediumAnswer::Answered(rockusb::StorageMedium::Sd0),
+            MediumAnswer::Answered(rockusb::StorageMedium::Sd1),
+            MediumAnswer::NotAnswered("the loader failed the command".to_string()),
+            MediumAnswer::NotAsked,
+        ] {
+            assert!(placed(0, card, &head).is_some());
+        }
+    }
+
+    /// An Allwinner boot0 belongs at sector 16, or at 256 on a newer SoC, and an
+    /// Amlogic boot image at sector 1. Each is noted anywhere else, and the boot0's
+    /// sentence says where sector 0 is right.
+    #[test]
+    fn a_boot0_and_an_amlogic_image_each_have_their_own_sectors() {
+        let card = MediumAnswer::NotAsked;
+        let boot0 = crate::testing::allwinner_boot0(24 * 1024);
+        assert_eq!(placed(16, card.clone(), &boot0), None);
+        assert_eq!(placed(256, card.clone(), &boot0), None);
+        let said = placed(0, card.clone(), &boot0)
+            .expect("sector 0 of a card is not read")
+            .describe();
+        assert!(
+            said.contains("from sector 16 of an SD card or an eMMC"),
+            "{said}"
+        );
+        assert!(
+            said.contains("sector 0 only on an eMMC boot partition or SPI flash"),
+            "{said}"
+        );
+
+        let amlogic = an_amlogic_head();
+        assert_eq!(placed(1, card.clone(), &amlogic), None);
+        let said = placed(0, card.clone(), &amlogic)
+            .expect("sector 0 is not sector 1")
+            .describe();
+        assert!(said.contains("from sector 1 of an SD card"), "{said}");
+
+        // An image that begins with no bootloader is noted as nothing, wherever
+        // it goes.
+        assert_eq!(placed(0, card, &[0x55; IMAGE_HEAD_LEN]), None);
+    }
+
+    /// The table's sectors are 512 bytes. A device with 4096-byte sectors is
+    /// compared by the byte the write starts at, and the caution says so.
+    #[test]
+    fn the_placement_rule_counts_in_bytes_on_a_device_with_larger_sectors() {
+        let head = an_id_block_head();
+        let on_4k = |lba| {
+            let mut plan = plan_at(lba, 64 * 1024);
+            plan.flash.sector_size = 4096;
+            plan.note_placement(&a_loader(), &head);
+            plan.misplaced
+        };
+        assert_eq!(on_4k(8), None, "sector 8 of 4096 bytes is byte 32768");
+        let said = on_4k(64)
+            .expect("sector 64 of 4096 bytes is not")
+            .describe();
+        assert!(
+            said.contains("this device's are 4096, so the write starts at byte 262144"),
+            "{said}"
+        );
+    }
+
+    /// A DFU board has no device-wide sectors, so nothing is noted of it, and a
+    /// note left from an earlier call is cleared.
+    #[test]
+    fn a_board_with_no_device_wide_sectors_is_told_nothing() {
+        let dfu = dfu_board(8, 0b0000_0011, vec![]);
+        let mut plan = plan_at(0, 64 * 1024);
+        plan.note_placement(&a_loader(), &an_id_block_head());
+        assert!(plan.misplaced.is_some());
+        plan.note_placement(&dfu, &an_id_block_head());
+        assert_eq!(plan.misplaced, None);
     }
 
     /// The write path, end to end and in order.

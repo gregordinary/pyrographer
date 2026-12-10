@@ -201,6 +201,36 @@ error: invalid request: the image is a gzip stream, which is decompressed before
 
 A filesystem image and a whole-disk image are written as they are, whatever they hold.
 
+### A bootloader aimed at the wrong sector
+
+A BootROM reads its bootloader from a fixed sector of an SD card or an eMMC, ahead of every
+partition. An image that begins with such a bootloader boots only when the write starts there.
+`flash` reads the image's first bytes, and the plan warns when the write starts somewhere else:
+
+```sh
+pyrographer flash --device /dev/sdb 0 idbloader.img --dry-run
+```
+
+```text
+Warning: The image begins with a Rockchip ID block (RKNS). A Rockchip BootROM reads an ID block from sector 64 of an eMMC or an SD card. This write starts at sector 0.
+```
+
+The plan knows these bootloaders, each from U-Boot's own board documentation `[DOC]`:
+
+| The image begins with | Its BootROM reads it from |
+| --- | --- |
+| A Rockchip ID block | Sector 64 |
+| An Allwinner boot0 | Sector 16. SoCs from the H3 on also read sector 256. |
+| An Amlogic boot image | Sector 1 |
+
+The sectors are 512 bytes each, on an SD card or in an eMMC's user area. Other media differ. An
+Allwinner BootROM reads sector 0 of an eMMC boot partition and of SPI flash. U-Boot's Rockchip
+image for SPI flash is written from offset 0. The plan therefore says nothing when a Rockchip
+loader answers that it is addressing a medium other than an eMMC or an SD card.
+
+The warning refuses nothing. A whole-disk image carries its bootloader inside it, at the right
+sector, and begins with a partition table, so it draws no warning.
+
 ### The touches line
 
 Read the `touches` line before you confirm. It names the partitions the range lands in, which

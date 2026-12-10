@@ -762,6 +762,7 @@ fn a_plan_awaiting_a_coordinate(destination: &DeviceInfo) -> Pending {
             route: None,
             unpartitioned: None,
             fit: None,
+            misplaced: None,
         }),
         confirmation: Confirmation::asked_of(
             ConfirmBy::Coordinate,
@@ -2880,6 +2881,47 @@ fn a_disks_plan_is_not_refused_for_naming_no_soc() {
         session.confirm().is_some(),
         "typed exactly right, the plan mints the write"
     );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+/// **A bare ID block aimed at sector 0 of a disk is said on its plan, and one
+/// aimed at sector 64 is not.** The plan job already reads the image's first bytes
+/// for the refusal, and the same bytes name the bootloader.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_bootloader_image_aimed_off_its_sector_is_noted_on_the_plan() {
+    let (path, mut session) = a_disk_session("plan-misplaced", 256);
+    let mut image = vec![0u8; 4096];
+    image[..4].copy_from_slice(b"RKNS");
+
+    for (lba, noted) in [(0, true), (64, false)] {
+        run(
+            &mut session,
+            Task::PlanWrite {
+                aim: Aim::Lba(lba),
+                image_bytes: image.len() as u64,
+                image: a_reader(image.clone()),
+                soc: None,
+            },
+        );
+        let pending = session.pending.as_ref().expect("a plan is waiting");
+        let Plan::Write(plan) = &pending.plan else {
+            panic!("a write is planned");
+        };
+        assert_eq!(plan.misplaced.is_some(), noted, "from sector {lba}");
+        if let Some(misplaced) = &plan.misplaced {
+            assert!(
+                misplaced
+                    .describe()
+                    .contains("reads an ID block from sector 64"),
+                "{}",
+                misplaced.describe()
+            );
+        }
+        assert!(pending.refused.is_none(), "it is a caution, not a refusal");
+        session.pending = None;
+    }
 
     let _ = std::fs::remove_file(&path);
 }
