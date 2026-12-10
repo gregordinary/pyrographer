@@ -16,6 +16,7 @@ use pyrographer_core::codec::bot::Direction;
 use pyrographer_core::codec::dfu_alt::AltSetting;
 use pyrographer_core::codec::rkboot::{self, CHUNK_SIZE, CodeBlob, LoaderImage};
 use pyrographer_core::codec::rockusb::{self, Opcode, ResetMode};
+use pyrographer_core::codec::sha256::Sha256;
 use pyrographer_core::codec::{splhdr, xmodem};
 use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
 use pyrographer_core::image::{SyncReader, SyncWriter};
@@ -27,11 +28,13 @@ use pyrographer_core::testing::{
     scripted_plan_with_gpt, scripted_read, scripted_storage_medium, sector,
 };
 use pyrographer_core::transport::testing::{
-    ScriptedNetwork, ScriptedSerial, ScriptedTransport, SerialStep, Step,
+    ScriptedNetwork, ScriptedSerial, ScriptedTransport, SerialStep, Step, typed_line,
 };
 use pyrographer_core::uboot::agent::PullRoute;
 use pyrographer_core::uboot::agent::testing::{BLOCK, Boot, EcntBoard, Faults, LOADADDR};
-use pyrographer_core::uboot::{Gadget, GadgetDevice, INTERRUPT, InterruptAt, InterruptKeys};
+use pyrographer_core::uboot::{
+    CAPTURE_CHUNK, Gadget, GadgetDevice, INTERRUPT, InterruptAt, InterruptKeys, Resume,
+};
 use pyrographer_core::verbs::{MediumAnswer, TableAction, Touches, WritePlan};
 
 use super::*;
@@ -3641,6 +3644,9 @@ fn a_capture_reads_ram_into_its_file_and_shows_none_of_it() {
                 length: 0x300,
                 sink,
                 name: "ram.bin".to_string(),
+                held: Resume::default(),
+                hasher: Sha256::new(),
+                at_baud: None,
             },
             0.0,
             no_wake(),
@@ -3654,13 +3660,15 @@ fn a_capture_reads_ram_into_its_file_and_shows_none_of_it() {
         name,
         captured,
         sha256,
+        left_at,
     }))) = &session.last
     else {
         panic!("a capture reports what it read");
     };
     assert_eq!(name, "ram.bin");
     assert_eq!(captured.bytes, 0x300);
-    let mut hasher = pyrographer_core::codec::sha256::Sha256::new();
+    assert_eq!(*left_at, None, "the console never left its own rate");
+    let mut hasher = Sha256::new();
     hasher.update(&ram);
     assert_eq!(*sha256, hasher.finish());
     assert!(
@@ -3674,4 +3682,385 @@ fn a_capture_reads_ram_into_its_file_and_shows_none_of_it() {
             .iter()
             .any(|command| command.starts_with("md.b"))
     );
+}
+
+/// How a session's last job ended, in a form a failed assertion can print.
+fn ending(session: &Session<ScriptedTransport>) -> Option<Result<&'static str, String>> {
+    session.last.as_ref().map(|outcome| match outcome {
+        Ok(_) => Ok("a report"),
+        Err(error) => Err(error.to_string()),
+    })
+}
+
+/// **A capture that stopped is continued, once the board vouches for what is
+/// held.** The sink holds the first chunk, so the board is asked for its `crc32` of
+/// that chunk before any `md.b`, only the rest is read and written, and the SHA-256
+/// reported is the whole file's.
+#[test]
+fn a_capture_continues_from_what_its_file_holds() {
+    let chunk = CAPTURE_CHUNK as usize;
+    let ram: Vec<u8> = (0..chunk + 0x300)
+        .map(|i| (i * 13 + i / 251 + 7) as u8)
+        .collect();
+    let board = EcntBoard::unit1()
+        .booting(Boot::AtPrompt)
+        .with_ram(LOADADDR, &ram);
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let line = ConsoleLine {
+        prompt: "ECNT> ".to_string(),
+        ..a_console_line()
+    };
+    let (sink, landed) = a_sink();
+    let mut hasher = Sha256::new();
+    hasher.update(&ram[..chunk]);
+
+    let work = session
+        .start_console(
+            ScriptedSerial::far_end(board.clone()),
+            &line,
+            ConsoleTask::Capture {
+                address: LOADADDR,
+                length: ram.len() as u64,
+                sink,
+                name: "ram.bin".to_string(),
+                held: Resume {
+                    held: CAPTURE_CHUNK,
+                    crc32: pyrographer_core::codec::crc::crc32(&ram[..chunk]),
+                },
+                hasher,
+                at_baud: None,
+            },
+            0.0,
+            no_wake(),
+        )
+        .expect("nothing else is running");
+    pollster::block_on(work.run());
+    assert!(session.harvest_console());
+
+    assert_eq!(
+        *lock(&landed),
+        ram[chunk..],
+        "only what was not held is written"
+    );
+    let Some(Ok(Report::Console(ConsoleReport::Captured {
+        captured, sha256, ..
+    }))) = &session.last
+    else {
+        panic!("a capture reports what it read: {:?}", ending(&session));
+    };
+    assert_eq!(captured.held, CAPTURE_CHUNK);
+    assert_eq!(captured.bytes, ram.len() as u64);
+    let mut whole = Sha256::new();
+    whole.update(&ram);
+    assert_eq!(*sha256, whole.finish(), "the digest is the whole file's");
+
+    let commands = board.commands();
+    let vouch = commands
+        .iter()
+        .position(|command| command == &format!("crc32 {LOADADDR:#x} {CAPTURE_CHUNK:#x}"))
+        .expect("the board is asked to vouch for the held chunk");
+    let first_read = commands
+        .iter()
+        .position(|command| command.starts_with("md.b"))
+        .expect("the rest is read");
+    assert!(vouch < first_read, "{commands:?}");
+    assert_eq!(
+        commands[first_read],
+        format!("md.b {:#x} 0x300", LOADADDR + CAPTURE_CHUNK)
+    );
+}
+
+/// A held chunk the board does not vouch for reads nothing more, and writes
+/// nothing to the file.
+#[test]
+fn a_capture_the_board_does_not_vouch_for_reads_nothing() {
+    let chunk = CAPTURE_CHUNK as usize;
+    let ram = vec![0x5au8; chunk + 0x100];
+    let board = EcntBoard::unit1()
+        .booting(Boot::AtPrompt)
+        .with_ram(LOADADDR, &ram);
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let line = ConsoleLine {
+        prompt: "ECNT> ".to_string(),
+        ..a_console_line()
+    };
+    let (sink, landed) = a_sink();
+
+    let work = session
+        .start_console(
+            ScriptedSerial::far_end(board.clone()),
+            &line,
+            ConsoleTask::Capture {
+                address: LOADADDR,
+                length: ram.len() as u64,
+                sink,
+                name: "ram.bin".to_string(),
+                held: Resume {
+                    held: CAPTURE_CHUNK,
+                    crc32: 0x1234_5678,
+                },
+                hasher: Sha256::new(),
+                at_baud: None,
+            },
+            0.0,
+            no_wake(),
+        )
+        .expect("nothing else is running");
+    pollster::block_on(work.run());
+    assert!(session.harvest_console());
+
+    assert!(
+        matches!(session.last, Some(Err(Error::ResumeMismatch { .. }))),
+        "{:?}",
+        ending(&session)
+    );
+    assert!(lock(&landed).is_empty(), "nothing was written");
+    assert!(
+        !board
+            .commands()
+            .iter()
+            .any(|command| command.starts_with("md.b")),
+        "nothing was read"
+    );
+}
+
+/// What U-Boot prints for `md.b` of `bytes` at `address`, sixteen bytes a line.
+fn md_lines(address: u64, bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (index, line) in bytes.chunks(16).enumerate() {
+        out.push_str(&format!("{:08x}:", address + index as u64 * 16));
+        for byte in line {
+            out.push_str(&format!(" {byte:02x}"));
+        }
+        out.push_str(&" ".repeat((16 - line.len()) * 3 + 4));
+        out.push_str(&".".repeat(line.len()));
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// The exchange that switches the console to `baud`: the command, U-Boot's banner
+/// at the old rate, the quiet spell, the switch here, and the prompt at the new
+/// rate.
+fn a_rate_switch(baud: u32) -> Vec<SerialStep> {
+    let mut steps = typed_line(&format!("setenv baudrate {baud}"));
+    steps.extend([
+        SerialStep::Rx(
+            format!("\r\n## Switch baudrate to {baud} bps and press ENTER ...\r\n").into_bytes(),
+        ),
+        SerialStep::Timeout,
+        SerialStep::SetBaud(baud),
+        SerialStep::ExpectTx(b"\r".to_vec()),
+        SerialStep::ExpectTx(INTERRUPT.to_vec()),
+        SerialStep::Rx(b"=> <INTERRUPT>\r\n=> ".to_vec()),
+    ]);
+    steps
+}
+
+/// A capture task over 16 bytes at `0x1000`, with the console at 115200 for it.
+fn a_fast_capture(sink: BoxedWriter) -> ConsoleTask {
+    ConsoleTask::Capture {
+        address: 0x1000,
+        length: 0x10,
+        sink,
+        name: "ram.bin".to_string(),
+        held: Resume::default(),
+        hasher: Sha256::new(),
+        at_baud: Some(115_200),
+    }
+}
+
+/// Run a capture at a faster rate against `steps`, over a line at 38400 baud.
+fn run_fast_capture(session: &mut Session<ScriptedTransport>, steps: Vec<SerialStep>) -> Vec<u8> {
+    let line = ConsoleLine {
+        baud: 38_400,
+        ..a_console_line()
+    };
+    let (sink, landed) = a_sink();
+    let serial = ScriptedSerial::new(steps);
+    let work = session
+        .start_console(serial, &line, a_fast_capture(sink), 0.0, no_wake())
+        .expect("nothing else is running");
+    pollster::block_on(work.run());
+    assert!(session.harvest_console());
+    lock(&landed).clone()
+}
+
+/// **A capture at a faster rate puts the line's own rate back.** The scripted
+/// serial asserts every byte and both rate changes: the switch up, the capture,
+/// one Ctrl-C, and the switch back. No `saveenv` is in it.
+#[test]
+fn a_capture_at_a_faster_rate_puts_the_rate_back() {
+    let ram: Vec<u8> = (0..16u8).map(|i| i * 3 + 1).collect();
+    let mut steps = vec![
+        SerialStep::ExpectTx(INTERRUPT.to_vec()),
+        SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
+    ];
+    steps.extend(a_rate_switch(115_200));
+    steps.extend(typed_line("md.b 0x1000 0x10"));
+    steps.push(answered(&md_lines(0x1000, &ram)));
+    steps.extend(typed_line("crc32 0x1000 0x10"));
+    steps.push(answered(&format!(
+        "crc32 for 00001000 ... 0000100f ==> {:08x}\r\n",
+        pyrographer_core::codec::crc::crc32(&ram)
+    )));
+    // The way back: one Ctrl-C at the prompt, then the switch.
+    steps.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
+    steps.push(SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()));
+    steps.extend(a_rate_switch(38_400));
+
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let landed = run_fast_capture(&mut session, steps);
+
+    assert_eq!(landed, ram);
+    let Some(Ok(Report::Console(ConsoleReport::Captured { left_at, .. }))) = &session.last else {
+        panic!("a capture reports what it read: {:?}", ending(&session));
+    };
+    assert_eq!(*left_at, None, "the rate went back");
+    let said = &session.console.transcript;
+    assert!(said.contains("Switch baudrate to 115200"), "{said}");
+    assert!(said.contains("Switch baudrate to 38400"), "{said}");
+    assert!(
+        !said.contains("00001000:"),
+        "md.b's rows are not shown: {said}"
+    );
+}
+
+/// **A capture that fails still puts the rate back, and keeps its own error.** The
+/// board's `crc32` never agrees, so the capture gives up on the chunk. The rate
+/// goes back all the same.
+#[test]
+fn a_capture_that_fails_at_a_faster_rate_still_puts_the_rate_back() {
+    let ram = [0x42u8; 16];
+    let mut steps = vec![
+        SerialStep::ExpectTx(INTERRUPT.to_vec()),
+        SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
+    ];
+    steps.extend(a_rate_switch(115_200));
+    for _ in 0..=pyrographer_core::uboot::CAPTURE_RETRIES {
+        steps.extend(typed_line("md.b 0x1000 0x10"));
+        steps.push(answered(&md_lines(0x1000, &ram)));
+        steps.extend(typed_line("crc32 0x1000 0x10"));
+        steps.push(answered("crc32 for 00001000 ... 0000100f ==> 00000000\r\n"));
+    }
+    steps.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
+    steps.push(SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()));
+    steps.extend(a_rate_switch(38_400));
+
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let landed = run_fast_capture(&mut session, steps);
+
+    assert!(
+        landed.is_empty(),
+        "a chunk that never agreed is not written"
+    );
+    assert!(
+        matches!(&session.last, Some(Err(Error::Protocol(why))) if why.contains("did not read back")),
+        "{:?}",
+        ending(&session)
+    );
+    assert!(
+        session
+            .console
+            .transcript
+            .contains("Switch baudrate to 38400"),
+        "{}",
+        session.console.transcript
+    );
+}
+
+/// A console that does not go back is said twice: on the report of a capture that
+/// did finish, and in the transcript, which outlasts either ending.
+#[test]
+fn a_console_that_does_not_go_back_is_named_with_the_rate_it_is_at() {
+    let ram: Vec<u8> = (0..16u8).collect();
+    let mut steps = vec![
+        SerialStep::ExpectTx(INTERRUPT.to_vec()),
+        SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
+    ];
+    steps.extend(a_rate_switch(115_200));
+    steps.extend(typed_line("md.b 0x1000 0x10"));
+    steps.push(answered(&md_lines(0x1000, &ram)));
+    steps.extend(typed_line("crc32 0x1000 0x10"));
+    steps.push(answered(&format!(
+        "crc32 for 00001000 ... 0000100f ==> {:08x}\r\n",
+        pyrographer_core::codec::crc::crc32(&ram)
+    )));
+    // The board refuses the way back, and stays at its prompt.
+    steps.push(SerialStep::ExpectTx(INTERRUPT.to_vec()));
+    steps.push(SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()));
+    steps.extend(typed_line("setenv baudrate 38400"));
+    steps.push(answered("## Baudrate 38400 bps not supported\r\n"));
+
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+    let landed = run_fast_capture(&mut session, steps);
+
+    assert_eq!(landed, ram, "the capture itself finished");
+    let Some(Ok(Report::Console(ConsoleReport::Captured { left_at, .. }))) = &session.last else {
+        panic!("a capture reports what it read: {:?}", ending(&session));
+    };
+    assert_eq!(*left_at, Some(115_200));
+    let said = &session.console.transcript;
+    assert!(
+        said.contains("The console did not go back from 115200 to 38400 baud"),
+        "{said}"
+    );
+    assert!(said.contains("power cycle"), "{said}");
+}
+
+/// **A capture lands under `.partial`, and is renamed once whole.** A capture that
+/// stops leaves the file's own name alone and keeps what it wrote. Asking again
+/// without the option refuses, and asking with it reads on from the chunk held.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_capture_file_lands_once_whole_and_is_continued_only_when_asked() {
+    use crate::platform::open_capture;
+
+    let dir = std::env::temp_dir().join(format!("pyrographer-gui-capture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = dir.join("ram.bin");
+    let partial = dir.join("ram.bin.partial");
+    let chunk = CAPTURE_CHUNK as usize;
+    let bytes: Vec<u8> = (0..chunk + 0x40).map(|i| (i * 5 + i / 253) as u8).collect();
+    let len = bytes.len() as u64;
+
+    // A capture that stops after its first chunk: dropped without a flush.
+    let mut first = open_capture(&path, len, false).expect("a fresh capture");
+    assert_eq!(first.name, "ram.bin");
+    assert_eq!(first.held, Resume::default());
+    pollster::block_on(first.writer.write_all(&bytes[..chunk])).expect("the first chunk");
+    drop(first);
+    assert!(
+        !path.exists(),
+        "a capture that stopped has no file of its own name"
+    );
+    assert_eq!(
+        std::fs::read(&partial).expect("the partial file"),
+        bytes[..chunk]
+    );
+
+    // Asked again without the option: refused, and the chunk is still there.
+    let Err(Error::InvalidRequest(why)) = open_capture(&path, len, false).map(|_| ()) else {
+        panic!("a partial file is not replaced unasked");
+    };
+    assert!(why.contains("Continue a capture that stopped"), "{why}");
+    assert_eq!(
+        std::fs::read(&partial).expect("the partial file").len(),
+        chunk
+    );
+
+    // Asked with it: the chunk is held, and the rest lands the file.
+    let mut second = open_capture(&path, len, true).expect("a capture to continue");
+    assert_eq!(second.held.held, CAPTURE_CHUNK);
+    assert_eq!(
+        second.held.crc32,
+        pyrographer_core::codec::crc::crc32(&bytes[..chunk])
+    );
+    pollster::block_on(second.writer.write_all(&bytes[chunk..])).expect("the rest");
+    pollster::block_on(second.writer.flush()).expect("the file lands");
+    pollster::block_on(second.writer.flush()).expect("a second flush finds it landed");
+    assert!(!partial.exists(), "the partial file became the file");
+    assert_eq!(std::fs::read(&path).expect("the file"), bytes);
+
+    std::fs::remove_dir_all(&dir).ok();
 }

@@ -48,7 +48,9 @@ use pyrographer_core::recovery::{self, ConfirmedRecovery};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::transport::{Serial, Transport};
 use pyrographer_core::uboot::sysrq::{ConfirmedReboot, Rebooted};
-use pyrographer_core::uboot::{BootPlan, Captured, ConfirmedBoot, Gadget, GadgetDevice, UBoot};
+use pyrographer_core::uboot::{
+    BootPlan, Captured, ConfirmedBoot, Gadget, GadgetDevice, Resume, UBoot,
+};
 use pyrographer_core::verbs::{
     self, ClonePlan, ConfirmedClone, ConfirmedFirmwareWrite, ConfirmedSegmentedWrite,
     ConfirmedWrite, FirmwarePlan, FirmwareWrite, ParamAuthorSource, ParamMedium, SegmentedPlan,
@@ -1864,15 +1866,27 @@ pub enum ConsoleTask {
     /// It reads RAM and writes nothing on the board. What `md.b` prints is RAM's
     /// contents, which can be a board's secrets, so none of it reaches the
     /// transcript.
+    ///
+    /// The capture can run with the console at a faster rate, which the session
+    /// puts back afterward whether the capture finished or not. U-Boot keeps the
+    /// rate in RAM and nothing is saved.
     Capture {
         /// The first address read.
         address: u64,
         /// How many bytes.
         length: u64,
-        /// Where they go.
+        /// Where they go. Its `flush` is the capture landing whole.
         sink: BoxedWriter,
         /// What to call the sink on screen.
         name: String,
+        /// What the sink already holds of this range from a capture that stopped.
+        /// The board vouches for it before anything more is read.
+        held: Resume,
+        /// The SHA-256 of the held bytes so far.
+        hasher: Sha256,
+        /// The rate the console runs at for the capture, or [`None`] for the
+        /// line's own.
+        at_baud: Option<u32>,
     },
 }
 
@@ -1927,8 +1941,12 @@ pub enum ConsoleReport {
         name: String,
         /// What was read, and how it was checked.
         captured: Captured,
-        /// The SHA-256 of the bytes written to the file.
+        /// The SHA-256 of the whole file, the bytes held from an earlier capture
+        /// included.
         sha256: [u8; sha256::DIGEST_LEN],
+        /// The rate the console was left at, when it ran faster for the capture and
+        /// did not go back. [`None`] for a console at the line's own rate.
+        left_at: Option<u32>,
     },
 }
 
@@ -2206,23 +2224,66 @@ async fn run_console<S: Serial>(
         ConsoleTask::Capture {
             address,
             length,
-            mut sink,
+            sink: mut out,
             name,
+            held,
+            hasher,
+            at_baud,
         } => {
-            let mut out = Hashing::new(&mut *sink);
+            // A faster console for the capture, and the line's own rate after it.
+            let fast = at_baud.filter(|&rate| rate != line.baud);
+            if let Some(rate) = fast {
+                uboot.switch_baud(rate, &mut *sink, cancel).await?;
+            }
+
+            let mut out = Hashing::continuing(&mut *out, hasher);
             // A sink that shows nothing: md.b prints the bytes being captured.
-            let captured = uboot
-                .capture(address, length, &mut out, progress, &mut |_| {}, cancel)
-                .await?;
-            out.flush().await?;
-            let sha256 = out.finish();
+            let outcome = uboot
+                .resume_capture(
+                    address,
+                    length,
+                    held,
+                    &mut out,
+                    progress,
+                    &mut |_| {},
+                    cancel,
+                )
+                .await;
+            let outcome = match outcome {
+                Ok(captured) => out.flush().await.map(|()| captured),
+                Err(error) => Err(error),
+            };
+
+            // The rate goes back whether the capture finished, failed or was
+            // stopped, so it takes no cancel. A console that does not go back is
+            // said in the transcript, which outlasts whichever way this ends.
+            let left_at = match fast {
+                Some(rate) => match uboot.restore_baud(line.baud, &mut *sink).await {
+                    Ok(()) => None,
+                    Err(error) => {
+                        sink(rate_not_restored(line.baud, rate, &error).as_bytes());
+                        Some(rate)
+                    }
+                },
+                None => None,
+            };
+
             Ok(ConsoleReport::Captured {
                 name,
-                captured,
-                sha256,
+                captured: outcome?,
+                sha256: out.finish(),
+                left_at,
             })
         }
     }
+}
+
+/// The transcript's line for a console that did not go back to its own rate.
+fn rate_not_restored(home: u32, fast: u32, error: &Error) -> String {
+    format!(
+        "\r\n[The console did not go back from {fast} to {home} baud: {error}. A power cycle \
+         brings it back, because nothing was saved.]\r\n"
+    )
 }
 
 /// A writer that hashes what it passes on, for the SHA-256 a capture reports.
@@ -2232,11 +2293,9 @@ struct Hashing<'w> {
 }
 
 impl<'w> Hashing<'w> {
-    fn new(inner: &'w mut dyn ImageWriter) -> Self {
-        Self {
-            inner,
-            hasher: Sha256::new(),
-        }
+    /// Hash on from `hasher`, which has already taken the bytes the sink holds.
+    fn continuing(inner: &'w mut dyn ImageWriter, hasher: Sha256) -> Self {
+        Self { inner, hasher }
     }
 
     /// The digest of everything written.

@@ -23,7 +23,7 @@ use pyrographer_core::verbs::ParamMedium;
 use pyrographer_core::{Error, Result};
 
 use crate::platform::{
-    self, PickedBlob, PickedImage, PickedSink, SerialWire, Shared, Wake, Wire, share,
+    self, PickedBlob, PickedCapture, PickedImage, PickedSink, SerialWire, Shared, Wake, Wire, share,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::state::LoaderWatch;
@@ -354,6 +354,10 @@ pub struct ConsoleForm {
     pub capture_address: String,
     /// How many bytes a capture reads, in hexadecimal.
     pub capture_length: String,
+    /// The rate the console runs at for a capture, or blank for the line's own.
+    pub capture_baud: String,
+    /// Whether a capture continues the `.partial` file an earlier one left.
+    pub capture_resume: bool,
     /// Whether the U-Boot half of the section is revealed. The watch needs no
     /// prompt and no board knowledge. Driving a prompt needs both, so that half is
     /// drawn only on request.
@@ -376,6 +380,8 @@ impl Default for ConsoleForm {
             command: String::new(),
             capture_address: String::new(),
             capture_length: String::new(),
+            capture_baud: String::new(),
+            capture_resume: false,
             show_uboot: false,
         }
     }
@@ -804,9 +810,10 @@ pub struct App {
     /// The vendor flash being opened into the target slot, where one is. The open
     /// answers into [`opening_target`](Self::opening_target) like any other.
     ecnt_opening: Option<EcntOpening>,
-    /// Where a RAM capture goes, being chosen, and the range it reads.
-    picking_capture: Option<Slot<Picked<PickedSink>>>,
-    capture_range: Option<(u64, u64)>,
+    /// Where a RAM capture goes, being chosen, and what it reads: the address, the
+    /// length, and the rate the console runs at meanwhile.
+    picking_capture: Option<Slot<Picked<PickedCapture>>>,
+    capture_range: Option<(u64, u64, Option<u32>)>,
     picking_image: Option<Slot<Picked<PickedImage>>>,
     picking_sink: Option<Slot<Picked<PickedSink>>>,
 
@@ -2888,6 +2895,17 @@ impl App {
                 "a capture needs a length of at least one byte".to_string(),
             ));
         }
+        let at_baud = match self.console.capture_baud.trim() {
+            "" => None,
+            typed => match typed.parse::<u32>() {
+                Ok(rate) if rate > 0 => Some(rate),
+                _ => {
+                    return self.failed(Error::InvalidRequest(format!(
+                        "the capture rate is a baud rate, such as 115200, and {typed:?} is not"
+                    )));
+                }
+            },
+        };
         // The port is checked now, so a dialog is not asked for a capture that
         // cannot start.
         if let Err(error) = self
@@ -2897,16 +2915,17 @@ impl App {
             return self.failed(error);
         }
 
-        let slot: Slot<Picked<PickedSink>> = share(None);
+        let slot: Slot<Picked<PickedCapture>> = share(None);
         self.picking_capture = Some(slot.clone());
-        self.capture_range = Some((address, length));
+        self.capture_range = Some((address, length, at_baud));
         let suggested = format!("ram-{address:x}.bin");
+        let resume = self.console.capture_resume;
         let wake = self.wake();
         platform::spawn_answering(
             "choosing where to put the capture",
             &slot,
             wake,
-            move || async move { platform::ask_for_sink(suggested).await },
+            move || async move { platform::ask_for_capture(suggested, length, resume).await },
         );
     }
 
@@ -2920,7 +2939,7 @@ impl App {
             return;
         };
         self.picking_capture = None;
-        let Some((address, length)) = self.capture_range.take() else {
+        let Some((address, length, at_baud)) = self.capture_range.take() else {
             return;
         };
         match picked {
@@ -2930,6 +2949,9 @@ impl App {
                     length,
                     sink: sink.writer,
                     name: sink.name,
+                    held: sink.held,
+                    hasher: sink.hasher,
+                    at_baud,
                 },
                 now,
             ),

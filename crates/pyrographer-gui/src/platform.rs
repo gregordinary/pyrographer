@@ -382,12 +382,14 @@ mod native {
     use pyrographer_core::bootstrap::ingenic::CarriedIdentity;
     use pyrographer_core::codec::ingenic_boot::BootRomIdentity;
     use pyrographer_core::codec::rkboot::{self, LoaderImage};
+    use pyrographer_core::codec::sha256::Sha256;
     use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
-    use pyrographer_core::image::{SyncReader, SyncWriter};
+    use pyrographer_core::image::{BoxFuture, ImageWriter, SyncReader, SyncWriter};
     use pyrographer_core::transport::{PortName, SerialTransport, UsbTransport};
+    use pyrographer_core::uboot::{HeldCapture, Resume};
     use pyrographer_core::{Error, Result, verbs};
     use std::fs::File;
-    use std::io::{BufReader, BufWriter};
+    use std::io::{BufReader, BufWriter, Write};
     use std::path::{Path, PathBuf};
 
     /// Scan the bus.
@@ -730,6 +732,136 @@ mod native {
         }))
     }
 
+    /// Somewhere somebody picked to put a capture of RAM, opened and ready.
+    pub struct PickedCapture {
+        /// What to call it on screen.
+        pub name: String,
+        /// Where the bytes go. Its `flush` is what makes the file whole, so a
+        /// capture that stops before it leaves the file's name alone.
+        pub writer: BoxedWriter,
+        /// What an earlier capture left to continue from, or nothing.
+        pub held: Resume,
+        /// The SHA-256 of the held bytes so far, to be hashed on from.
+        pub hasher: Sha256,
+    }
+
+    /// Ask where to put a capture of `len` bytes, and open it.
+    ///
+    /// The capture lands as the CLI's does. It is written to `<file>.partial`, and
+    /// renamed over `<file>` only once the whole range is in it, so a capture that
+    /// stops leaves `<file>` as it was and keeps the chunks it read.
+    ///
+    /// With `resume`, a `<file>.partial` that is already there is continued:
+    /// [`HeldCapture::open`] cuts it back to its last whole chunk and reads what it
+    /// holds, for the board to vouch for. Without `resume`, a `<file>.partial` that
+    /// is already there is refused, and never replaced unasked. It holds chunks a
+    /// board was read for.
+    pub async fn ask_for_capture(
+        suggested: String,
+        len: u64,
+        resume: bool,
+    ) -> Result<Option<PickedCapture>> {
+        let Some(handle) = rfd::AsyncFileDialog::new()
+            .set_file_name(suggested)
+            .save_file()
+            .await
+        else {
+            return Ok(None);
+        };
+        open_capture(handle.path(), len, resume).map(Some)
+    }
+
+    /// Open the capture that lands at `path`. The half of
+    /// [`ask_for_capture`] that needs no dialog, so a test can reach it.
+    pub fn open_capture(path: &Path, len: u64, resume: bool) -> Result<PickedCapture> {
+        let partial = partial_of(path);
+        let held = if resume {
+            HeldCapture::open(&partial, len)?
+        } else if partial.exists() {
+            return Err(Error::InvalidRequest(format!(
+                "{} holds a capture that did not finish. Turn on \"Continue a capture that \
+                 stopped\" to read on from it, or delete that file to start over",
+                partial.display()
+            )));
+        } else {
+            None
+        };
+        let (file, held, hasher) = match held {
+            Some(held) => (held.file, held.resume, held.hasher),
+            None => (
+                File::create(&partial)
+                    .map_err(|e| Error::Io(format!("cannot create {}: {e}", partial.display())))?,
+                Resume::default(),
+                Sha256::new(),
+            ),
+        };
+        Ok(PickedCapture {
+            name: name_of(path),
+            writer: Box::new(Landing {
+                file: Some(BufWriter::new(file)),
+                partial,
+                path: path.to_path_buf(),
+            }),
+            held,
+            hasher,
+        })
+    }
+
+    /// Where a capture is written until it is whole: `<file>.partial`.
+    fn partial_of(path: &Path) -> PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".partial");
+        PathBuf::from(name)
+    }
+
+    /// Writes a capture to its `.partial` file, and renames it into place when it
+    /// is flushed.
+    ///
+    /// A capture flushes once, after the last chunk. A capture that stops before
+    /// then drops this with the file under its `.partial` name, holding every chunk
+    /// that was checked.
+    struct Landing {
+        /// The `.partial` file, until the capture is whole.
+        file: Option<BufWriter<File>>,
+        partial: PathBuf,
+        path: PathBuf,
+    }
+
+    impl ImageWriter for Landing {
+        fn write_all<'a>(&'a mut self, buf: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                let Some(file) = self.file.as_mut() else {
+                    return Err(Error::Io(format!(
+                        "{} was written to after it was finished",
+                        self.path.display()
+                    )));
+                };
+                file.write_all(buf)
+                    .map_err(|e| Error::Io(format!("cannot write {}: {e}", self.partial.display())))
+            })
+        }
+
+        fn flush(&mut self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                // A second flush finds the file already in place.
+                let Some(mut file) = self.file.take() else {
+                    return Ok(());
+                };
+                file.flush().map_err(|e| {
+                    Error::Io(format!("cannot write {}: {e}", self.partial.display()))
+                })?;
+                drop(file);
+                std::fs::rename(&self.partial, &self.path).map_err(|e| {
+                    Error::Io(format!(
+                        "cannot rename {} to {}: {e}",
+                        self.partial.display(),
+                        self.path.display()
+                    ))
+                })
+            })
+        }
+    }
+
     /// What to call a file on screen: its name, or its whole path for a path with
     /// no name.
     fn name_of(path: &Path) -> String {
@@ -846,9 +978,10 @@ pub mod blocks {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_image, ask_for_loader,
-    ask_for_sink, carried_fits, carry, clock, handle_of, list, open, open_android, open_bootrom,
-    open_maskrom, open_serial_at, port_name, reopen_serial, same_board, serial_ports,
+    PickedCapture, PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_capture,
+    ask_for_image, ask_for_loader, ask_for_sink, carried_fits, carry, clock, handle_of, list, open,
+    open_android, open_bootrom, open_capture, open_maskrom, open_serial_at, port_name,
+    reopen_serial, same_board, serial_ports,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -863,11 +996,13 @@ mod web {
     use pyrographer_core::bootstrap::ingenic::CarriedIdentity;
     use pyrographer_core::codec::ingenic_boot::BootRomIdentity;
     use pyrographer_core::codec::rkboot::{self, LoaderImage};
+    use pyrographer_core::codec::sha256::Sha256;
     use pyrographer_core::discovery::{
         self, DeviceInfo, Mode, USB_INTERFACE_FILTERS, USB_VENDOR_IDS, Vendor,
     };
     use pyrographer_core::image::{BoxFuture, ImageReader, ImageWriter, ReadAt};
     use pyrographer_core::transport::{self, WebSerialTransport, WebUsbTransport};
+    use pyrographer_core::uboot::Resume;
     use pyrographer_core::{Error, Result, verbs};
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
@@ -1442,6 +1577,37 @@ mod web {
         }))
     }
 
+    /// Somewhere somebody picked to put a capture of RAM, opened and ready.
+    pub struct PickedCapture {
+        /// What to call it on screen.
+        pub name: String,
+        /// Where the bytes go.
+        pub writer: BoxedWriter,
+        /// What an earlier capture left to continue from. A tab holds nothing.
+        pub held: Resume,
+        /// The SHA-256 of the held bytes so far, to be hashed on from.
+        pub hasher: Sha256,
+    }
+
+    /// Ask where to put a capture, and open the stream to it.
+    ///
+    /// A tab writes the capture straight to the file somebody picked, as it writes
+    /// a dump. It is given a file and no directory, so there is no `.partial` beside
+    /// it to continue, and every capture starts at the beginning. `_len` and
+    /// `_resume` are the desktop's.
+    pub async fn ask_for_capture(
+        suggested: String,
+        _len: u64,
+        _resume: bool,
+    ) -> Result<Option<PickedCapture>> {
+        Ok(ask_for_sink(suggested).await?.map(|sink| PickedCapture {
+            name: sink.name,
+            writer: sink.writer,
+            held: Resume::default(),
+            hasher: Sha256::new(),
+        }))
+    }
+
     /// What a JavaScript exception says, in as much detail as it will give.
     fn describe(error: &JsValue) -> String {
         error
@@ -1454,10 +1620,10 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_board, ask_for_image,
-    ask_for_loader, ask_for_port, ask_for_sink, carried_fits, carry, clock, handle_of,
-    list_permitted, open, open_android, open_bootrom, open_maskrom, open_serial_at, port_name,
-    reopen_serial, same_board, same_port,
+    PickedCapture, PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_board,
+    ask_for_capture, ask_for_image, ask_for_loader, ask_for_port, ask_for_sink, carried_fits,
+    carry, clock, handle_of, list_permitted, open, open_android, open_bootrom, open_maskrom,
+    open_serial_at, port_name, reopen_serial, same_board, same_port,
 };
 
 #[cfg(test)]

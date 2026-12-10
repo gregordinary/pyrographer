@@ -737,6 +737,21 @@ file first. It reads with `md.b`, 64 KiB at a time, and checks each chunk with t
 `crc32`, about 2.3 KiB a second at 115200 baud. The job's panel counts the bytes. When it ends, the
 report gives the file's CRC-32 and SHA-256.
 
+*Capture rate* runs the console at another rate while the capture reads, as
+[`--capture-baud`](cli/serial.md#reading-ram-back-over-the-console) does. Leave it blank to keep
+the line's own rate. The window puts the line's rate back when the capture ends, whether it
+finished, failed or was stopped. If the console does not go back, the report and the transcript
+say which rate it was left at. A power cycle restores the board's own.
+
+On the desktop, the capture is written beside the file you choose, under the same name ending
+`.partial`, and renamed once it is whole. A capture that stops leaves that file, with every chunk
+that was checked. *Continue a capture that stopped* reads on from it. The board's own `crc32` of
+the chunks it holds must match first, and nothing more is read if it does not.
+
+With the option off, a `.partial` file that is already there is refused, and the message names
+it. Delete that file to start over. In a browser, a capture writes straight to the file you
+choose and always starts at the beginning.
+
 A capture reads RAM and writes nothing on the board. None of the bytes appear in the transcript,
 because RAM can hold a board's secrets. To capture flash, load it into RAM first with *Command*,
 and read what that command prints.

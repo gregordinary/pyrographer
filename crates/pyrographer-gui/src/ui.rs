@@ -4912,6 +4912,7 @@ fn console_section(app: &mut App, ui: &mut egui::Ui) {
             "Gadget device",
             "Boot order",
             "Capture RAM",
+            "Capture rate",
             "Command",
         ],
     );
@@ -5244,7 +5245,35 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
             field
         })
         .explain("Where the capture starts in the board's RAM, in hexadecimal.");
+    column
+        .field(ui, "Capture rate", |ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut app.console.capture_baud)
+                    .hint_text("the line's own")
+                    .desired_width(SHORT_WIDTH),
+            );
+            ui.weak("baud, for the capture only");
+            field
+        })
+        .explain(
+            "Runs the console at this rate while the capture reads, and puts it back afterward, \
+             whether the capture finished or not. 115200 reads three times as fast as 38400. \
+             U-Boot keeps the rate in RAM, and nothing is saved, so a reset also restores it.",
+        );
     column.under(ui, |ui| {
+        // A tab is handed one file and no directory, so it holds no partial file
+        // to continue.
+        if cfg!(not(target_arch = "wasm32")) {
+            ui.checkbox(
+                &mut app.console.capture_resume,
+                "Continue a capture that stopped",
+            )
+            .explain(
+                "A capture is written beside the file you choose, under the same name ending \
+                 .partial, and renamed once it is whole. With this on, a capture reads on from \
+                 the chunks that file holds, once the board's own crc32 of them matches.",
+            );
+        }
         prose(
             ui,
             "A capture reads RAM and writes nothing. To capture flash, load it into RAM first \
@@ -6421,17 +6450,37 @@ fn console_report(report: &state::ConsoleReport, ui: &mut egui::Ui) {
             name,
             captured,
             sha256,
+            left_at,
         } => {
             ui.strong(format!(
                 "Captured {} of RAM from {:#x} into {name}.",
                 human_bytes(captured.bytes),
                 captured.address
             ));
-            ui.label(format!(
-                "Every chunk agreed with {}. Its CRC-32 is {:08x}.",
-                captured.check.describe(),
-                captured.crc32
-            ));
+            if captured.held > 0 {
+                ui.label(format!(
+                    "The first {} were held from an earlier capture, and the board's own crc32 \
+                     of them matched.",
+                    human_bytes(captured.held)
+                ));
+            }
+            if captured.held < captured.bytes {
+                ui.label(format!(
+                    "Every chunk agreed with {}.",
+                    captured.check.describe()
+                ));
+            }
+            ui.label(format!("Its CRC-32 is {:08x}.", captured.crc32));
+            if let Some(rate) = left_at {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "The console did not go back to the line's own rate, and may still be \
+                         at {rate} baud. A power cycle brings it back, because nothing was \
+                         saved."
+                    ),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.label("SHA-256");
                 ui.monospace(hex_digest(sha256));
@@ -12892,9 +12941,55 @@ mod tests {
         let words = words_on(&mut app, Tab::Serial);
         assert!(words.contains("Capture RAM"), "{words}");
         assert!(words.contains("Capture to a file"), "{words}");
+        assert!(words.contains("Capture rate"), "{words}");
+        assert!(words.contains("Continue a capture that stopped"), "{words}");
         assert!(
             words.contains("A capture reads RAM and writes nothing"),
             "{words}"
         );
+    }
+
+    /// A capture's report says what was held from an earlier run and what was read
+    /// this time, and a console left at the faster rate is drawn as a caution with
+    /// the rate it is at.
+    #[test]
+    fn the_capture_report_names_what_was_held_and_a_console_left_fast() {
+        use pyrographer_core::uboot::{CAPTURE_CHUNK, CaptureCheck, Captured};
+        let captured = Captured {
+            address: 0xb400_0000,
+            bytes: 2 * CAPTURE_CHUNK,
+            held: CAPTURE_CHUNK,
+            crc32: 0xc514_072a,
+            check: CaptureCheck::BoardCrc32,
+            retries: 0,
+        };
+        let report = |captured, left_at| {
+            drawn_report(&Report::Console(state::ConsoleReport::Captured {
+                name: "loader.bin".to_string(),
+                captured,
+                sha256: [0xab; 32],
+                left_at,
+            }))
+        };
+
+        let words = report(captured, Some(115_200));
+        assert!(words.contains("into loader.bin"), "{words}");
+        assert!(
+            words.contains("The first 64.00 KiB were held from an earlier capture"),
+            "{words}"
+        );
+        assert!(words.contains("Every chunk agreed with"), "{words}");
+        assert!(words.contains("Its CRC-32 is c514072a."), "{words}");
+        assert!(words.contains("may still be at 115200 baud"), "{words}");
+        assert!(words.contains("power cycle"), "{words}");
+
+        // Held whole: nothing was read this time, so no chunk agreed with anything.
+        let whole = Captured {
+            held: 2 * CAPTURE_CHUNK,
+            ..captured
+        };
+        let words = report(whole, None);
+        assert!(!words.contains("Every chunk agreed"), "{words}");
+        assert!(!words.contains("may still be at"), "{words}");
     }
 }
