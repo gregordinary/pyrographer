@@ -20,7 +20,6 @@ use pyrographer_core::bootstrap::ingenic::{self, CarriedIdentity, IngenicLoader,
 use pyrographer_core::bootstrap::mediatek;
 use pyrographer_core::bootstrap::starfive::{self, UartBootRequest};
 use pyrographer_core::codec::console as console_codec;
-use pyrographer_core::codec::crc::crc32_update;
 use pyrographer_core::codec::ingenic_boot::BootRomIdentity;
 use pyrographer_core::codec::rkboot;
 use pyrographer_core::codec::rkfw;
@@ -44,7 +43,7 @@ use pyrographer_core::transport::{
 use pyrographer_core::uboot::agent::{PullRoute, UBootAgent};
 use pyrographer_core::uboot::sysrq::LinuxReboot;
 use pyrographer_core::uboot::{
-    BootPlan, CAPTURE_CHUNK, Gadget, GadgetDevice, InterruptAt, InterruptKeys, Resume, UBoot,
+    BootPlan, Gadget, GadgetDevice, HeldCapture, InterruptAt, InterruptKeys, Resume, UBoot,
 };
 use pyrographer_core::verbs::{
     ClonePlan, ConfirmedWrite, FirmwarePlan, FirmwareWrite, LoaderCapability, MediumAnswer,
@@ -442,8 +441,8 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   baudrate, which U-Boot keeps in RAM, and never
                                   saveenv, so a reset restores the board's own
                                   rate. 115200 reads three times as fast as 38400.
-                                  A capture stopped with Ctrl-C leaves the board
-                                  at the faster rate until a power cycle.
+                                  The rate goes back whether the capture finished,
+                                  failed or was stopped with Ctrl-C.
 
     --interrupt-at start|countdown
                                   When the first Ctrl-C goes out (default start,
@@ -5314,7 +5313,12 @@ fn capture_to_file<S: Serial>(
 ) -> std::result::Result<(), CliError> {
     let partial = format!("{path}.partial");
     let held = if resume {
-        held_capture(&partial, len)?
+        HeldCapture::open(std::path::Path::new(&partial), len).map_err(|error| match error {
+            Error::InvalidRequest(why) => CliError::Usage(format!(
+                "{why}. Pass --force in place of --resume to start over"
+            )),
+            other => other.into(),
+        })?
     } else {
         None
     };
@@ -5404,68 +5408,6 @@ fn capture_to_file<S: Serial>(
         captured.crc32
     );
     Ok(())
-}
-
-/// What a capture continued with `--resume` holds.
-struct HeldCapture {
-    /// The `.partial` file, cut back to its last whole chunk and open at its end.
-    file: File,
-    /// How many bytes it holds, and their CRC-32.
-    resume: Resume,
-    /// The SHA-256 of those bytes, to be hashed on.
-    hasher: Sha256,
-}
-
-/// Open `partial` to continue a capture of `len` bytes, or `None` when there is no
-/// file to continue.
-///
-/// A capture writes a chunk only once it is checked, and a run that stopped partway
-/// through a write leaves part of one. The file is therefore cut back to its last
-/// whole chunk, or kept whole when it already holds the whole range. What remains is
-/// read once, for its CRC-32 and the start of its SHA-256. Whether those bytes are
-/// the board's is the board's to say, by its `crc32`, before anything more is read.
-fn held_capture(partial: &str, len: u64) -> std::result::Result<Option<HeldCapture>, CliError> {
-    let mut file = match File::options().read(true).write(true).open(partial) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(Error::Io(format!("cannot open {partial}: {e}")).into()),
-    };
-    let on_disk = file
-        .metadata()
-        .map_err(|e| Error::Io(format!("cannot read the size of {partial}: {e}")))?
-        .len();
-    if on_disk > len {
-        return Err(CliError::Usage(format!(
-            "{partial} holds {on_disk} bytes, more than the {len} this capture reads, so it is \
-             another capture's. Pass --force in place of --resume to start over"
-        )));
-    }
-    let held = if on_disk == len {
-        len
-    } else {
-        on_disk - on_disk % CAPTURE_CHUNK
-    };
-    file.set_len(held)
-        .map_err(|e| Error::Io(format!("cannot cut {partial} back to {held} bytes: {e}")))?;
-
-    let mut hasher = Sha256::new();
-    let mut crc32 = 0u32;
-    let mut chunk = vec![0u8; CAPTURE_CHUNK as usize];
-    let mut left = held;
-    while left > 0 {
-        let n = left.min(CAPTURE_CHUNK) as usize;
-        file.read_exact(&mut chunk[..n])
-            .map_err(|e| Error::Io(format!("cannot read {partial}: {e}")))?;
-        hasher.update(&chunk[..n]);
-        crc32 = crc32_update(crc32, &chunk[..n]);
-        left -= n as u64;
-    }
-    // The file is open at `held`, which is where the capture writes on.
-    Ok(Some(HeldCapture {
-        file,
-        resume: Resume { held, crc32 },
-        hasher,
-    }))
 }
 
 /// Drive a U-Boot prompt over a serial line.
@@ -5607,11 +5549,9 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
                 };
                 let outcome = capture_to_file(&mut uboot, address, len, &path, resume, &cancel);
                 if switched {
-                    match pollster::block_on(uboot.switch_baud(
-                        line.baud,
-                        &mut echo_console,
-                        &cancel,
-                    )) {
+                    // With no cancel of its own: a capture stopped with Ctrl-C still
+                    // gets the line's rate back.
+                    match pollster::block_on(uboot.restore_baud(line.baud, &mut echo_console)) {
                         Ok(()) => eprintln!("\nThe console is back at {} baud.", line.baud),
                         Err(error) => eprintln!(
                             "\nWarning: the console did not go back to {} baud: {error}. A power \
@@ -6909,66 +6849,6 @@ mod tests {
                 "{words:?} was taken"
             );
         }
-    }
-
-    /// A partial capture is cut back to its last whole chunk, what it keeps is
-    /// hashed for the board to vouch for, and it is left open where the capture
-    /// writes on. One that already holds the whole range is kept whole, one longer
-    /// than the range is refused, and a missing one is nothing to continue.
-    #[test]
-    fn a_partial_capture_is_cut_back_to_its_last_whole_chunk() {
-        let dir = std::env::temp_dir().join(format!("pyrographer-resume-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch directory");
-        let partial = dir.join("ram.bin.partial");
-        let partial = partial.to_str().expect("a UTF-8 path");
-        let chunk = CAPTURE_CHUNK as usize;
-        let bytes: Vec<u8> = (0..2 * chunk + 100)
-            .map(|i| (i * 7 + i / 256) as u8)
-            .collect();
-        let len = bytes.len() as u64;
-
-        // Stopped partway through the second chunk: cut back to the first.
-        std::fs::write(partial, &bytes[..chunk + 100]).expect("a partial file");
-        let mut held = held_capture(partial, len)
-            .expect("the file is readable")
-            .expect("a file to continue");
-        assert_eq!(held.resume.held, CAPTURE_CHUNK);
-        assert_eq!(
-            held.resume.crc32,
-            pyrographer_core::codec::crc::crc32(&bytes[..chunk])
-        );
-        let mut expected = Sha256::new();
-        expected.update(&bytes[..chunk]);
-        held.file.write_all(b"next").expect("a write at the end");
-        drop(held.file);
-        assert_eq!(held.hasher.finish(), expected.finish());
-        let on_disk = std::fs::read(partial).expect("the partial file");
-        assert_eq!(on_disk.len(), chunk + 4, "written on after the held chunk");
-        assert_eq!(&on_disk[..chunk], &bytes[..chunk]);
-        assert_eq!(&on_disk[chunk..], b"next");
-
-        // The whole range, its last chunk short: kept whole.
-        std::fs::write(partial, &bytes).expect("a whole partial file");
-        let held = held_capture(partial, len)
-            .expect("the file is readable")
-            .expect("a file to continue");
-        assert_eq!(held.resume.held, len);
-        drop(held);
-
-        // Longer than the range: another capture's.
-        assert!(matches!(
-            held_capture(partial, CAPTURE_CHUNK),
-            Err(CliError::Usage(_))
-        ));
-
-        // No file: nothing to continue.
-        std::fs::remove_file(partial).expect("the partial file is removed");
-        assert!(
-            held_capture(partial, len)
-                .expect("a missing file is no error")
-                .is_none()
-        );
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

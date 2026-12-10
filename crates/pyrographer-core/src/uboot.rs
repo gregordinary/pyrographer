@@ -347,6 +347,84 @@ pub struct Resume {
     pub crc32: u32,
 }
 
+/// A capture that stopped, opened to be continued.
+///
+/// [`open`](Self::open) reads what the file holds into a [`Resume`], which
+/// [`UBoot::resume_capture`] asks the board to vouch for. It is for a front-end with
+/// a file system: a tab holds no file it can open again.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct HeldCapture {
+    /// The file, cut back to its last whole chunk and open at its end, where the
+    /// capture writes on.
+    pub file: std::fs::File,
+    /// How many bytes the file holds, and their CRC-32.
+    pub resume: Resume,
+    /// The SHA-256 of those bytes so far, for the caller to hash on from.
+    pub hasher: crate::codec::sha256::Sha256,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HeldCapture {
+    /// Open the file at `path` to continue a capture of `len` bytes. `None` means
+    /// there is no file, and so nothing to continue.
+    ///
+    /// A capture writes a chunk only once it is checked, and a run that stopped
+    /// partway through a write leaves part of one. The file is therefore cut back to
+    /// its last whole [`CAPTURE_CHUNK`], or kept whole when it already holds the
+    /// whole range. What remains is read once, for its CRC-32 and the start of its
+    /// SHA-256. Whether those bytes are the board's is the board's to say, by its
+    /// `crc32`, before anything more is read.
+    ///
+    /// A file longer than `len` is another capture's, and is refused with
+    /// [`Error::InvalidRequest`]. It is left as it was.
+    pub fn open(path: &std::path::Path, len: u64) -> Result<Option<Self>> {
+        use std::io::Read;
+
+        let shown = path.display();
+        let mut file = match std::fs::File::options().read(true).write(true).open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::Io(format!("cannot open {shown}: {e}"))),
+        };
+        let on_disk = file
+            .metadata()
+            .map_err(|e| Error::Io(format!("cannot read the size of {shown}: {e}")))?
+            .len();
+        if on_disk > len {
+            return Err(Error::InvalidRequest(format!(
+                "{shown} holds {on_disk} bytes, more than the {len} this capture reads, so it is \
+                 another capture's"
+            )));
+        }
+        let held = if on_disk == len {
+            len
+        } else {
+            on_disk - on_disk % CAPTURE_CHUNK
+        };
+        file.set_len(held)
+            .map_err(|e| Error::Io(format!("cannot cut {shown} back to {held} bytes: {e}")))?;
+
+        let mut hasher = crate::codec::sha256::Sha256::new();
+        let mut sum = 0u32;
+        let mut chunk = vec![0u8; CAPTURE_CHUNK as usize];
+        let mut left = held;
+        while left > 0 {
+            let n = left.min(CAPTURE_CHUNK) as usize;
+            file.read_exact(&mut chunk[..n])
+                .map_err(|e| Error::Io(format!("cannot read {shown}: {e}")))?;
+            hasher.update(&chunk[..n]);
+            sum = crc32_update(sum, &chunk[..n]);
+            left -= n as u64;
+        }
+        // The file is open at `held`, which is where the capture writes on.
+        Ok(Some(Self {
+            file,
+            resume: Resume { held, crc32: sum },
+            hasher,
+        }))
+    }
+}
+
 /// When [`UBoot::interrupt_autoboot`] sends its first Ctrl-C.
 ///
 /// Either way, the first countdown or boot menu is answered once. A menu gets
@@ -1829,6 +1907,32 @@ impl<S: Serial> UBoot<S> {
         )))
     }
 
+    /// Put the console back at `baud` after work at another rate, whether or not
+    /// that work finished.
+    ///
+    /// It stops whatever is running first, as [`stop`](Self::stop) does, because a
+    /// capture that was canceled or that failed can leave `md` printing. Then it
+    /// switches as [`switch_baud`](Self::switch_baud) does.
+    ///
+    /// What the stopped command was printing is not sent to `sink`. The error for a
+    /// board that does not come back does not quote it either. A capture's output
+    /// is the bytes being captured. The switch itself goes to `sink`.
+    ///
+    /// It takes no [`Cancel`]. A person who stopped the work still wants the rate
+    /// back, and every wait here is counted.
+    pub async fn restore_baud(&mut self, baud: u32, sink: ConsoleSink<'_>) -> Result<()> {
+        self.stop(&mut |_| {}).await.map_err(|error| match error {
+            Error::Protocol(_) => Error::Protocol(
+                "U-Boot did not come back to its prompt after Ctrl-C, so its console's rate was \
+                 left as it is. What it printed is not shown, because it can hold the bytes \
+                 being captured."
+                    .to_string(),
+            ),
+            other => other,
+        })?;
+        self.switch_baud(baud, sink, &Cancel::new()).await
+    }
+
     /// Read until the line falls quiet for [`SETTLE_READ`], streaming what arrives,
     /// and give up waiting after [`SETTLE_READS`] reads that brought bytes.
     async fn settle(&mut self, sink: ConsoleSink<'_>) -> Result<()> {
@@ -3240,6 +3344,112 @@ mod tests {
         };
         assert!(message.contains("power cycle"), "{message}");
         uboot.into_serial().assert_drained();
+    }
+
+    /// **The rate goes back after a capture that was stopped.** `md` is still
+    /// printing, so one Ctrl-C stops it, and the switch follows at the prompt. None
+    /// of what `md` printed reaches the sink, and the switch does.
+    #[test]
+    fn the_rate_goes_back_after_a_stopped_capture_and_shows_none_of_its_bytes() {
+        let steps = script![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"b4000010: de ad be ef    ....\r\n<INTERRUPT>\r\n=> ".to_vec()),
+            typed("setenv baudrate 38400"),
+            SerialStep::Rx(b"\r\n## Switch baudrate to 38400 bps and press ENTER ...\r\n".to_vec()),
+            SerialStep::Timeout,
+            SerialStep::SetBaud(38_400),
+            SerialStep::ExpectTx(b"\r".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"=> <INTERRUPT>\r\n=> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps));
+        let mut shown = Vec::new();
+        pollster::block_on(uboot.restore_baud(38_400, &mut |bytes| shown.extend_from_slice(bytes)))
+            .expect("the console went back");
+        uboot.into_serial().assert_drained();
+        let shown = String::from_utf8_lossy(&shown);
+        assert!(!shown.contains("de ad be ef"), "{shown}");
+        assert!(shown.contains("Switch baudrate to 38400"), "{shown}");
+    }
+
+    /// A board that does not come back to its prompt keeps its rate, and the error
+    /// quotes nothing it printed.
+    #[test]
+    fn a_board_that_does_not_stop_keeps_its_rate_and_its_bytes_stay_unquoted() {
+        let mut steps = script![
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"b4000010: de ad be ef    ....\r\n".to_vec()),
+        ];
+        steps.extend((0..2).map(|_| SerialStep::Timeout));
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps)).with_reads(2);
+        let result = pollster::block_on(uboot.restore_baud(38_400, &mut |_| {}));
+        let Err(Error::Protocol(message)) = result else {
+            panic!("{result:?}");
+        };
+        assert!(message.contains("left as it is"), "{message}");
+        assert!(!message.contains("de ad"), "{message}");
+        uboot.into_serial().assert_drained();
+    }
+
+    /// A partial capture is cut back to its last whole chunk, what it keeps is
+    /// hashed for the board to vouch for, and it is left open where the capture
+    /// writes on. One that already holds the whole range is kept whole, one longer
+    /// than the range is refused, and a missing one is nothing to continue.
+    #[test]
+    fn a_partial_capture_is_cut_back_to_its_last_whole_chunk() {
+        use std::io::Write;
+
+        use crate::codec::sha256::Sha256;
+
+        let dir = std::env::temp_dir().join(format!("pyrographer-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let partial = dir.join("ram.bin.partial");
+        let chunk = CAPTURE_CHUNK as usize;
+        let bytes: Vec<u8> = (0..2 * chunk + 100)
+            .map(|i| (i * 7 + i / 256) as u8)
+            .collect();
+        let len = bytes.len() as u64;
+
+        // Stopped partway through the second chunk: cut back to the first.
+        std::fs::write(&partial, &bytes[..chunk + 100]).expect("a partial file");
+        let mut held = HeldCapture::open(&partial, len)
+            .expect("the file is readable")
+            .expect("a file to continue");
+        assert_eq!(held.resume.held, CAPTURE_CHUNK);
+        assert_eq!(held.resume.crc32, crc32(&bytes[..chunk]));
+        let mut expected = Sha256::new();
+        expected.update(&bytes[..chunk]);
+        held.file.write_all(b"next").expect("a write at the end");
+        drop(held.file);
+        assert_eq!(held.hasher.finish(), expected.finish());
+        let on_disk = std::fs::read(&partial).expect("the partial file");
+        assert_eq!(on_disk.len(), chunk + 4, "written on after the held chunk");
+        assert_eq!(&on_disk[..chunk], &bytes[..chunk]);
+        assert_eq!(&on_disk[chunk..], b"next");
+
+        // The whole range, its last chunk short: kept whole.
+        std::fs::write(&partial, &bytes).expect("a whole partial file");
+        let held = HeldCapture::open(&partial, len)
+            .expect("the file is readable")
+            .expect("a file to continue");
+        assert_eq!(held.resume.held, len);
+        drop(held);
+
+        // Longer than the range: another capture's, and left as it was.
+        assert!(matches!(
+            HeldCapture::open(&partial, CAPTURE_CHUNK),
+            Err(Error::InvalidRequest(_))
+        ));
+        assert_eq!(std::fs::read(&partial).expect("the partial file"), bytes);
+
+        // No file: nothing to continue.
+        std::fs::remove_file(&partial).expect("the partial file is removed");
+        assert!(
+            HeldCapture::open(&partial, len)
+                .expect("a missing file is no error")
+                .is_none()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A resume that holds nothing is a capture from the beginning, and asks the

@@ -608,7 +608,9 @@ board back at the rate its stored environment names. A board that refuses the ra
 the capture does not start.
 
 The board's `crc32` still checks every chunk, so a faster rate cannot let a damaged byte into the
-file. A capture stopped with Ctrl-C leaves the board at the faster rate until a power cycle.
+file. The rate goes back whether the capture finished, failed or was stopped. Before it
+switches back, `uboot` sends one Ctrl-C, which stops an `md.b` that is still printing. If the
+console does not go back, `uboot` says so, and a power cycle restores the board's own rate.
 `--capture-baud` is `[UNVERIFIED]` against hardware.
 
 ## The vendor flash behind a stock loader
