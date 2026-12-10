@@ -1,0 +1,155 @@
+# Modem bench, 2026-12-09-191333
+
+host:   Linux 7.2.15-76070215-generic
+lrzsz:  rx (GNU lrzsz) 0.12.21rc
+socat:  socat version 1.8.0.0 on 03 Jul 2026 12:45:49
+rustc:  rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+== pass 1: XMODEM to rx, which asks for the checksum ==
+  $ rx got.bin
+    | sent block 1 (128 bytes)
+    | block 1 (128 bytes) accepted
+    | sent block 2 (128 bytes)
+    | block 2 (128 bytes) accepted
+    | sent block 3 (128 bytes)
+    | block 3 (128 bytes) accepted
+    | sent block 4 (128 bytes)
+    | block 4 (128 bytes) accepted
+    | sent block 5 (128 bytes)
+    | block 5 (128 bytes) accepted
+    | sent block 6 (128 bytes)
+    | block 6 (128 bytes) accepted
+    | sent block 7 (128 bytes)
+    | block 7 (128 bytes) accepted
+    | sent block 8 (128 bytes)
+    | block 8 (128 bytes) accepted
+    | sent block 9 (128 bytes)
+    | block 9 (128 bytes) accepted
+    | sent block 10 (128 bytes)
+    | block 10 (128 bytes) accepted
+    | sent block 11 (128 bytes)
+    | block 11 (128 bytes) accepted
+    | sent block 12 (128 bytes)
+    | block 12 (128 bytes) accepted
+    | sent block 13 (128 bytes)
+    | block 13 (128 bytes) accepted
+    | sent block 14 (128 bytes)
+    | block 14 (128 bytes) accepted
+    | sent block 15 (128 bytes)
+    | block 15 (128 bytes) accepted
+    | sent block 16 (128 bytes)
+    | block 16 (128 bytes) accepted
+    | sent block 17 (128 bytes)
+    | block 17 (128 bytes) accepted
+    | sent block 18 (128 bytes)
+    | block 18 (128 bytes) accepted
+    | sent block 19 (128 bytes)
+    | block 19 (128 bytes) accepted
+    | sent block 20 (128 bytes)
+    | block 20 (128 bytes) accepted
+    | sent block 21 (128 bytes)
+    | block 21 (128 bytes) accepted
+    | sent block 22 (128 bytes)
+    | block 22 (128 bytes) accepted
+    | sent block 23 (128 bytes)
+    | block 23 (128 bytes) accepted
+    | sent block 24 (56 bytes)
+    | block 24 (56 bytes) accepted
+    | sent the end of the file (EOT)
+    | the end of the file (EOT) accepted
+  [ok] pass 1: the receiver accepted the end of the file: 3000 bytes by XMODEM
+  [ok] pass 1: one EOT went out: 1 sent, accepted 1.032 s after the first
+  [ok] pass 1: the receiver left with success: exit status 0
+  [ok] pass 1: the file arrived whole: 3072 bytes, the file and 72 of padding
+
+== pass 2: XMODEM to rx -c, which asks for the CRC ==
+  $ rx -c got.bin
+    | sent block 1 (128 bytes)
+    | block 1 (128 bytes) accepted
+    | sent block 2 (128 bytes)
+    | block 2 (128 bytes) accepted
+    | sent block 3 (128 bytes)
+    | block 3 (128 bytes) accepted
+    | sent block 4 (128 bytes)
+    | block 4 (128 bytes) accepted
+    | sent block 5 (128 bytes)
+    | block 5 (128 bytes) accepted
+    | sent block 6 (128 bytes)
+    | block 6 (128 bytes) accepted
+    | sent block 7 (128 bytes)
+    | block 7 (128 bytes) accepted
+    | sent block 8 (128 bytes)
+    | block 8 (128 bytes) accepted
+    | sent block 9 (128 bytes)
+    | block 9 (128 bytes) accepted
+    | sent block 10 (128 bytes)
+    | block 10 (128 bytes) accepted
+    | sent block 11 (128 bytes)
+    | block 11 (128 bytes) accepted
+    | sent block 12 (128 bytes)
+    | block 12 (128 bytes) accepted
+    | sent block 13 (128 bytes)
+    | block 13 (128 bytes) accepted
+    | sent block 14 (128 bytes)
+    | block 14 (128 bytes) accepted
+    | sent block 15 (128 bytes)
+    | block 15 (128 bytes) accepted
+    | sent block 16 (128 bytes)
+    | block 16 (128 bytes) accepted
+    | sent block 17 (128 bytes)
+    | block 17 (128 bytes) accepted
+    | sent block 18 (128 bytes)
+    | block 18 (128 bytes) accepted
+    | sent block 19 (128 bytes)
+    | block 19 (128 bytes) accepted
+    | sent block 20 (128 bytes)
+    | block 20 (128 bytes) accepted
+    | sent block 21 (128 bytes)
+    | block 21 (128 bytes) accepted
+    | sent block 22 (128 bytes)
+    | block 22 (128 bytes) accepted
+    | sent block 23 (128 bytes)
+    | block 23 (128 bytes) accepted
+    | sent block 24 (56 bytes)
+    | block 24 (56 bytes) accepted
+    | sent the end of the file (EOT)
+    | the end of the file (EOT) accepted
+  [ok] pass 2: the receiver accepted the end of the file: 3000 bytes by XMODEM
+  [ok] pass 2: one EOT went out: 1 sent, accepted 1.033 s after the first
+  [ok] pass 2: the receiver left with success: exit status 0
+  [ok] pass 2: the file arrived whole: 3072 bytes, the file and 72 of padding
+
+== pass 3: YMODEM to rb ==
+  $ rb
+    | sent the header block
+    | the header block accepted
+    | sent block 1 (1024 bytes)
+    | block 1 (1024 bytes) accepted
+    | sent block 2 (1024 bytes)
+    | block 2 (1024 bytes) accepted
+    | sent block 3 (952 bytes)
+    | block 3 (952 bytes) accepted
+    | sent the end of the file (EOT)
+    | the end of the file (EOT) accepted
+    | sent the block that ends the batch
+    | the block that ends the batch accepted
+  [ok] pass 3: the receiver accepted the end of the file: 3000 bytes by YMODEM
+  [ok] pass 3: one EOT went out: 1 sent, accepted 1.032 s after the first
+  [ok] pass 3: the receiver left with success: exit status 0
+  [ok] pass 3: the file arrived whole: 3000 bytes
+
+== summary ==
+ok    pass 1: the receiver accepted the end of the file: 3000 bytes by XMODEM
+ok    pass 1: one EOT went out: 1 sent, accepted 1.032 s after the first
+ok    pass 1: the receiver left with success: exit status 0
+ok    pass 1: the file arrived whole: 3072 bytes, the file and 72 of padding
+ok    pass 2: the receiver accepted the end of the file: 3000 bytes by XMODEM
+ok    pass 2: one EOT went out: 1 sent, accepted 1.033 s after the first
+ok    pass 2: the receiver left with success: exit status 0
+ok    pass 2: the file arrived whole: 3072 bytes, the file and 72 of padding
+ok    pass 3: the receiver accepted the end of the file: 3000 bytes by YMODEM
+ok    pass 3: one EOT went out: 1 sent, accepted 1.032 s after the first
+ok    pass 3: the receiver left with success: exit status 0
+ok    pass 3: the file arrived whole: 3000 bytes
+
+12 checks, 0 failed

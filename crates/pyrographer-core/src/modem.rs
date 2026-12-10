@@ -33,10 +33,28 @@
 //!   U-Boot's receiver asks that way in CRC mode.
 //! - `CAN` ends the transfer.
 //! - Silence for the length of one read asks for the block again, the classic
-//!   XMODEM sender timeout.
+//!   XMODEM sender timeout. An `EOT` is the exception, described below.
 //!
 //! The sender resends the identical block, and never advances on anything but an
 //! `ACK`. It gives up after [`MAX_RESENDS`] resends of one block.
+//!
+//! # The end of the file
+//!
+//! An unanswered `EOT` waits [`EOT_QUIET_READS`] reads before it goes out again,
+//! because a second `EOT` does harm a second block does not. A receiver drops a
+//! block it has already taken. The receivers a Linux shell has, lrzsz's `rx` and
+//! `rb`, answer an `EOT` one second after it arrives. That is the length of one
+//! read. Measured against lrzsz 0.12.21 over a pseudo-terminal, on 2026-12-09:
+//!
+//! - An `EOT` that reaches `rx` inside that second starts the second again, and
+//!   `rx` then answers `NAK`.
+//! - An `EOT` that reaches `rx` after its `ACK` finds it gone. The byte stays on
+//!   the terminal for the shell that ran `rx`, which reads `0x04` as Ctrl-D.
+//!
+//! A `NAK` still asks for the `EOT` again at once. `rx` answers that one with an
+//! `ACK` a second later, and some receivers refuse the first `EOT` on purpose. A
+//! receiver that answers an `EOT` at once, as U-Boot's does **\[DOC\]**, never
+//! sees the longer wait.
 //!
 //! # Events
 //!
@@ -89,6 +107,14 @@ pub const MAX_RESENDS: u32 = 20;
 /// How many reads that bring only noise to spend on one answer before resending.
 const NOISE_READS: u32 = 32;
 
+/// How many quiet reads an `EOT` waits for its answer before it goes out again.
+///
+/// A block waits one. The receivers in lrzsz take one second to answer an `EOT`,
+/// which is the length of one read. An `EOT` sent again inside that second, or
+/// just after it, does harm. The module's own page says what was measured. Three
+/// reads leave the answer two seconds to cross the line.
+pub const EOT_QUIET_READS: u32 = 3;
+
 /// How many reads to spend waiting for a YMODEM receiver's `C` between the parts of
 /// a batch. U-Boot's receiver sends it after two seconds of silence.
 const BATCH_READS: u32 = 10;
@@ -137,6 +163,17 @@ pub enum Frame {
     End,
 }
 
+impl Frame {
+    /// How many quiet reads this frame waits for its answer before it is sent
+    /// again.
+    fn quiet_reads(self) -> u32 {
+        match self {
+            Frame::Eot => EOT_QUIET_READS,
+            Frame::Header | Frame::Block { .. } | Frame::End => 1,
+        }
+    }
+}
+
 impl std::fmt::Display for Frame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -173,7 +210,8 @@ pub enum ModemEvent {
         /// How many requests were read together.
         requests: usize,
     },
-    /// A read's deadline passed with no answer, which asks for the frame again.
+    /// The frame's reads passed with no answer, which asks for the frame again. A
+    /// block waits one read, and an `EOT` waits [`EOT_QUIET_READS`].
     Silence {
         /// The frame that went unanswered.
         frame: Frame,
@@ -204,7 +242,10 @@ impl std::fmt::Display for ModemEvent {
                     "{frame} asked for again by {requests} requests read together"
                 )
             }
-            ModemEvent::Silence { frame } => write!(f, "no answer to {frame} within one read"),
+            ModemEvent::Silence { frame } => match frame.quiet_reads() {
+                1 => write!(f, "no answer to {frame} within one read"),
+                reads => write!(f, "no answer to {frame} within {reads} reads"),
+            },
             ModemEvent::Noise { frame } => {
                 write!(f, "only bytes that are not an answer after {frame}")
             }
@@ -263,11 +304,19 @@ impl<S: Serial> Sender<'_, S> {
                 Reply::Again(why) => (self.events)(why),
             }
         }
+        // The ROM's habit, and the stake, are a recovery's. A file sent to a
+        // receiver a person started has neither.
+        let why = match self.receiver {
+            Receiver::BootRom | Receiver::RecoveryAgent => {
+                " The JH7110 ROM's XMODEM is known to send NAKs aggressively. A transfer that \
+                 does not complete is reported rather than retried, because further retries risk \
+                 bricking the board."
+            }
+            Receiver::Spl | Receiver::Command => "",
+        };
         Err(Error::Protocol(format!(
-            "the receiver did not accept {what} after {MAX_RESENDS} resends. The JH7110 ROM's \
-             XMODEM is known to send NAKs aggressively. A transfer that does not complete is \
-             reported rather than retried, because further retries risk bricking the board. Recent \
-             console output:\n{}",
+            "the receiver did not accept {what} after {MAX_RESENDS} resends.{why} Recent console \
+             output:\n{}",
             self.console.tail_text()
         )))
     }
@@ -280,13 +329,19 @@ impl<S: Serial> Sender<'_, S> {
     /// behind the cursor, and bytes after it are left for the caller's next wait.
     async fn reply(&mut self, frame: Frame) -> Result<Reply> {
         let mut buf = [0u8; 64];
+        let mut quiet = 0u32;
         for _ in 0..NOISE_READS {
             let n = match self.serial.read(&mut buf).await {
                 Ok(n) => n,
                 // The receiver said nothing in a read's time. In XMODEM that is a
-                // resend trigger, bounded by the caller's resend cap.
+                // resend trigger, bounded by the caller's resend cap. An `EOT` waits
+                // longer, because a receiver can take a read's time to answer one.
                 Err(Error::Timeout { .. }) => {
-                    return Ok(Reply::Again(ModemEvent::Silence { frame }));
+                    quiet += 1;
+                    if quiet >= frame.quiet_reads() {
+                        return Ok(Reply::Again(ModemEvent::Silence { frame }));
+                    }
+                    continue;
                 }
                 Err(other) => return Err(other),
             };
@@ -719,6 +774,88 @@ mod tests {
         );
     }
 
+    /// **An `EOT` is not sent twice to a receiver that is slow to answer it.**
+    /// lrzsz's `rx` answers an `EOT` a second after it arrives, which is one read.
+    /// The script holds one `EOT`, so a sender that sent another after the first
+    /// quiet read would fail it.
+    #[test]
+    fn an_eot_waits_for_a_receiver_that_takes_a_read_to_answer() {
+        let data = vec![0x44u8; 10];
+        let steps = vec![
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data)),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Rx(vec![xmodem::ACK]),
+        ];
+        let (result, events) = events_of(&data, steps);
+        result.expect("the answer came inside the wait");
+        assert_eq!(
+            &events[2..],
+            &[
+                ModemEvent::Sent {
+                    frame: Frame::Eot,
+                    resend: 0
+                },
+                ModemEvent::Accepted { frame: Frame::Eot },
+            ]
+        );
+    }
+
+    /// An `EOT` nothing answers does go out again, once its reads have passed, and
+    /// the event says how long it waited.
+    #[test]
+    fn an_unanswered_eot_goes_again_after_its_quiet_reads() {
+        let data = vec![0x45u8; 10];
+        let mut steps = vec![
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data)),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+        ];
+        steps.extend((0..EOT_QUIET_READS).map(|_| SerialStep::Timeout));
+        steps.push(SerialStep::ExpectTx(vec![xmodem::EOT]));
+        steps.push(SerialStep::Rx(vec![xmodem::ACK]));
+        let (result, events) = events_of(&data, steps);
+        result.expect("the second EOT was answered");
+        assert_eq!(
+            &events[2..],
+            &[
+                ModemEvent::Sent {
+                    frame: Frame::Eot,
+                    resend: 0
+                },
+                ModemEvent::Silence { frame: Frame::Eot },
+                ModemEvent::Sent {
+                    frame: Frame::Eot,
+                    resend: 1
+                },
+                ModemEvent::Accepted { frame: Frame::Eot },
+            ]
+        );
+        assert_eq!(
+            events[3].to_string(),
+            "no answer to the end of the file (EOT) within 3 reads"
+        );
+    }
+
+    /// A `NAK` asks for the `EOT` again at once, with no wait. lrzsz's `rx` answers
+    /// that way after two `EOT`s inside a second, and accepts the next.
+    #[test]
+    fn a_nak_asks_for_the_eot_again_at_once() {
+        let data = vec![0x46u8; 10];
+        let steps = vec![
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data)),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Rx(vec![xmodem::NAK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Timeout,
+            SerialStep::Rx(vec![xmodem::ACK]),
+        ];
+        run_xmodem(&data, Receiver::Command, steps).expect("the second EOT was accepted");
+    }
+
     /// Leftover `C`s from the request to begin arrive while the sender waits for
     /// the first block's ACK. They mean nothing, and the ACK in the same read
     /// accepts the block. This holds for the strict agent too: a `C` is an answer.
@@ -832,6 +969,33 @@ mod tests {
         assert!(matches!(error, Error::Protocol(_)), "{error:?}");
     }
 
+    /// The error for a file nobody accepted speaks of the JH7110 ROM and of a
+    /// bricked board only to a recovery. A file sent to a receiver a person
+    /// started is told what happened, and no more.
+    #[test]
+    fn the_resend_cap_names_the_rom_only_to_a_recovery() {
+        let data = vec![0u8; 16];
+        let frame = xmodem::block(SMALL, 1, &data);
+        let refused = |receiver| {
+            let mut steps = Vec::new();
+            for _ in 0..=MAX_RESENDS {
+                steps.push(SerialStep::ExpectTx(frame.clone()));
+                steps.push(SerialStep::Rx(vec![xmodem::NAK]));
+            }
+            run_xmodem(&data, receiver, steps)
+                .expect_err("never accepted")
+                .to_string()
+        };
+        let rom = refused(Receiver::BootRom);
+        assert!(rom.contains("JH7110") && rom.contains("bricking"), "{rom}");
+        let typed = refused(Receiver::Command);
+        assert!(
+            typed.contains("after 20 resends. Recent console"),
+            "{typed}"
+        );
+        assert!(!typed.contains("JH7110"), "{typed}");
+    }
+
     /// A `CAN` ends the transfer at once.
     #[test]
     fn a_can_ends_the_transfer() {
@@ -925,6 +1089,71 @@ mod tests {
         .expect("the batch follows the script");
         serial.assert_drained();
         assert_eq!(said, b"Loaded 1500 bytes\r\n");
+    }
+
+    /// Drive `send_ymodem` of `data` as `name` against `steps`.
+    fn run_ymodem(name: &str, data: &[u8], steps: Vec<SerialStep>) -> Result<()> {
+        let mut serial = ScriptedSerial::new(steps);
+        let mut console = Console::new();
+        pollster::block_on(send_ymodem(
+            &mut serial,
+            &mut console,
+            name,
+            data,
+            Receiver::Command,
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        ))?;
+        serial.assert_drained();
+        Ok(())
+    }
+
+    /// **A `C` before the header's `ACK` is not the request for the file.** An old
+    /// U-Boot answers block 0 with `C` and then `ACK`. **\[COMMUNITY\]** The `C`
+    /// comes before anything is accepted, so it is passed over, and the file waits
+    /// for the `C` the receiver sends next. A sender that took the first for the
+    /// request would send block 1 with no wait, which the script's reads forbid.
+    #[test]
+    fn a_c_before_the_headers_ack_is_not_the_request_for_the_file() {
+        let data = vec![0x5au8; 100];
+        let large = BlockSize::Large;
+        let steps = vec![
+            SerialStep::ExpectTx(xmodem::ymodem_header("env.bin", 100)),
+            SerialStep::Rx(vec![xmodem::CRC_REQUEST, xmodem::ACK]),
+            SerialStep::Timeout,
+            SerialStep::Timeout,
+            SerialStep::Rx(vec![xmodem::CRC_REQUEST]),
+            SerialStep::ExpectTx(xmodem::block(large, 1, &data)),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Rx(vec![xmodem::ACK, xmodem::CRC_REQUEST]),
+            SerialStep::ExpectTx(xmodem::ymodem_end()),
+            SerialStep::Rx(vec![xmodem::ACK]),
+        ];
+        run_ymodem("env.bin", &data, steps).expect("the file waited for its own request");
+    }
+
+    /// A YMODEM batch against lrzsz's `rb`, as it was measured: the `EOT` is
+    /// answered a second later with `ACK` and `C` together, and one `EOT` is all
+    /// that goes out.
+    #[test]
+    fn a_ymodem_batch_follows_lrzsz() {
+        let data = vec![0x6bu8; 100];
+        let large = BlockSize::Large;
+        let steps = vec![
+            SerialStep::ExpectTx(xmodem::ymodem_header("payload.bin", 100)),
+            SerialStep::Rx(vec![xmodem::ACK, xmodem::CRC_REQUEST]),
+            SerialStep::ExpectTx(xmodem::block(large, 1, &data)),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Timeout,
+            SerialStep::Rx(vec![xmodem::ACK, xmodem::CRC_REQUEST]),
+            SerialStep::ExpectTx(xmodem::ymodem_end()),
+            SerialStep::Rx(vec![xmodem::ACK]),
+        ];
+        run_ymodem("payload.bin", &data, steps).expect("the batch follows the script");
     }
 
     /// A receiver that asked to begin with a `NAK` is sent blocks checked by the

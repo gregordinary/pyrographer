@@ -144,3 +144,46 @@ opens the port. That is right for a board, where a byte sent before the UART is 
 harness therefore powers the board on first, and starts the CLI once U-Boot has printed its
 first line. The CLI attaches partway through the boot log, as it does for a person who starts it
 just after power-on.
+
+## The modem bench
+
+`modembench` sends a file by XMODEM and by YMODEM to lrzsz's `rx` and `rb`, the receivers a
+Linux shell has. The U-Boot bench covers U-Boot's receiver, which answers the `EOT` that ends a
+file at once. lrzsz answers it one second after it arrives. That is the length of one read, the
+time pyrographer's sender waits for the answer to a block.
+
+Run the bench with one command:
+
+    ./bench/run-modem-bench.sh
+
+The script tees the transcript to `bench/reports/modem-<timestamp>.log`, and it needs no
+privilege. It needs `socat`, and lrzsz. If lrzsz is missing and the host has `apt-get`, the
+script fetches it into the cache without root:
+
+    ./bench/run-modem-bench.sh --fetch-lrzsz
+
+`LRZSZ_DIR` names another directory that holds `rx` and `rb`. lrzsz is licensed GPL-2.0, so this
+repository runs it and holds no copy of it.
+
+| Pass | Receiver | What it proves |
+| --- | --- | --- |
+| 1. XMODEM, checksum | `rx` | that a file sent to a receiver that asks with a `NAK` arrives whole, and that one `EOT` goes out |
+| 2. XMODEM, CRC | `rx -c` | the same, for a receiver that asks with a `C` |
+| 3. YMODEM | `rb` | that the batch's header, file and closing block are each accepted, the file arrives at its own length, and one `EOT` goes out |
+
+The near end of each pass is `terminal::run`, the session `term` and the window's terminal run,
+on a pseudo-terminal from `socat`. The harness carries the bytes between that pseudo-terminal
+and the receiver, and holds each read for 16 ms first, as a USB serial adapter can. With no
+latency, lrzsz's answer and a one-second deadline arrive within a millisecond of each other, so
+a pass could not fail reliably.
+
+A second `EOT` is what the bench looks for, and lrzsz 0.12.21 showed why it matters:
+
+- An `EOT` that reaches `rx` within a second of the first starts that second again. `rx` then
+  answers `NAK`, and accepts the next `EOT` a second later.
+- An `EOT` that reaches `rx` after its `ACK` finds it gone. The byte stays on the terminal for
+  the shell that ran `rx`, which reads `0x04` as Ctrl-D.
+
+The receiver runs on pipes. `rx` flushes its terminal as it leaves, and on a pseudo-terminal
+that flush can discard its last `ACK` before the other side reads it. A UART has sent the `ACK`
+by then.

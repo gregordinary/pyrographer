@@ -755,6 +755,16 @@ names the command to type. The file is read when you press the key, so a file re
 `term` started goes as it is now. A file can be at most 64 MiB. `--verbose` prints each block of
 the transfer and the receiver's answer to it.
 
+The same key sends a file to a Linux shell on the line. Type `rx <file>` there for XMODEM, or
+`rb` for YMODEM, and then send. XMODEM carries no length, so `rx` writes the file padded to a
+whole 128-byte block. `rb` writes it at its own length. Both wait one second before they accept
+the end of a file, and `term` waits three for that answer before it sends the end again.
+
+**Warning:** `loadx` and `loady` write to flash when the address they load to is inside a NOR
+flash map. A U-Boot built with NOR flash support writes each block to the flash as it arrives
+`[DOC]`. `term` sends the file to whatever address the command names, and makes no check of it.
+On a board whose flash is mapped into memory, name an address in RAM.
+
 ### Timestamps and hex
 
 `--timestamps` starts each line with the time it arrived, in seconds since the port opened:
@@ -800,7 +810,11 @@ command for the same port.
 - With QEMU stopped, `term` waited for the port, and Ctrl-] then `q` left.
 
 The U-Boot bench under `bench/` in the repository repeats the menu, the `loady` file and the
-leaving on every run. `term` is `[UNVERIFIED]` against hardware.
+leaving on every run. The modem bench there sends a file to lrzsz's `rx` and `rb`, and each
+arrived whole.
+
+On hardware, `term` has carried the keys that stop the countdown of a Realtek RTL9300 switch's
+U-Boot, at 38400 baud, and kept a wire log. A file send is `[UNVERIFIED]` against hardware.
 
 The window has the same console flow, and a terminal of its own, as
 [The serial console](../gui.md#the-serial-console) describes.
