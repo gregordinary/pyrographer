@@ -801,6 +801,7 @@ mod native {
                 file: Some(BufWriter::new(file)),
                 partial,
                 path: path.to_path_buf(),
+                untouched: held.held == 0,
             }),
             held,
             hasher,
@@ -847,6 +848,7 @@ mod native {
                 file: Some(BufWriter::new(file)),
                 partial,
                 path: path.to_path_buf(),
+                untouched: true,
             }),
         })
     }
@@ -863,11 +865,26 @@ mod native {
     ///
     /// Each flushes once, after its last byte. One that stops before then drops
     /// this with the file under its `.partial` name, holding what was written.
+    ///
+    /// One that never wrote a byte takes its empty `.partial` away as it is
+    /// dropped. A plan that was dismissed, or a port that did not open, would
+    /// otherwise leave a file that refuses the next pick of the same name.
     struct Landing {
         /// The `.partial` file, until the capture is whole.
         file: Option<BufWriter<File>>,
         partial: PathBuf,
         path: PathBuf,
+        /// Whether the `.partial` file is still empty: nothing held, nothing
+        /// written.
+        untouched: bool,
+    }
+
+    impl Drop for Landing {
+        fn drop(&mut self) {
+            if self.untouched && self.file.take().is_some() {
+                let _ = std::fs::remove_file(&self.partial);
+            }
+        }
     }
 
     impl ImageWriter for Landing {
@@ -879,6 +896,7 @@ mod native {
                         self.path.display()
                     )));
                 };
+                self.untouched &= buf.is_empty();
                 file.write_all(buf)
                     .map_err(|e| Error::Io(format!("cannot write {}: {e}", self.partial.display())))
             })

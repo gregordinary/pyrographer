@@ -439,7 +439,8 @@ back at the same sector restores what was there.
 
 On the desktop, the copy is written under the file's name ending `.partial`, and renamed once
 it is whole. A name that is already taken is refused, because a backup never overwrites a file.
-In a browser, the copy goes straight to the file you choose.
+A file that was chosen and never written to, for a plan that was dismissed, is removed again. In
+a browser, the copy goes straight to the file you choose.
 
 ## Cloning
 

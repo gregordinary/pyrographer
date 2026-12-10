@@ -4068,6 +4068,11 @@ fn a_capture_file_lands_once_whole_and_is_continued_only_when_asked() {
     let bytes: Vec<u8> = (0..chunk + 0x40).map(|i| (i * 5 + i / 253) as u8).collect();
     let len = bytes.len() as u64;
 
+    // A capture whose port never opened: nothing was written, so no empty file is
+    // left to refuse the next one.
+    drop(open_capture(&path, len, false).expect("a capture that never started"));
+    assert!(!partial.exists(), "an untouched partial file is taken away");
+
     // A capture that stops after its first chunk: dropped without a flush.
     let mut first = open_capture(&path, len, false).expect("a fresh capture");
     assert_eq!(first.name, "ram.bin");
@@ -4242,6 +4247,11 @@ fn a_backup_file_never_replaces_one_and_lands_once_whole() {
     std::fs::create_dir_all(&dir).expect("a scratch directory");
     let path = dir.join("before.img");
     let partial = dir.join("before.img.partial");
+
+    // A file picked for a plan that was then dismissed: nothing was written, so
+    // nothing is left behind to refuse the same name next time.
+    drop(open_backup(&path).expect("a backup nobody used"));
+    assert!(!partial.exists(), "an untouched partial file is taken away");
 
     let mut sink = open_backup(&path).expect("a fresh backup");
     assert_eq!(sink.name, "before.img");
