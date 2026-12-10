@@ -802,6 +802,7 @@ fn a_jobs_read_back_comes_from_the_plan_it_was_confirmed_against() {
         image: Box::new(pyrographer_core::image::SyncReader::new(
             std::io::Cursor::new(Vec::new()),
         )),
+        backup: None,
     };
     assert_eq!(
         task.read_back(),
@@ -2964,6 +2965,7 @@ fn a_disk_write_lands_and_reads_back() {
             image: Box::new(pyrographer_core::image::SyncReader::new(
                 std::io::Cursor::new(bytes.clone()),
             )),
+            backup: None,
         },
     );
 
@@ -4104,5 +4106,166 @@ fn a_capture_file_lands_once_whole_and_is_continued_only_when_asked() {
     assert!(!partial.exists(), "the partial file became the file");
     assert_eq!(std::fs::read(&path).expect("the file"), bytes);
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Plan a write of `bytes` at `lba` on the session's disk, and confirm it.
+#[cfg(target_os = "linux")]
+fn a_confirmed_disk_write(
+    session: &mut Session<ScriptedTransport>,
+    lba: u64,
+    bytes: &[u8],
+) -> pyrographer_core::verbs::ConfirmedWrite {
+    session.set_image(Some(an_image("an-image.bin", bytes.len() as u64)));
+    run(
+        session,
+        Task::PlanWrite {
+            aim: Aim::Lba(lba),
+            image_bytes: bytes.len() as u64,
+            image: a_reader(bytes.to_vec()),
+            soc: None,
+        },
+    );
+    let pending = session.pending.as_mut().expect("a plan is waiting");
+    if let Confirmation::Typed { expected, typed } = &mut pending.confirmation {
+        *typed = expected.clone();
+    }
+    let Some(Confirmed::Write(confirmed)) = session.confirm() else {
+        panic!("the plan mints a write");
+    };
+    confirmed
+}
+
+/// **A write that was asked for a copy makes it first, of exactly what it
+/// overwrites.** The copy holds the range's old bytes, the padding's sector
+/// included, the report carries its SHA-256, and the write then lands.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_write_copies_what_it_overwrites_before_it_starts() {
+    let (path, mut session) = a_disk_session("backup", 64);
+    let before: Vec<u8> = (0..64 * 512usize).map(|i| (i % 7 + 100) as u8).collect();
+    std::fs::write(&path, &before).expect("what the disk holds");
+    // 1000 bytes: two sectors, the second padded.
+    let bytes: Vec<u8> = (0..1000usize).map(|i| (i % 251) as u8).collect();
+    let confirmed = a_confirmed_disk_write(&mut session, 8, &bytes);
+    let (writer, copy) = a_sink();
+
+    run(
+        &mut session,
+        Task::Write {
+            confirmed,
+            image: a_reader(bytes.clone()),
+            backup: Some(Backup {
+                name: "before.img".to_string(),
+                writer,
+            }),
+        },
+    );
+
+    let Some(Ok(Report::Wrote { backup, .. })) = &session.last else {
+        panic!("the write finished: {:?}", ending(&session));
+    };
+    let backup = backup.as_ref().expect("the copy is reported");
+    assert_eq!(backup.name, "before.img");
+    assert_eq!((backup.lba, backup.sectors), (8, 2));
+    assert_eq!(*lock(&copy), before[8 * 512..10 * 512]);
+    let mut hasher = Sha256::new();
+    hasher.update(&before[8 * 512..10 * 512]);
+    assert_eq!(backup.sha256, hasher.finish());
+
+    let landed = std::fs::read(&path).expect("the disk");
+    assert_eq!(&landed[8 * 512..8 * 512 + bytes.len()], &bytes[..]);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A writer that fails, for a copy that cannot be written out.
+struct Refusing;
+
+impl pyrographer_core::image::ImageWriter for Refusing {
+    fn write_all<'a>(
+        &'a mut self,
+        _buf: &'a [u8],
+    ) -> pyrographer_core::image::BoxFuture<'a, pyrographer_core::Result<()>> {
+        Box::pin(async { Err(Error::Io("the disk is full".to_string())) })
+    }
+
+    fn flush(&mut self) -> pyrographer_core::image::BoxFuture<'_, pyrographer_core::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// **A copy that does not finish stops the write before it starts.** The error
+/// says nothing was written, and the disk holds what it held.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_copy_that_fails_writes_nothing_to_the_flash() {
+    let (path, mut session) = a_disk_session("backup-fails", 64);
+    let before: Vec<u8> = (0..64 * 512usize).map(|i| (i % 5 + 50) as u8).collect();
+    std::fs::write(&path, &before).expect("what the disk holds");
+    let bytes = vec![0xa5u8; 1024];
+    let confirmed = a_confirmed_disk_write(&mut session, 8, &bytes);
+
+    run(
+        &mut session,
+        Task::Write {
+            confirmed,
+            image: a_reader(bytes),
+            backup: Some(Backup {
+                name: "before.img".to_string(),
+                writer: Box::new(Refusing),
+            }),
+        },
+    );
+
+    let Some(Err(error)) = &session.last else {
+        panic!("a copy that fails is an error");
+    };
+    assert!(matches!(error, Error::BackupFailed(_)), "{error:?}");
+    let said = error.to_string();
+    assert!(
+        said.contains("so nothing was written to the flash"),
+        "{said}"
+    );
+    assert!(said.contains("the disk is full"), "{said}");
+    assert_eq!(std::fs::read(&path).expect("the disk"), before);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// **A backup never overwrites a file**, lands under `.partial`, and takes the
+/// file's own name only once it is whole.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_backup_file_never_replaces_one_and_lands_once_whole() {
+    use crate::platform::open_backup;
+
+    let dir = std::env::temp_dir().join(format!("pyrographer-gui-backup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let path = dir.join("before.img");
+    let partial = dir.join("before.img.partial");
+
+    let mut sink = open_backup(&path).expect("a fresh backup");
+    assert_eq!(sink.name, "before.img");
+    pollster::block_on(sink.writer.write_all(b"what was there")).expect("the copy");
+    assert!(
+        !path.exists(),
+        "the name is taken only once the copy is whole"
+    );
+
+    // A second backup of the same name is refused while the first is under way.
+    let Err(Error::InvalidRequest(why)) = open_backup(&path).map(|_| ()) else {
+        panic!("a partial backup is not replaced");
+    };
+    assert!(why.contains("a backup never overwrites a file"), "{why}");
+
+    pollster::block_on(sink.writer.flush()).expect("the copy lands");
+    assert!(!partial.exists());
+    assert_eq!(std::fs::read(&path).expect("the copy"), b"what was there");
+
+    // And once it has landed, it is not replaced either.
+    assert!(matches!(
+        open_backup(&path).map(|_| ()),
+        Err(Error::InvalidRequest(_))
+    ));
+    assert_eq!(std::fs::read(&path).expect("the copy"), b"what was there");
     std::fs::remove_dir_all(&dir).ok();
 }

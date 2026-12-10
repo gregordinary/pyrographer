@@ -807,6 +807,50 @@ mod native {
         })
     }
 
+    /// Ask where to put the copy of what a write overwrites, and open it.
+    ///
+    /// The copy lands as a capture does, under `<file>.partial`, renamed once it
+    /// is whole. A copy that stops is then never taken for a whole one.
+    pub async fn ask_for_backup(suggested: String) -> Result<Option<PickedSink>> {
+        let Some(handle) = rfd::AsyncFileDialog::new()
+            .set_file_name(suggested)
+            .save_file()
+            .await
+        else {
+            return Ok(None);
+        };
+        open_backup(handle.path()).map(Some)
+    }
+
+    /// Open the backup that lands at `path`. The half of [`ask_for_backup`] that
+    /// needs no dialog, so a test can reach it.
+    ///
+    /// **A backup never overwrites a file.** It is what puts the flash back if the
+    /// write goes wrong, and an earlier one can be the only copy of what a board
+    /// held. A `path` that exists is refused, and so is its `.partial`.
+    pub fn open_backup(path: &Path) -> Result<PickedSink> {
+        let partial = partial_of(path);
+        for existing in [path, partial.as_path()] {
+            if existing.exists() {
+                return Err(Error::InvalidRequest(format!(
+                    "{} already exists, and a backup never overwrites a file. Choose another \
+                     name",
+                    existing.display()
+                )));
+            }
+        }
+        let file = File::create(&partial)
+            .map_err(|e| Error::Io(format!("cannot create {}: {e}", partial.display())))?;
+        Ok(PickedSink {
+            name: name_of(path),
+            writer: Box::new(Landing {
+                file: Some(BufWriter::new(file)),
+                partial,
+                path: path.to_path_buf(),
+            }),
+        })
+    }
+
     /// Where a capture is written until it is whole: `<file>.partial`.
     fn partial_of(path: &Path) -> PathBuf {
         let mut name = path.as_os_str().to_os_string();
@@ -814,12 +858,11 @@ mod native {
         PathBuf::from(name)
     }
 
-    /// Writes a capture to its `.partial` file, and renames it into place when it
-    /// is flushed.
+    /// Writes a capture or a backup to its `.partial` file, and renames it into
+    /// place when it is flushed.
     ///
-    /// A capture flushes once, after the last chunk. A capture that stops before
-    /// then drops this with the file under its `.partial` name, holding every chunk
-    /// that was checked.
+    /// Each flushes once, after its last byte. One that stops before then drops
+    /// this with the file under its `.partial` name, holding what was written.
     struct Landing {
         /// The `.partial` file, until the capture is whole.
         file: Option<BufWriter<File>>,
@@ -978,10 +1021,10 @@ pub mod blocks {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    PickedCapture, PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_capture,
-    ask_for_image, ask_for_loader, ask_for_sink, carried_fits, carry, clock, handle_of, list, open,
-    open_android, open_bootrom, open_capture, open_maskrom, open_serial_at, port_name,
-    reopen_serial, same_board, serial_ports,
+    PickedCapture, PickedImage, PickedLoader, PickedSink, ask_for_backup, ask_for_blob,
+    ask_for_capture, ask_for_image, ask_for_loader, ask_for_sink, carried_fits, carry, clock,
+    handle_of, list, open, open_android, open_backup, open_bootrom, open_capture, open_maskrom,
+    open_serial_at, port_name, reopen_serial, same_board, serial_ports,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -1608,6 +1651,13 @@ mod web {
         }))
     }
 
+    /// Ask where to put the copy of what a write overwrites, and open the stream to
+    /// it. A tab writes it as it writes a dump, and the browser asks before it
+    /// replaces a file.
+    pub async fn ask_for_backup(suggested: String) -> Result<Option<PickedSink>> {
+        ask_for_sink(suggested).await
+    }
+
     /// What a JavaScript exception says, in as much detail as it will give.
     fn describe(error: &JsValue) -> String {
         error
@@ -1620,10 +1670,10 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    PickedCapture, PickedImage, PickedLoader, PickedSink, ask_for_blob, ask_for_board,
-    ask_for_capture, ask_for_image, ask_for_loader, ask_for_port, ask_for_sink, carried_fits,
-    carry, clock, handle_of, list_permitted, open, open_android, open_bootrom, open_maskrom,
-    open_serial_at, port_name, reopen_serial, same_board, same_port,
+    PickedCapture, PickedImage, PickedLoader, PickedSink, ask_for_backup, ask_for_blob,
+    ask_for_board, ask_for_capture, ask_for_image, ask_for_loader, ask_for_port, ask_for_sink,
+    carried_fits, carry, clock, handle_of, list_permitted, open, open_android, open_bootrom,
+    open_maskrom, open_serial_at, port_name, reopen_serial, same_board, same_port,
 };
 
 #[cfg(test)]

@@ -25,10 +25,10 @@ pub use terminal::{
 };
 
 pub use job::{
-    Aim, BootstrapJob, BootstrapWork, ConsoleJob, ConsoleReport, ConsoleTask, ConsoleWork, Ended,
-    IngenicBootstrapWork, Job, LayoutSource, Measured, Outcome, OwnedMediatekBoot,
-    OwnedRecoveryRequest, OwnedUartBoot, RecoveryJob, RecoveryWork, Report, RomTask, Stoppable,
-    Task, Work,
+    Aim, BackedUp, Backup, BootstrapJob, BootstrapWork, ConsoleJob, ConsoleReport, ConsoleTask,
+    ConsoleWork, Ended, IngenicBootstrapWork, Job, LayoutSource, Measured, Outcome,
+    OwnedMediatekBoot, OwnedRecoveryRequest, OwnedUartBoot, RecoveryJob, RecoveryWork, Report,
+    RomTask, Stoppable, Task, Work,
 };
 
 pub(crate) use crate::platform::lock;

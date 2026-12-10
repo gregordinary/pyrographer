@@ -425,6 +425,22 @@ sent. A difference stops the write and names the byte. A DFU board can be read b
 the whole range is committed, and a difference names the window. The read-back cannot be turned
 off.
 
+### A copy of what the write replaces
+
+*Copy what this replaces first...* on a write's plan asks for a file, as
+[`flash --backup`](cli/flash.md#a-copy-of-what-the-write-replaces) does. The plan gains a
+*copied first* row that names the file. Once you confirm, the sectors the write overwrites are
+copied to it, through the same open device, before the first byte is written. *Write without the
+copy* forgets the file. A plan that is dismissed forgets it too.
+
+A copy that fails stops the job before anything is written, and the error says so. When the
+write ends, its report names the file, the range it holds and its SHA-256. Writing that file
+back at the same sector restores what was there.
+
+On the desktop, the copy is written under the file's name ending `.partial`, and renamed once
+it is whole. A name that is already taken is refused, because a backup never overwrites a file.
+In a browser, the copy goes straight to the file you choose.
+
 ## Cloning
 
 A clone copies one device's whole flash onto another, and replaces everything on the destination.

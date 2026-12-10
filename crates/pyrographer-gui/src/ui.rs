@@ -6150,11 +6150,23 @@ fn success(report: &Report, ui: &mut egui::Ui) {
             ));
             fill_warning(ui, fill);
         }
-        Report::Wrote { bytes } => {
+        Report::Wrote { bytes, backup } => {
             ui.strong(format!(
                 "Wrote {}, and read every window of it back.",
                 human_bytes(*bytes)
             ));
+            if let Some(backup) = backup {
+                ui.label(format!(
+                    "What it replaced is in {}: {} sectors from sector {}. Writing that file \
+                     back at sector {} restores them.",
+                    backup.name, backup.sectors, backup.lba, backup.lba
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("SHA-256");
+                    ui.monospace(hex_digest(&backup.sha256));
+                });
+                fill_warning(ui, &backup.fill);
+            }
         }
         Report::Cloned { bytes, fill } => {
             ui.strong(format!(
@@ -6613,6 +6625,7 @@ fn plan_screen(app: &mut App, ui: &mut egui::Ui) {
             Plan::Table(plan) => table_plan(app, plan, ui),
             Plan::Firmware(plan) => firmware_plan(app, plan, ui),
         }
+        backup_offer(app, ui);
 
         ui.add_space(8.0);
         ui.separator();
@@ -6696,7 +6709,65 @@ fn write_plan(app: &App, plan: &WritePlan, ui: &mut egui::Ui) {
             ui.label("checked");
             ui.label(plan.read_back.describe());
             ui.end_row();
+
+            // The copy of what the write replaces, where somebody asked for one.
+            if let Some(backup) = &app.backup {
+                ui.label("copied first");
+                measured(ui, |ui| {
+                    ui.label(format!(
+                        "The {} sectors it overwrites are copied to {} before the write \
+                         starts.",
+                        plan.sectors, backup.name
+                    ));
+                });
+                ui.end_row();
+            }
         });
+}
+
+/// The plan screen's offer to copy what a write replaces before it starts, the
+/// window's form of `flash --backup`.
+///
+/// It is drawn for a write plan that would not be refused. The file is chosen
+/// while the plan is still being read, so the plan names it before anybody
+/// agrees.
+fn backup_offer(app: &mut App, ui: &mut egui::Ui) {
+    let offered = matches!(
+        app.session.pending.as_ref(),
+        Some(pending) if pending.refused.is_none() && matches!(pending.plan, Plan::Write(_))
+    );
+    if !offered {
+        return;
+    }
+    ui.add_space(8.0);
+    let picking = app.is_picking();
+    ui.horizontal(|ui| {
+        if app.backup.is_some() {
+            if ui
+                .button("Write without the copy")
+                .explain("Forgets the file chosen for the copy. Nothing has been read yet.")
+                .clicked()
+            {
+                app.drop_backup();
+            }
+        } else if ui
+            .add_enabled(
+                !picking,
+                egui::Button::new("Copy what this replaces first..."),
+            )
+            .explain(
+                "Asks for a file, and copies the sectors this write overwrites into it once you \
+                 confirm, before the first byte is written. Writing that file back at the same \
+                 place restores them. The copy costs a read of the whole range.",
+            )
+            .clicked()
+        {
+            app.pick_backup();
+        }
+    });
+    if let Some(why) = app.backup_refused.clone() {
+        guard(ui, why);
+    }
 }
 
 /// What a clone would touch, at both ends.
@@ -8624,6 +8695,103 @@ mod tests {
         plan.unpartitioned = None;
         let words = drawn(|ui| write_plan(&app, &plan, ui));
         assert!(words.contains("no partition:"), "{words}");
+    }
+
+    /// A write's report names the copy it made first: the file, the range, and its
+    /// SHA-256. A write with no copy says nothing of one.
+    #[test]
+    fn the_write_report_names_the_copy_of_what_it_replaced() {
+        let words = drawn_report(&Report::Wrote {
+            bytes: 1024,
+            backup: Some(state::BackedUp {
+                name: "before.img".to_string(),
+                lba: 8,
+                sectors: 2,
+                sha256: [0xcd; 32],
+                fill: FillReport::default(),
+            }),
+        });
+        assert!(
+            words.contains("What it replaced is in before.img: 2 sectors from sector 8."),
+            "{words}"
+        );
+        assert!(words.contains(&"cd".repeat(32)), "{words}");
+
+        let plain = drawn_report(&Report::Wrote {
+            bytes: 1024,
+            backup: None,
+        });
+        assert!(!plain.contains("What it replaced"), "{plain}");
+    }
+
+    /// The copy a person chose is a row of the plan, in the sentence the CLI
+    /// prints, so it is read before anybody agrees.
+    #[test]
+    fn the_plan_screen_names_the_file_a_write_is_copied_to_first() {
+        let mut app = an_app();
+        let plan = a_plan();
+        let words = drawn(|ui| write_plan(&app, &plan, ui));
+        assert!(!words.contains("copied first"), "{words}");
+
+        app.backup = Some(state::Backup {
+            name: "before.img".to_string(),
+            writer: Box::new(pyrographer_core::image::SyncWriter::new(Vec::new())),
+        });
+        let words = drawn(|ui| write_plan(&app, &plan, ui));
+        assert!(words.contains("copied first"), "{words}");
+        assert!(
+            words.contains(&format!(
+                "The {} sectors it overwrites are copied to before.img before the write starts.",
+                plan.sectors
+            )),
+            "{words}"
+        );
+    }
+
+    /// **The copy is offered on a write plan that can be confirmed, and belongs to
+    /// that plan.** A refused plan offers none, because nothing will be written. A
+    /// chosen file can be given up, and a plan that leaves the screen takes its
+    /// file with it, so the next write never fills it.
+    #[test]
+    fn a_write_plan_offers_a_copy_that_goes_when_the_plan_does() {
+        let pending = |refused: Option<&str>| Pending {
+            plan: Plan::Write(a_plan()),
+            confirmation: Confirmation::asked_of(ConfirmBy::Coordinate, &Chosen::Usb(a_device(12))),
+            refused: refused.map(str::to_string),
+        };
+        let a_backup = || state::Backup {
+            name: "before.img".to_string(),
+            writer: Box::new(pyrographer_core::image::SyncWriter::new(Vec::new())),
+        };
+        let mut app = an_app();
+        app.session.devices_seen(vec![a_device(12)], 0.0);
+        app.session.select_target(a_device(12), a_device(12));
+
+        app.session.pending = Some(pending(None));
+        let said = words(&mut app);
+        assert!(said.contains("Copy what this replaces first..."), "{said}");
+
+        app.backup = Some(a_backup());
+        app.collect_backup_for_test();
+        assert!(app.backup.is_some(), "the plan is still on the screen");
+        let said = words(&mut app);
+        assert!(said.contains("Write without the copy"), "{said}");
+        assert!(said.contains("copied to before.img"), "{said}");
+
+        // A plan the gate refuses writes nothing, so it offers no copy.
+        app.backup = None;
+        app.session.pending = Some(pending(Some("the loader is not the one named")));
+        let said = words(&mut app);
+        assert!(!said.contains("Copy what this replaces"), "{said}");
+
+        // The plan leaves, and its copy's file with it.
+        app.session.pending = Some(pending(None));
+        app.backup = Some(a_backup());
+        app.backup_refused = Some("refused".to_string());
+        app.session.dismiss_plan();
+        app.collect_backup_for_test();
+        assert!(app.backup.is_none());
+        assert!(app.backup_refused.is_none());
     }
 
     /// A bootloader image aimed at a sector its BootROM does not read is drawn on

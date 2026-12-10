@@ -19,7 +19,7 @@ use pyrographer_core::codec::rkboot::LoaderImage;
 use pyrographer_core::codec::rockusb::{ResetMode, StorageMedium};
 use pyrographer_core::partition::TableFormat;
 use pyrographer_core::soc::Soc;
-use pyrographer_core::verbs::ParamMedium;
+use pyrographer_core::verbs::{ParamMedium, WritePlan};
 use pyrographer_core::{Error, Result};
 
 use crate::platform::{
@@ -28,8 +28,8 @@ use crate::platform::{
 #[cfg(target_arch = "wasm32")]
 use crate::state::LoaderWatch;
 use crate::state::{
-    Aim, AndroidConfirmed, AndroidTask, Board, Chosen, ConfirmBy, Confirmed, LayoutSource, Session,
-    Task, lock,
+    Aim, AndroidConfirmed, AndroidTask, Backup, Board, Chosen, ConfirmBy, Confirmed, LayoutSource,
+    Plan, Session, Task, lock,
 };
 use crate::ui;
 use pyrographer_core::fastboot::{SlotChoice, UnlockVia};
@@ -810,6 +810,15 @@ pub struct App {
     /// The vendor flash being opened into the target slot, where one is. The open
     /// answers into [`opening_target`](Self::opening_target) like any other.
     ecnt_opening: Option<EcntOpening>,
+    /// Where the copy of what a planned write overwrites goes, once somebody has
+    /// chosen on the plan's screen. It belongs to the write plan on the screen, and
+    /// goes when that plan does.
+    pub backup: Option<Backup>,
+    /// Why the file somebody chose for that copy was refused, said on the plan's
+    /// screen, which the failure report is drawn under.
+    pub backup_refused: Option<String>,
+    /// The copy's file, being chosen.
+    picking_backup: Option<Slot<Picked<PickedSink>>>,
     /// Where a RAM capture goes, being chosen, and what it reads: the address, the
     /// length, and the rate the console runs at meanwhile.
     picking_capture: Option<Slot<Picked<PickedCapture>>>,
@@ -993,6 +1002,9 @@ impl App {
             opening_target: None,
             opening_source: None,
             ecnt_opening: None,
+            backup: None,
+            backup_refused: None,
+            picking_backup: None,
             picking_capture: None,
             capture_range: None,
             picking_image: None,
@@ -1120,6 +1132,7 @@ impl App {
             || self.picking_terminal_file.is_some()
             || self.saving_terminal.is_some()
             || self.picking_capture.is_some()
+            || self.picking_backup.is_some()
     }
 
     /// Report a failure where the next frame will show it.
@@ -1152,6 +1165,7 @@ impl App {
         self.collect_terminal_file();
         self.collect_terminal_saved();
         self.collect_capture_sink(now);
+        self.collect_backup();
 
         self.collect_ingenic_stage();
         self.collect_ingenic_bootstrap(now);
@@ -2279,6 +2293,88 @@ impl App {
         self.gate_soc().ok().flatten()
     }
 
+    /// The write plan on the screen, where there is one.
+    fn planned_write(&self) -> Option<&WritePlan> {
+        match self.session.pending.as_ref().map(|pending| &pending.plan) {
+            Some(Plan::Write(plan)) => Some(plan),
+            _ => None,
+        }
+    }
+
+    /// Ask where to put a copy of what the planned write overwrites.
+    ///
+    /// The window's form of `flash --backup`. The copy is made once the plan is
+    /// confirmed and before the first byte is written, through the same agent, so
+    /// the file is chosen while the plan is still being read, and the plan names
+    /// it.
+    pub fn pick_backup(&mut self) {
+        if self.is_picking() {
+            return;
+        }
+        let Some(plan) = self.planned_write() else {
+            return;
+        };
+        let suggested = format!("before-write-{}.img", plan.lba);
+        self.backup_refused = None;
+
+        let slot: Slot<Picked<PickedSink>> = share(None);
+        self.picking_backup = Some(slot.clone());
+        let wake = self.wake();
+        platform::spawn_answering(
+            "choosing where to put the copy",
+            &slot,
+            wake,
+            move || async move { platform::ask_for_backup(suggested).await },
+        );
+    }
+
+    /// Give up the copy somebody chose, and write without one.
+    pub fn drop_backup(&mut self) {
+        self.backup = None;
+        self.backup_refused = None;
+    }
+
+    /// The file for the copy, once somebody has chosen. It also drops a copy
+    /// whose plan has left the screen.
+    ///
+    /// A copy is of one plan's range. A plan that was dismissed, or replaced by
+    /// another, takes its copy's file with it, so a file chosen for one write is
+    /// never filled by the next.
+    fn collect_backup(&mut self) {
+        if self.planned_write().is_none() {
+            self.backup = None;
+            self.backup_refused = None;
+        }
+        let Some(picked) = self
+            .picking_backup
+            .as_ref()
+            .and_then(|slot| lock(slot).take())
+        else {
+            return;
+        };
+        self.picking_backup = None;
+        if self.planned_write().is_none() {
+            return;
+        }
+        match picked {
+            Ok(Some(sink)) => {
+                self.backup = Some(Backup {
+                    name: sink.name,
+                    writer: sink.writer,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => self.backup_refused = Some(error.to_string()),
+        }
+    }
+
+    /// [`collect_backup`](Self::collect_backup), for a test that checks a copy
+    /// goes when its plan does.
+    #[cfg(test)]
+    pub(crate) fn collect_backup_for_test(&mut self) {
+        self.collect_backup();
+    }
+
     /// Confirm the plan on the screen.
     ///
     /// This is the only place in the GUI a [`ConfirmedWrite`] is minted. It is
@@ -2305,10 +2401,12 @@ impl App {
 
                 match image.reader() {
                     Ok(reader) => {
+                        let backup = self.backup.take();
                         self.run(
                             Task::Write {
                                 confirmed,
                                 image: reader,
+                                backup,
                             },
                             now,
                         );

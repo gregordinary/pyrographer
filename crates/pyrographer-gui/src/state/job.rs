@@ -189,6 +189,9 @@ pub enum Task {
         confirmed: ConfirmedWrite,
         /// The bytes, which are exactly as many as the plan says.
         image: BoxedReader,
+        /// Where to copy what the write overwrites before it starts, where a person
+        /// asked for a copy on the plan's screen.
+        backup: Option<Backup>,
     },
     /// The dry run for a clone.
     PlanClone {
@@ -327,6 +330,30 @@ impl Task {
     }
 }
 
+/// Where the copy of what a write overwrites goes, picked on the plan's screen.
+pub struct Backup {
+    /// What to call the file on screen.
+    pub name: String,
+    /// Where the bytes go. Its `flush` is the copy landing whole.
+    pub writer: BoxedWriter,
+}
+
+/// The copy a write made of what it replaced, before it started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackedUp {
+    /// What the file is called on screen.
+    pub name: String,
+    /// The first sector copied, which is the write's.
+    pub lba: u64,
+    /// How many sectors, the write's padding included.
+    pub sectors: u64,
+    /// The SHA-256 of the copy.
+    pub sha256: [u8; sha256::DIGEST_LEN],
+    /// Any stretch of the copy that read back as constant fill, which can be a
+    /// silent read failure and not what the flash held.
+    pub fill: FillReport,
+}
+
 /// What a job produced.
 pub enum Report {
     /// The flash geometry.
@@ -387,6 +414,8 @@ pub enum Report {
     Wrote {
         /// How many bytes.
         bytes: u64,
+        /// The copy of what the write replaced, where one was asked for.
+        backup: Option<BackedUp>,
     },
     /// A clone landed, and every window of it was read back on the destination.
     Cloned {
@@ -994,10 +1023,33 @@ async fn execute<T: Transport>(
         Task::Write {
             confirmed,
             mut image,
+            backup,
         } => {
             let bytes = confirmed.plan().image_bytes;
+            // The copy first, through the agent the write goes through, and from
+            // the confirmation the write takes. A copy that does not finish ends
+            // the job before a byte is written, and its error says so.
+            let backup = match backup {
+                Some(Backup { name, mut writer }) => {
+                    let (lba, sectors) = (confirmed.plan().lba, confirmed.plan().sectors);
+                    let mut out = Hashing::continuing(&mut *writer, Sha256::new());
+                    let fill =
+                        verbs::back_up(target, &confirmed, &mut out, progress, cancel).await?;
+                    out.flush()
+                        .await
+                        .map_err(|why| Error::BackupFailed(Box::new(why)))?;
+                    Some(BackedUp {
+                        name,
+                        lba,
+                        sectors,
+                        sha256: out.finish(),
+                        fill,
+                    })
+                }
+                None => None,
+            };
             verbs::flash(target, confirmed, &mut *image, progress, cancel).await?;
-            Ok(Report::Wrote { bytes })
+            Ok(Report::Wrote { bytes, backup })
         }
 
         Task::PlanClone { soc } => {
