@@ -353,6 +353,49 @@ pub async fn ingenic_identify<T: Transport>(transport: &mut T) -> Result<BootRom
     bootstrap::ingenic::identify(transport).await
 }
 
+/// Refuse a read of `sectors` sectors from `lba` that runs past the device's end,
+/// from what the device says its size is.
+///
+/// [`dump`] and [`verify`] read window by window, so a range past the end fails at
+/// its last window, after everything before it. On a disk that is hours of reading.
+/// A front-end asks this first, before it creates a file. A device that reaches its
+/// flash by named region has no device-wide end to compare with, and its region
+/// bounds the read.
+pub async fn check_read_range<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    lba: u64,
+    sectors: u64,
+) -> Result<()> {
+    if sectors == 0 {
+        return Err(nothing_to_read());
+    }
+    if !agent.caps().can_address_raw_lba {
+        return Ok(());
+    }
+    let flash = agent.info().await?;
+    let total = flash.size_bytes / u64::from(flash.sector_size.max(1));
+    match lba.checked_add(sectors) {
+        Some(end) if end <= total => Ok(()),
+        _ => Err(Error::InvalidRequest(format!(
+            "{sectors} sectors from sector {lba} run past the end of the device, which has \
+             {total} sectors. Nothing was read"
+        ))),
+    }
+}
+
+/// The refusal of a dump or a verify of no sectors.
+///
+/// Read as a success, a verify of nothing would report that the flash matches, and
+/// a dump of nothing would put an empty file where an image is expected. An image
+/// whose length reads as zero is often a device node given where a file belongs.
+fn nothing_to_read() -> Error {
+    Error::InvalidRequest(
+        "there is nothing to read: the length is zero. A verify of nothing would match any \
+         flash. If the image is a device node, name a file instead"
+            .to_string(),
+    )
+}
+
 /// Read `sectors` sectors from `lba` and stream them to `out`.
 ///
 /// It emits [`Progress`] as it goes, and stops between windows once `cancel` is
@@ -373,6 +416,9 @@ pub async fn dump<T: Transport>(
     progress: ProgressSink<'_>,
     cancel: &Cancel,
 ) -> Result<FillReport> {
+    if sectors == 0 {
+        return Err(nothing_to_read());
+    }
     let sector_size = u64::from(agent.sector_size());
     // Checked, because `total_bytes` is a promise: `Progress::Started` announces
     // it and a caller renders a percentage against it, so a silent wrap would
@@ -1437,9 +1483,9 @@ fn plan(
 /// confirmation by reference. The range copied is then the range a person agreed
 /// to overwrite, and the write that follows takes the same confirmation.
 ///
-/// The read is [`dump`]'s, and so is the [`FillReport`] it returns. A copy that
-/// reads back as constant fill can be a loader's silent read failure. A front-end
-/// warns on it before the write starts.
+/// The read is [`dump`]'s, and so is the [`FillReport`] it returns, for the erased
+/// flash it names. A copy that reads back as any other constant fill can be a
+/// loader's silent read failure. It is refused as a backup that did not finish.
 ///
 /// A copy that does not finish is [`Error::BackupFailed`], around whatever stopped
 /// it. The error says that nothing was written, because the write had not
@@ -1452,9 +1498,21 @@ pub async fn back_up<T: Transport>(
     cancel: &Cancel,
 ) -> Result<FillReport> {
     let plan = write.plan();
-    dump(agent, plan.lba, plan.sectors, out, progress, cancel)
+    let fill = dump(agent, plan.lba, plan.sectors, out, progress, cancel)
         .await
-        .map_err(|why| Error::BackupFailed(Box::new(why)))
+        .map_err(|why| Error::BackupFailed(Box::new(why)))?;
+    // A dump warns about constant fill and leaves the person to judge. Here the
+    // write that follows destroys what the copy was to hold, so it does not start.
+    if let Some(run) = fill.suspicious().next() {
+        return Err(Error::BackupFailed(Box::new(Error::Protocol(format!(
+            "{} bytes from sector {} read back as constant {:#04x}, which a loader that cannot \
+             serve a read answers with, so the copy does not hold what is there",
+            run.bytes(),
+            run.first_lba(),
+            run.byte()
+        )))));
+    }
+    Ok(fill)
 }
 
 /// Write a confirmed image to flash, and read back every window of it.
@@ -2591,6 +2649,9 @@ pub async fn verify<T: Transport>(
     progress: ProgressSink<'_>,
     cancel: &Cancel,
 ) -> Result<FillReport> {
+    if image_bytes == 0 {
+        return Err(nothing_to_read());
+    }
     let sector_size = u64::from(agent.sector_size());
     let window_bytes = agent.window_sectors(WINDOW_BYTES) * sector_size;
     let on_board = agent.read_back() == ReadBack::PerWindowOnBoard;
@@ -4713,6 +4774,66 @@ mod tests {
              the flash: canceled"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A copy that reads back as constant fill is not a copy, and the write it was
+    /// for would destroy what it did not hold. So it is a backup that failed.
+    /// Erased flash is constant too, and a copy of it is whole.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_backup_that_reads_as_fill_stops_the_write() {
+        for (byte, whole) in [(0xccu8, false), (0xff, true)] {
+            let disk = vec![byte; 2 << 20];
+            let (path, mut agent) = a_block_agent_holding("backup-fill", &disk);
+            let plan = pollster::block_on(plan_write(&mut agent, 0, 2 << 20, None)).expect("plan");
+            let write = plan.confirm();
+            let mut out = SyncWriter::new(Vec::new());
+            let copied = pollster::block_on(back_up(
+                &mut agent,
+                &write,
+                &mut out,
+                &mut |_| {},
+                &Cancel::new(),
+            ));
+            if whole {
+                copied.expect("erased flash is copied as it is");
+            } else {
+                let error = copied.expect_err("a run of 0xcc is not a copy");
+                assert!(matches!(error, Error::BackupFailed(_)), "{error:?}");
+                assert!(error.to_string().contains("0xcc"), "{error}");
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// A range past the end is refused from the device's own size, and a range of
+    /// nothing by every reader: a verify of no bytes would match any flash.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_past_the_end_or_of_nothing_is_refused_first() {
+        let (path, mut agent) = a_block_agent("read-range", 64);
+        let mut check =
+            |lba, sectors| pollster::block_on(check_read_range(&mut agent, lba, sectors));
+        assert!(check(0, 64).is_ok(), "the whole device");
+        assert!(check(63, 1).is_ok());
+        for (lba, sectors) in [(0, 65), (64, 1), (u64::MAX, 2), (0, 0)] {
+            assert!(
+                matches!(check(lba, sectors), Err(Error::InvalidRequest(_))),
+                "{lba}, {sectors}"
+            );
+        }
+
+        let mut out = SyncWriter::new(Vec::new());
+        let cancel = Cancel::new();
+        assert!(
+            pollster::block_on(dump(&mut agent, 0, 0, &mut out, &mut |_| {}, &cancel)).is_err()
+        );
+        let mut nothing = SyncReader::new(&[][..]);
+        assert!(
+            pollster::block_on(verify(&mut agent, 0, &mut nothing, 0, &mut |_| {}, &cancel))
+                .is_err()
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A backup copies exactly the range a confirmed write overwrites, the last

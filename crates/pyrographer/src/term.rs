@@ -11,7 +11,7 @@
 //! pyrographer, not a key for the board. When the port is lost, `term` waits for it
 //! to come back, under its stable name where it has one, as tio does.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
@@ -196,7 +196,8 @@ fn session(
     let started = Instant::now();
     let dtr = Cell::new(true);
     let rts = Cell::new(true);
-    let mut keys = Keys::new(term.enter, term.send.clone());
+    // Shared with the wait for a lost port, which reads the keyboard too.
+    let keys = RefCell::new(Keys::new(term.enter, term.send.clone()));
     let mut queue: VecDeque<Request> = VecDeque::new();
     let mut output = Output::new(term.timestamps);
     let mut progress = Shown::default();
@@ -207,8 +208,8 @@ fn session(
         }
         while let Ok(key) = keyboard.keys.try_recv() {
             let acts = match key {
-                Key::Bytes(bytes) => keys.bytes(&bytes, dtr.get(), rts.get()),
-                Key::Line(line) => keys.line(&line, dtr.get(), rts.get()),
+                Key::Bytes(bytes) => keys.borrow_mut().bytes(&bytes, dtr.get(), rts.get()),
+                Key::Line(line) => keys.borrow_mut().line(&line, dtr.get(), rts.get()),
                 Key::End => vec![Act::Quit],
             };
             for act in acts {
@@ -297,9 +298,24 @@ fn session(
                 ));
                 let mut last_why = String::new();
                 let reopened = SerialTransport::reopen(lasting, term.baud, cancel, &mut |why| {
-                    // Keys pressed while the port is gone have nowhere to go. The
-                    // keyboard thread still sees Ctrl-] then q.
-                    while keyboard.keys.try_recv().is_ok() {}
+                    // Keys pressed while the port is gone have nowhere to go. They
+                    // are still read in order, because an escape key pressed now
+                    // changes what the next one means: left half read, the first
+                    // key after the port came back would run a command.
+                    while let Ok(key) = keyboard.keys.try_recv() {
+                        let leaves = match key {
+                            Key::Bytes(bytes) => keys
+                                .borrow_mut()
+                                .bytes(&bytes, true, true)
+                                .iter()
+                                .any(|act| matches!(act, Act::Quit)),
+                            Key::Line(_) => false,
+                            Key::End => true,
+                        };
+                        if leaves {
+                            cancel.cancel();
+                        }
+                    }
                     // A port that is not there yet is what waiting means. Anything
                     // else, such as a port another program took, is worth saying.
                     if matches!(why, Error::InvalidRequest(_)) {
@@ -313,6 +329,9 @@ fn session(
                 });
                 match reopened {
                     Ok(back) => {
+                        // Opening the port raised both lines, whatever they were.
+                        dtr.set(true);
+                        rts.set(true);
                         note(&format!("{lasting} is back"));
                         line = back;
                     }
@@ -652,8 +671,12 @@ impl Keyboard {
                     }
                     Ok(_) => {
                         let line = typed.trim_end_matches(['\r', '\n']).to_string();
-                        let mut escaped = false;
-                        if line.bytes().any(|byte| leaves(&mut escaped, byte)) {
+                        // A line is a command only when it starts with the escape
+                        // key, which is how `Keys::line` reads it. An escape inside
+                        // a line is text for the board.
+                        if let [ESCAPE, key, ..] = line.as_bytes()
+                            && matches!(key, b'q' | b'Q' | b'.')
+                        {
                             cancel.cancel();
                         }
                         if send.send(Key::Line(line)).is_err() {

@@ -29,7 +29,8 @@ against tio and picocom, and on Windows.
 Each of the five commands takes `--wire-log <file>`, and writes every byte sent and received to
 that file. Each event is stamped with the seconds since the port opened, and shown in hex and in
 ASCII. `>` marks bytes sent to the board and `<` bytes read from it. `=` marks a change the host
-made to the line: its rate, a control line, or a break.
+made to the line: its rate, a control line, or a break. A log never overwrites a file, so a name
+that is already taken is refused.
 
 ```text
     0.000030 > 03                                                |.|
@@ -608,9 +609,14 @@ board back at the rate its stored environment names. A board that refuses the ra
 the capture does not start.
 
 The board's `crc32` still checks every chunk, so a faster rate cannot let a damaged byte into the
-file. The rate goes back whether the capture finished, failed or was stopped. Before it
-switches back, `uboot` sends one Ctrl-C, which stops an `md.b` that is still printing. If the
-console does not go back, `uboot` says so, and a power cycle restores the board's own rate.
+file. The rate goes back whether the capture finished or failed. Before it switches back, `uboot`
+sends one Ctrl-C, which stops an `md.b` that is still printing. If the console does not go back,
+`uboot` says so, and a power cycle restores the board's own rate.
+
+**Pressing Ctrl-C yourself ends `uboot` at once, before it can switch back.** The console then
+stays at the capture's rate. Pass that rate as `--baud` to the next command, the one with
+`--resume` included, or power-cycle the board.
+
 `--capture-baud` is `[UNVERIFIED]` against hardware.
 
 ## The vendor flash behind a stock loader

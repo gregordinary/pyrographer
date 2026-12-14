@@ -24,7 +24,6 @@ use pyrographer_core::codec::ingenic_boot::BootRomIdentity;
 use pyrographer_core::codec::rkboot;
 use pyrographer_core::codec::rkfw;
 use pyrographer_core::codec::rockusb::{ResetMode, StorageMedium};
-use pyrographer_core::codec::sha256::{self, Sha256};
 use pyrographer_core::codec::splhdr::Origin;
 use pyrographer_core::codec::wire::{self, Wire};
 use pyrographer_core::console::{self, Seen};
@@ -51,7 +50,10 @@ use pyrographer_core::verbs::{
 };
 use pyrographer_core::{Error, Result, verbs};
 
+use landing::Landing;
+
 mod android;
+mod landing;
 mod term;
 mod tftp;
 
@@ -442,8 +444,10 @@ UBOOT OPTIONS (drive a bootloader prompt over a serial line):
                                   baudrate, which U-Boot keeps in RAM, and never
                                   saveenv, so a reset restores the board's own
                                   rate. 115200 reads three times as fast as 38400.
-                                  The rate goes back whether the capture finished,
-                                  failed or was stopped with Ctrl-C.
+                                  The rate goes back whether the capture finished
+                                  or failed. Ctrl-C ends pyrographer itself, so
+                                  the console stays at this rate, and the next
+                                  command takes it as --baud.
 
     --interrupt-at start|countdown
                                   When the first Ctrl-C goes out (default start,
@@ -806,7 +810,7 @@ fn run() -> Run {
 
     let command = args
         .subcommand()
-        .map_err(|e| CliError::Usage(format!("{e}\n\n{HELP}")))?;
+        .map_err(|e| CliError::Usage(format!("{e}\n\n{SEE_HELP}")))?;
 
     // `-h`/`--help` anywhere prints the guide -- including `pyrographer flash -h`,
     // which the per-subcommand parsers would otherwise have died on. Stripped here,
@@ -862,15 +866,21 @@ fn run() -> Run {
             } else {
                 Err(CliError::Usage(format!(
                     "put the subcommand first, before any options: pyrographer <command> \
-                     [options]\n\n{HELP}"
+                     [options]\n\n{SEE_HELP}"
                 )))
             }
         }
         Some(other) => Err(CliError::Usage(format!(
-            "unknown command '{other}'\n\n{HELP}"
+            "unknown command '{other}'\n\n{SEE_HELP}"
         ))),
     }
 }
+
+/// Where to read what a command takes, printed after a usage error.
+///
+/// The guide is hundreds of lines. Printed after the error, it would scroll the one
+/// line that says what was wrong off the screen.
+const SEE_HELP: &str = "Run `pyrographer help` for the commands and what each one takes.";
 
 /// Refuse anything left on the command line that nothing read.
 ///
@@ -889,7 +899,7 @@ fn no_more(args: pico_args::Arguments) -> std::result::Result<(), CliError> {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     Err(CliError::Usage(format!(
-        "unexpected arguments: {}\n\n{HELP}",
+        "unexpected arguments: {}\n\n{SEE_HELP}",
         left.join(" ")
     )))
 }
@@ -967,8 +977,7 @@ fn cmd_info(mut args: pico_args::Arguments) -> Run {
         // The stock loader names its chip in words, and the open printed it whole.
         (Chosen::Ecnt(_), Some(id)) => println!("Flash chip:   {}", String::from_utf8_lossy(id)),
         (_, Some(id)) => {
-            let hex: Vec<String> = id.iter().map(|b| format!("{b:02x}")).collect();
-            println!("Flash ID:     {}", hex.join(" "));
+            println!("Flash ID:     {}", hex(id));
         }
         (_, None) => {}
     }
@@ -1161,8 +1170,8 @@ fn cmd_capability(mut args: pico_args::Arguments) -> Run {
 ///
 /// Every LBA the other verbs take is an offset into this medium. On a board with
 /// more than one medium populated, the answer says which one a sector number
-/// addresses. Nothing here writes or switches the medium. pyrographer reports
-/// which medium is live and does not change it.
+/// addresses. `--switch` points the loader at another one and confirms it. No
+/// flash is written either way.
 fn cmd_storage(mut args: pico_args::Arguments) -> Run {
     // Parsed before a device is chosen, so a name that is not a medium is a usage
     // problem and nothing is opened.
@@ -1320,31 +1329,18 @@ fn cmd_dump(mut args: pico_args::Arguments) -> Run {
     let DumpArgs { target, path } = parse_dump(&mut args)?;
     no_more(args)?;
 
-    // **The output file is not created here.** `File::create` truncates, and a
-    // dump that cannot find its board, or that names a partition the board does
-    // not have, would otherwise have destroyed yesterday's image before it ever
-    // touched the device. The host's files are guarded as carefully as the board's
-    // flash: an existing file is refused up front unless `--force` says overwrite.
-    //
-    // **Nor is it written to.** The read goes to `<file>.partial` beside it, which
-    // is renamed over `<file>` only once the whole read has landed. A dump that
-    // fails or is stopped leaves `<file>` as it was, even with `--force`, and keeps
-    // what it read under the `.partial` name: from a failing eMMC, the sectors that
-    // did come back can be the only copy there is.
-    let partial = format!("{path}.partial");
-    for existing in [&path, &partial] {
-        if !force && std::path::Path::new(existing).exists() {
-            return Err(CliError::Usage(format!(
-                "{existing} already exists. Pass --force to overwrite it"
-            )));
-        }
-    }
+    // The host's files are guarded as carefully as the board's flash. An existing
+    // file is refused before a device is opened, unless `--force` says overwrite,
+    // and the read goes to `<file>.partial` until it is whole. A dump that fails
+    // leaves `<file>` as it was, even with `--force`, and keeps what it read under
+    // the partial name: from a failing eMMC, the sectors that did come back can be
+    // the only copy there is.
+    landing::check(&path, force)?;
 
     let device = choose_target(selector.as_ref())?;
     let mut render = ProgressRenderer::new("Reading", "Read");
-    // The token is here so the seam is honest: the GUI flips it from a button,
-    // and a signal handler would flip it here. The CLI has none yet, so Ctrl-C
-    // still ends the process outright.
+    // The token is here so the seam is honest: the GUI flips it from a button, and
+    // here nothing does. Ctrl-C ends the process outright.
     let cancel = Cancel::new();
 
     let fill = pollster::block_on(async {
@@ -1386,14 +1382,14 @@ fn cmd_dump(mut args: pico_args::Arguments) -> Run {
             }
         };
 
-        // The device answered and the range is resolved, so the read is going to
-        // run: now the partial file is created. The image seam is async, because
-        // the browser's file APIs are; core ships the adapter that presents a
-        // blocking writer across it, so the CLI hands over a `File` and nothing
-        // else changes. The bytes are hashed on their way to it.
-        let file = File::create(&partial)
-            .map_err(|e| Error::Io(format!("cannot create {partial}: {e}")))?;
-        let mut out = SyncWriter::new(Hashing::new(BufWriter::new(file)));
+        // A range past the end would read the whole device first and fail at its
+        // last window, hours in. The device knows its size, so it is asked now.
+        verbs::check_read_range(&mut agent, lba, sectors).await?;
+
+        // The image seam is async, because the browser's file APIs are. Core ships
+        // the adapter that presents a blocking writer across it, so the CLI hands
+        // over a file that lands whole and nothing else changes.
+        let mut out = SyncWriter::new(Landing::at(&path));
 
         let outcome = verbs::dump(
             &mut agent,
@@ -1410,64 +1406,27 @@ fn cmd_dump(mut args: pico_args::Arguments) -> Run {
             // browser's writable stream holds bytes until it is told not to and a
             // dump that returned before they landed would report a file that is
             // not there.
-            Ok(fill) => Ok((fill, out.into_inner().finish())),
+            Ok(fill) => Ok((fill, out.into_inner().land()?)),
             Err(error) => {
                 // What was read stays under the partial name, and the chosen
                 // name is untouched. Said, so a truncated read is never mistaken
                 // for the dump.
-                eprintln!(
-                    "Warning: the dump did not finish. What was read is in {partial}, and \
-                     {path} was left as it was."
-                );
+                if let Some(partial) = out.into_inner().kept() {
+                    eprintln!(
+                        "Warning: the dump did not finish. What was read is in {partial}, and \
+                         {path} was left as it was."
+                    );
+                }
                 Err(error)
             }
         }
     })?;
     let (fill, digest) = fill;
 
-    std::fs::rename(&partial, &path)
-        .map_err(|e| Error::Io(format!("cannot rename {partial} to {path}: {e}")))?;
     println!("Wrote {path}");
     println!("SHA-256:      {}", hex_lower(&digest));
     report_fill(&fill);
     Ok(())
-}
-
-/// A writer that hashes what passes through it with SHA-256.
-///
-/// It lets a dump print the digest of exactly the bytes that landed in its file,
-/// without reading the file back.
-struct Hashing<W> {
-    inner: W,
-    hasher: Sha256,
-}
-
-impl<W: std::io::Write> Hashing<W> {
-    fn new(inner: W) -> Self {
-        Self::continuing(inner, Sha256::new())
-    }
-
-    /// Hash on from `hasher`, which has already taken bytes the file holds.
-    fn continuing(inner: W, hasher: Sha256) -> Self {
-        Hashing { inner, hasher }
-    }
-
-    /// The digest of everything written.
-    fn finish(self) -> [u8; sha256::DIGEST_LEN] {
-        self.hasher.finish()
-    }
-}
-
-impl<W: std::io::Write> std::io::Write for Hashing<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let written = self.inner.write(buf)?;
-        self.hasher.update(&buf[..written]);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 /// Bytes as lowercase hex with no separator, as `sha256sum` prints a digest.
@@ -1741,24 +1700,14 @@ fn cmd_flash(mut args: pico_args::Arguments) -> Run {
         // A bootloader image aimed at a sector its BootROM does not read is said
         // on the plan, where the person deciding reads it.
         plan.note_placement(&agent, &head);
-        print!("{}", render_plan(&device, &path, &plan, backup.as_deref()));
-
-        if dry_run {
-            println!("Dry run: nothing was written.");
-            return Ok(());
-        }
-
         // The gate, asked rather than tripped over. It refuses the same write on
         // the same answer a moment later, so asking somebody to confirm one
         // first would be asking them to agree to something that was never going
         // to happen. They have already read the plan, and the plan carries the
         // comparison this refuses on.
-        if let Some(refused) = verbs::plan_refusal(&agent, &plan) {
-            return Err(refused.into());
-        }
-
-        if !confirmed(yes)? {
-            println!("Nothing was written.");
+        let refused = verbs::plan_refusal(&agent, &plan);
+        let plan_text = render_plan(&device, &path, &plan, backup.as_deref());
+        if !agreed(&plan_text, refused, dry_run, yes, || confirmed(yes))? {
             return Ok(());
         }
 
@@ -1808,10 +1757,7 @@ async fn back_up<T: Transport>(
     path: &str,
     cancel: &Cancel,
 ) -> std::result::Result<(), CliError> {
-    let partial = format!("{path}.partial");
-    let file =
-        File::create(&partial).map_err(|e| Error::Io(format!("cannot create {partial}: {e}")))?;
-    let mut out = SyncWriter::new(Hashing::new(BufWriter::new(file)));
+    let mut out = SyncWriter::new(Landing::at(path));
     let mut render = ProgressRenderer::new("Backing up", "Backed up");
     let outcome = verbs::back_up(
         agent,
@@ -1826,13 +1772,16 @@ async fn back_up<T: Transport>(
         Err(error) => {
             // The error says that nothing was written. This says where the part of
             // the copy that was read is.
-            eprintln!("Warning: the backup did not finish. What was read is in {partial}.");
+            if let Some(partial) = out.into_inner().kept() {
+                eprintln!("Warning: the backup did not finish. What was read is in {partial}.");
+            }
             return Err(error.into());
         }
     };
-    let digest = out.into_inner().finish();
-    std::fs::rename(&partial, path)
-        .map_err(|e| Error::Io(format!("cannot rename {partial} to {path}: {e}")))?;
+    let digest = out
+        .into_inner()
+        .land()
+        .map_err(|error| Error::BackupFailed(Box::new(error)))?;
     println!("Backed up what the write overwrites to {path}");
     println!("SHA-256:      {}", hex_lower(&digest));
     report_fill(&fill);
@@ -2231,6 +2180,62 @@ fn confirmed(yes: bool) -> std::result::Result<bool, CliError> {
     confirmed_that(yes, NO_TERMINAL_FOR_WRITE)
 }
 
+/// Show a write's plan, and settle whether it goes ahead.
+///
+/// Every gated write ends its plan here, in one order: the plan, then a refusal
+/// the gate would make, then the dry run's end, then the person. `refused` is the
+/// answer of the function the write itself enforces.
+///
+/// **A dry run is given the gate's answer too.** It is the write's own path ended
+/// early, so a write that would be refused is refused: the refusal is printed and
+/// the process exits with a failure. A clean plan and a success would tell a
+/// script that the write would go ahead. A write that is not refused ends its dry
+/// run in success, with nothing written.
+fn agreed(
+    plan: &str,
+    refused: Option<Error>,
+    dry_run: bool,
+    yes: bool,
+    ask: impl FnOnce() -> std::result::Result<bool, CliError>,
+) -> std::result::Result<bool, CliError> {
+    let asking = !dry_run && !yes && refused.is_none();
+    show_plan(plan, asking);
+    if dry_run {
+        println!(
+            "Dry run: nothing was written.{}",
+            if refused.is_some() {
+                " This write would be refused."
+            } else {
+                ""
+            }
+        );
+    }
+    if let Some(refused) = refused {
+        return Err(refused.into());
+    }
+    if dry_run {
+        return Ok(false);
+    }
+    if !ask()? {
+        println!("Nothing was written.");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Print a plan where the person who is about to be asked will read it.
+///
+/// The plan goes to stdout, where a script or a file takes it. The question goes to
+/// stderr. With stdout sent to a file, a person would be asked to agree to a plan
+/// they cannot see, so it is shown beside the question as well.
+fn show_plan(plan: &str, asking: bool) {
+    print!("{plan}");
+    let _ = std::io::stdout().flush();
+    if asking && !std::io::stdout().is_terminal() && std::io::stderr().is_terminal() {
+        eprint!("{plan}");
+    }
+}
+
 /// What to say when a write needs an answer and there is no terminal to ask on.
 const NO_TERMINAL_FOR_WRITE: &str = "this command overwrites flash and needs confirmation, but no terminal is attached. Pass \
      --yes to confirm the write, or --dry-run to print the plan only.";
@@ -2267,12 +2272,22 @@ fn confirmed_that(yes: bool, no_terminal: &str) -> std::result::Result<bool, Cli
         .read_line(&mut answer)
         .map_err(|e| Error::Io(format!("cannot read the answer: {e}")))?;
 
-    // Only an explicit yes is a yes. Everything else, including an empty line and
-    // a closed stdin, is a no.
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    Ok(is_yes(&answer))
+}
+
+/// Whether an answer to `[y/N]` is a yes. Only an explicit one is. Everything else,
+/// including an empty line and a closed stdin, is a no.
+fn is_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Whether what was typed names `expected`, the destination as `--device` spells it.
+///
+/// It is exact, and not case-folded: a device node is case-sensitive and a bus
+/// coordinate has no case to fold. Only the surrounding whitespace a terminal adds
+/// is forgiven.
+fn names_destination(typed: &str, expected: &str) -> bool {
+    typed.trim() == expected
 }
 
 /// Ask for the destination to be typed back, unless `yes` already answered.
@@ -2307,10 +2322,7 @@ fn confirmed_by_typing(yes: bool, destination: &Chosen) -> std::result::Result<b
         .read_line(&mut answer)
         .map_err(|e| Error::Io(format!("cannot read the answer: {e}")))?;
 
-    // Exact, and not case-folded: a device node is case-sensitive and a bus
-    // coordinate has no case to fold. Only the surrounding whitespace a terminal
-    // adds is forgiven.
-    Ok(answer.trim() == expected)
+    Ok(names_destination(&answer, &expected))
 }
 
 /// What a non-interactive `clone` is told. It differs from what a `flash` is
@@ -2331,7 +2343,7 @@ struct CloneArgs {
     soc: Option<Soc>,
 }
 
-/// Read `clone`'s two devices and its two flags.
+/// Read `clone`'s two devices and its flags.
 ///
 /// Both devices must be named, and neither is inferred. Even with exactly two
 /// boards connected, no guess is safe. The difference between the two is which
@@ -2402,22 +2414,14 @@ fn cmd_clone(mut args: pico_args::Arguments) -> Run {
         // Both devices are asked, neither is changed. The source is only ever
         // read, so nothing about a clone can hurt the board being copied.
         let plan = verbs::plan_clone(&mut src, &mut dst, soc).await?;
-        print!("{}", render_clone_plan(&source, &destination, &plan));
-
-        if dry_run {
-            println!("Dry run: nothing was written.");
-            return Ok(());
-        }
-
         // The destination's gate, because the destination is what gets written, and
         // whether the source's reads can be trusted across the whole copy. Asked
         // before anybody is asked to confirm, for the reason `flash` asks.
-        if let Some(refused) = verbs::clone_refusal(&dst, &plan) {
-            return Err(refused.into());
-        }
-
-        if !confirmed_by_typing(yes, &destination)? {
-            println!("Nothing was written.");
+        let refused = verbs::clone_refusal(&dst, &plan);
+        let plan_text = render_clone_plan(&source, &destination, &plan);
+        if !agreed(&plan_text, refused, dry_run, yes, || {
+            confirmed_by_typing(yes, &destination)
+        })? {
             return Ok(());
         }
 
@@ -2634,21 +2638,10 @@ async fn execute_table_write(
     render: &mut ProgressRenderer,
     cancel: &Cancel,
 ) -> std::result::Result<(), CliError> {
-    print!("{}", render_segmented_plan(device, &plan));
-
-    if dry_run {
-        println!("Dry run: nothing was written.");
-        return Ok(());
-    }
-
-    // A table write is a write, gated on the same loader match. Asked before the
-    // prompt, so nobody confirms a write that was never going to run.
-    if let Some(refused) = verbs::segmented_refusal(agent, &plan) {
-        return Err(refused.into());
-    }
-
-    if !confirmed(yes)? {
-        println!("Nothing was written.");
+    // A table write is a write, gated on the same loader match.
+    let refused = verbs::segmented_refusal(agent, &plan);
+    let plan_text = render_segmented_plan(device, &plan);
+    if !agreed(&plan_text, refused, dry_run, yes, || confirmed(yes))? {
         return Ok(());
     }
 
@@ -3485,21 +3478,10 @@ async fn execute_firmware_write(
     render: &mut ProgressRenderer,
     cancel: &Cancel,
 ) -> std::result::Result<(), CliError> {
-    print!("{}", render_firmware_plan(device, package, &plan));
-
-    if dry_run {
-        println!("Dry run: nothing was written.");
-        return Ok(());
-    }
-
-    // Asked before the prompt, so nobody confirms a write that was never going to
-    // run. The write makes the same refusal from the same function.
-    if let Some(refused) = verbs::firmware_refusal(agent, &plan) {
-        return Err(refused.into());
-    }
-
-    if !confirmed(yes)? {
-        println!("Nothing was written.");
+    // The write makes the same refusal from the same function.
+    let refused = verbs::firmware_refusal(agent, &plan);
+    let plan_text = render_firmware_plan(device, package, &plan);
+    if !agreed(&plan_text, refused, dry_run, yes, || confirmed(yes))? {
         return Ok(());
     }
 
@@ -3713,6 +3695,9 @@ fn cmd_verify(mut args: pico_args::Arguments) -> Run {
             }
         };
 
+        let sectors = image_bytes.div_ceil(u64::from(agent.sector_size().max(1)));
+        verbs::check_read_range(&mut agent, lba, sectors).await?;
+
         verbs::verify(
             &mut agent,
             lba,
@@ -3849,7 +3834,7 @@ fn parse_db(args: &mut pico_args::Arguments) -> std::result::Result<DbSource, Cl
         )),
         (Some(path), None, None) => Ok(DbSource::Container(path)),
         (None, None, None) => Err(CliError::Usage(format!(
-            "db needs --loader <file>, or --code471/--code472 <file>\n\n{HELP}"
+            "db needs --loader <file>, or --code471/--code472 <file>\n\n{SEE_HELP}"
         ))),
         (None, code_471, code_472) => Ok(DbSource::Raw { code_471, code_472 }),
     }
@@ -4273,12 +4258,16 @@ fn cmd_usbboot(mut args: pico_args::Arguments) -> Run {
             gadget.bus_id,
             gadget.device_address
         ),
-        None => println!(
-            "The upload finished, and no DFU gadget came up on {} within 30 seconds. Run \
-             `list` to see what the board did. A board that needs another try needs a power \
-             cycle first, because its boot ROM runs a stage1 once per power-up.",
-            carried.port()
-        ),
+        // The same miss inside `flash --stage1` is an error, and it is one here: the
+        // command is for bringing a gadget up, and none came.
+        None => {
+            return Err(CliError::Finding(format!(
+                "The upload finished, and no DFU gadget came up on {} within 30 seconds. Run \
+                 `list` to see what the board did. A board that needs another try needs a power \
+                 cycle first, because its boot ROM runs a stage1 once per power-up.",
+                carried.port()
+            )));
+        }
     }
     Ok(())
 }
@@ -4434,7 +4423,7 @@ fn cmd_recover(mut args: pico_args::Arguments) -> Run {
 
     // Pure: it opens no port and sends nothing. The dry run is this and no more.
     let plan = recovery::plan_recover(&request)?;
-    print!("{}", render_recovery_plan(&port, &plan));
+    show_plan(&render_recovery_plan(&port, &plan), !yes);
 
     if dry_run {
         println!("Dry run: nothing was written.");
@@ -4707,8 +4696,9 @@ fn uartboot_jh7110(
         "\nU-Boot is running in RAM, stopped at its prompt. Nothing was written to the board."
     );
     println!(
-        "Run `pyrographer uboot --port {port} --gadget ums` to hand its eMMC to this machine as a \
-         disk, or `pyrographer term --port {port}` to type at the prompt yourself."
+        "Run `pyrographer uboot --port {port}{} --gadget ums` to hand its eMMC to this machine as \
+         a disk, or `pyrographer term --port {port}` to type at the prompt yourself.",
+        prompt_flag(prompt)
     );
     Ok(())
 }
@@ -4756,9 +4746,9 @@ fn uartboot_mediatek(
     );
     println!("The BootROM reported {}.", booted.identity);
     println!(
-        "U-Boot answers on {port} at {} baud, where `pyrographer uboot --port {port} --prompt \
-         '{prompt}'` drives it.",
-        chip.console_baud()
+        "U-Boot answers on {port} at {} baud, where `pyrographer uboot --port {port}{}` drives it.",
+        chip.console_baud(),
+        prompt_flag(prompt)
     );
     println!(
         "Run `pyrographer term --port {port}{}` to type at the prompt yourself.",
@@ -4897,6 +4887,13 @@ impl WireLog<BufWriter<File>> {
     /// Create the log `path` names, or a log that keeps nothing.
     fn create(path: Option<&str>) -> std::result::Result<Self, CliError> {
         let out = match path {
+            // A log is the record of one session, so one that exists is refused as
+            // any other file the host writes is.
+            Some(path) if std::path::Path::new(path).exists() => {
+                return Err(CliError::Usage(format!(
+                    "{path} already exists, and a wire log never overwrites a file. Name another"
+                )));
+            }
             Some(path) => Some(BufWriter::new(File::create(path).map_err(|e| {
                 Error::Io(format!("cannot create the wire log {path}: {e}"))
             })?)),
@@ -5159,7 +5156,7 @@ fn cmd_console(mut args: pico_args::Arguments) -> Run {
     }
 }
 
-/// Which of `uboot`'s three forms was asked for.
+/// Which of `uboot`'s four forms was asked for.
 ///
 /// Exactly one is taken, as `db` takes `--loader` or the raw
 /// `--code471`/`--code472` stages and never both.
@@ -5307,6 +5304,17 @@ fn parse_uboot(args: &mut pico_args::Arguments) -> std::result::Result<UbootArgs
     let interrupt_at = interrupt_at_option(args)?;
     let interrupt_keys = interrupt_keys_option(args)?;
     let from_linux = from_linux_option(args)?;
+    // A plan is made, and a confirmation asked for, by a boot override and by a
+    // reboot of the board's Linux. The other forms act at once. A `--dry-run`
+    // dropped on one would leave a person believing nothing was sent.
+    if (dry_run || yes) && !matches!(action, UbootAction::BootFrom(_)) && !from_linux {
+        return Err(CliError::Usage(format!(
+            "{} has nothing to stop or to answer here. --gadget, --cmd and --capture act as soon \
+             as the prompt is found, with no plan and no question. Only --boot-from and \
+             --from-linux have one",
+            if dry_run { "--dry-run" } else { "--yes" }
+        )));
+    }
     let line = parse_line(args)?;
     Ok(UbootArgs {
         line,
@@ -5339,7 +5347,7 @@ fn capture_to_file<S: Serial>(
     resume: bool,
     cancel: &Cancel,
 ) -> std::result::Result<(), CliError> {
-    let partial = format!("{path}.partial");
+    let partial = landing::partial_of(path);
     let held = if resume {
         HeldCapture::open(std::path::Path::new(&partial), len).map_err(|error| match error {
             Error::InvalidRequest(why) => CliError::Usage(format!(
@@ -5350,16 +5358,14 @@ fn capture_to_file<S: Serial>(
     } else {
         None
     };
-    let (file, from, hasher) = match held {
-        Some(held) => (held.file, held.resume, held.hasher),
-        None => (
-            File::create(&partial)
-                .map_err(|e| Error::Io(format!("cannot create {partial}: {e}")))?,
-            Resume::default(),
-            Sha256::new(),
+    let (landing, from) = match held {
+        Some(held) => (
+            Landing::continuing(path, held.file, held.hasher),
+            held.resume,
         ),
+        None => (Landing::at(path), Resume::default()),
     };
-    let mut out = SyncWriter::new(Hashing::continuing(BufWriter::new(file), hasher));
+    let mut out = SyncWriter::new(landing);
     if from.held > 0 {
         eprintln!(
             "Continuing {partial}. The board's crc32 must vouch for the {} it holds \
@@ -5397,17 +5403,17 @@ fn capture_to_file<S: Serial>(
             return Err(error.into());
         }
         Err(error) => {
-            eprintln!(
-                "Warning: the capture did not finish. What was read is in {partial}, \
-                 and {path} was left as it was. Run the same command with --resume \
-                 to continue it."
-            );
+            if out.into_inner().kept().is_some() {
+                eprintln!(
+                    "Warning: the capture did not finish. What was read is in {partial}, \
+                     and {path} was left as it was. Run the same command with --resume \
+                     to continue it."
+                );
+            }
             return Err(error.into());
         }
     };
-    let digest = out.into_inner().finish();
-    std::fs::rename(&partial, path)
-        .map_err(|e| Error::Io(format!("cannot rename {partial} to {path}: {e}")))?;
+    let digest = out.into_inner().land()?;
 
     println!(
         "Wrote {path}: {} of RAM from {address:#x}.",
@@ -5469,7 +5475,8 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
                 "{path} already exists. Pass --force to overwrite it"
             )));
         }
-        let partial = format!("{path}.partial");
+        landing::check_directory(path)?;
+        let partial = landing::partial_of(path);
         if !force && !resume && std::path::Path::new(&partial).exists() {
             return Err(CliError::Usage(format!(
                 "{partial} holds a capture that did not finish. Pass --resume to continue it, \
@@ -5570,15 +5577,19 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
                             line.baud
                         );
                         pollster::block_on(uboot.switch_baud(rate, &mut echo_console, &cancel))?;
-                        eprintln!("\nThe console is at {rate} baud.");
+                        eprintln!(
+                            "\nThe console is at {rate} baud. Stopped with Ctrl-C, it stays there: \
+                             pass --baud {rate} to the next command, --resume included, or \
+                             power-cycle the board."
+                        );
                         true
                     }
                     _ => false,
                 };
                 let outcome = capture_to_file(&mut uboot, address, len, &path, resume, &cancel);
                 if switched {
-                    // With no cancel of its own: a capture stopped with Ctrl-C still
-                    // gets the line's rate back.
+                    // A capture that failed still gets the line's rate back. Ctrl-C
+                    // ends the process before this, which is what was said above.
                     match pollster::block_on(uboot.restore_baud(line.baud, &mut echo_console)) {
                         Ok(()) => eprintln!("\nThe console is back at {} baud.", line.baud),
                         Err(error) => eprintln!(
@@ -5597,7 +5608,7 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
                     &mut echo_console,
                     &cancel,
                 ))?;
-                print!("{}", render_boot_plan(&line.port, &plan));
+                show_plan(&render_boot_plan(&line.port, &plan), !yes && !dry_run);
 
                 if dry_run {
                     println!(
@@ -5629,6 +5640,16 @@ fn cmd_uboot(mut args: pico_args::Arguments) -> Run {
             }
         }
     })
+}
+
+/// The `--prompt` a command line needs to find a U-Boot whose prompt is `prompt`:
+/// nothing for the default.
+fn prompt_flag(prompt: &str) -> String {
+    if prompt == pyrographer_core::uboot::DEFAULT_PROMPT {
+        String::new()
+    } else {
+        format!(" --prompt '{prompt}'")
+    }
 }
 
 /// The `--baud` a command line needs to open a port at `baud`: nothing for the
@@ -5785,7 +5806,7 @@ fn device_option(
 
 /// The device a verb acts on, once it has been chosen.
 ///
-/// The two kinds differ in who else uses them. A board in a bootstrap mode is
+/// The three kinds differ in who else uses them. A board in a bootstrap mode is
 /// pyrographer's alone, and nothing else on the host addresses it. A block device
 /// is shared with the operating system, which mounts filesystems on it and caches
 /// its sectors. It is the only target on which a mistake destroys the machine
@@ -7322,21 +7343,83 @@ mod tests {
         );
     }
 
-    /// The writer a dump goes through hashes exactly the bytes it passes on, and
-    /// prints the digest as `sha256sum` does.
+    /// A digest prints as `sha256sum` prints one.
     #[test]
-    fn a_dump_is_hashed_as_it_is_written() {
-        use std::io::Write as _;
-        let mut out = Hashing::new(Vec::new());
-        out.write_all(b"ab").unwrap();
-        out.write_all(b"c").unwrap();
-        out.flush().unwrap();
-        let digest = out.finish();
+    fn a_digest_prints_as_sha256sum_prints_it() {
         assert_eq!(
-            hex_lower(&digest),
+            hex_lower(&pyrographer_core::codec::sha256::sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
             "FIPS 180-2's one-block vector, 'abc'"
         );
+    }
+
+    /// Only an explicit yes is a yes, and only the destination's own spelling names
+    /// it.
+    #[test]
+    fn consent_is_explicit() {
+        for yes in ["y", "Y", "yes", " YES \n"] {
+            assert!(is_yes(yes), "{yes:?}");
+        }
+        for no in ["", "\n", "n", "no", "yep", "y y", "sure", "ye"] {
+            assert!(!is_yes(no), "{no:?}");
+        }
+        assert!(names_destination(" /dev/sdb\n", "/dev/sdb"));
+        assert!(!names_destination("/dev/SDB", "/dev/sdb"));
+        assert!(!names_destination("/dev/sd", "/dev/sdb"));
+        assert!(!names_destination("", "/dev/sdb"));
+        assert!(!names_destination("y", "003:12"));
+    }
+
+    /// A dry run carries the gate's answer: a write that would be refused fails its
+    /// dry run, and one that would go ahead ends in success with nobody asked.
+    #[test]
+    fn a_dry_run_gives_the_gates_answer() {
+        let never = || -> std::result::Result<bool, CliError> { panic!("a dry run asks nobody") };
+        let refusal = || Some(Error::InvalidRequest("the gate refuses this".to_string()));
+        assert!(matches!(agreed("", None, true, false, never), Ok(false)));
+        assert!(matches!(
+            agreed("", refusal(), true, false, never),
+            Err(CliError::Core(Error::InvalidRequest(_)))
+        ));
+        // Without the dry run, the refusal still comes before the question.
+        assert!(agreed("", refusal(), false, false, never).is_err());
+        assert!(matches!(
+            agreed("", None, false, true, || Ok(true)),
+            Ok(true)
+        ));
+        assert!(matches!(
+            agreed("", None, false, false, || Ok(false)),
+            Ok(false)
+        ));
+    }
+
+    /// `uboot` refuses the two flags that only a planned form reads, rather than
+    /// act with them unread.
+    #[test]
+    fn uboot_refuses_a_dry_run_it_would_not_make() {
+        for flag in ["--dry-run", "--yes"] {
+            for form in [
+                vec!["--cmd", "mmc erase 0 0x1000"],
+                vec!["--gadget", "ums"],
+                vec![
+                    "--capture",
+                    "0x40400000",
+                    "--length",
+                    "0x10",
+                    "--out",
+                    "x.bin",
+                ],
+            ] {
+                let mut line = vec!["--port", "/dev/ttyUSB0", flag];
+                line.extend(form);
+                let Err(CliError::Usage(message)) = parse_uboot(&mut arguments(&line)) else {
+                    panic!("{line:?} must be refused");
+                };
+                assert!(message.contains(flag), "{message}");
+            }
+        }
+        let boot = ["--port", "/dev/ttyUSB0", "--boot-from", "usb0", "--dry-run"];
+        assert!(parse_uboot(&mut arguments(&boot)).is_ok());
     }
 
     /// A FIT the write covers is described under the partitions, in core's words,

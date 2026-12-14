@@ -136,8 +136,16 @@ The sentence under the SoC lines says whether an image write to the named SoC ha
 It comes from the record [Hardware support](../../getting-started/hardware-support.md) keeps. A SoC
 no write has run on is not refused for it.
 
-`--dry-run` prints the plan and stops there, and `--yes` skips the question. If no terminal is
-attached and `--yes` is absent, `flash` refuses.
+`--dry-run` prints the plan and stops there. It gives the gate's answer too. A write the gate
+would refuse ends its dry run with the refusal and a failing exit status:
+
+```text
+Dry run: nothing was written. This write would be refused.
+error: <the refusal>
+```
+
+`--yes` skips the question. If no terminal is attached and `--yes` is absent, `flash` refuses.
+When the plan goes to a file, the terminal shows it as well, above the question.
 
 ### A copy of what the write replaces
 
@@ -169,6 +177,10 @@ The copy lands as a dump does: under `uboot-before.img.partial`, renamed once wh
 SHA-256 printed. A copy that fails stops the command before anything is written, and the error
 says so. A name that is already taken is refused before a device is opened, because a backup
 never overwrites a file.
+
+A copy that reads back as one repeated byte also stops the command. A loader that cannot serve a
+read can answer with such a fill, and the write would then destroy what the copy does not hold.
+Erased flash reads as `0x00` or `0xff`, and does not stop it.
 
 The copy costs a read of the whole range. On a NOR flash that is quick. On an eMMC it takes
 about as long as the write.

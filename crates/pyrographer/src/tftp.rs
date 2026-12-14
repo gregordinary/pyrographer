@@ -6,8 +6,6 @@
 //! U-Boot's `crc32`. One with no console is somebody's recovery mode, which can
 //! write what it receives, so it shows a plan and asks first.
 
-use std::fs::File;
-use std::io::BufWriter;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
@@ -21,8 +19,9 @@ use pyrographer_core::transport::{DEFAULT_BAUD, SerialTransport, UdpTransport};
 use pyrographer_core::uboot::{self, InterruptAt, InterruptKeys, UBoot};
 use pyrographer_core::verbs;
 
+use super::landing::{self, Landing};
 use super::{
-    CliError, Hashing, ProgressRenderer, Run, baud_flag, confirmed_that, echo_console, hex_lower,
+    CliError, ProgressRenderer, Run, baud_flag, confirmed_that, echo_console, hex_lower,
     human_bytes, interrupt_at_option, interrupt_keys_option, no_more, show_event, tapped,
     wire_log_option,
 };
@@ -897,21 +896,13 @@ fn tftp_receive(mut args: pico_args::Arguments) -> Run {
     } = parse_receive(&mut args)?;
     no_more(args)?;
 
-    // Existing files are refused before anything is bound, as `dump` refuses
-    // them, and the partial file is created only once the port is held.
-    let partial = format!("{path}.partial");
-    for existing in [&path, &partial] {
-        if !force && Path::new(existing).exists() {
-            return Err(CliError::Usage(format!(
-                "{existing} already exists. Pass --force to overwrite it"
-            )));
-        }
-    }
+    // Existing files are refused before anything is bound, as `dump` refuses them.
+    // The partial file is created by the first block that arrives, so stopping the
+    // wait for a board leaves nothing for the next run to refuse.
+    landing::check(&path, force)?;
     let mut net = UdpTransport::new();
     let listener = pollster::block_on(tftp::listen(&mut net, bind, &name))?;
-    let file =
-        File::create(&partial).map_err(|e| Error::Io(format!("cannot create {partial}: {e}")))?;
-    let mut out = SyncWriter::new(Hashing::new(BufWriter::new(file)));
+    let mut out = SyncWriter::new(Landing::at(&path));
 
     eprintln!(
         "Waiting on {} for a board to write {name:?}. Press Ctrl-C to stop.",
@@ -930,14 +921,17 @@ fn tftp_receive(mut args: pico_args::Arguments) -> Run {
     let got = match got {
         Ok(got) => got,
         Err(error) => {
-            eprintln!(
-                "Warning: the transfer did not finish. What arrived is in {partial}, and {path} \
-                 was left as it was."
-            );
+            if let Some(partial) = out.into_inner().kept() {
+                eprintln!(
+                    "Warning: the transfer did not finish. What arrived is in {partial}, and \
+                     {path} was left as it was."
+                );
+            }
             return Err(error.into());
         }
     };
-    let digest = out.into_inner().finish();
+    let landing = out.into_inner();
+    let digest = landing.digest();
 
     let mut disagreements = Vec::new();
     if let Some(expected) = crc32
@@ -959,16 +953,16 @@ fn tftp_receive(mut args: pico_args::Arguments) -> Run {
     }
     if !disagreements.is_empty() {
         return Err(Error::Protocol(format!(
-            "the file {} sent is not the one named: {}. It is in {partial}, and {path} was left \
-             as it was.",
+            "the file {} sent is not the one named: {}. It is in {}, and {path} was left as it \
+             was.",
             got.peer,
-            disagreements.join(", and ")
+            disagreements.join(", and "),
+            landing.partial()
         ))
         .into());
     }
 
-    std::fs::rename(&partial, &path)
-        .map_err(|e| Error::Io(format!("cannot rename {partial} to {path}: {e}")))?;
+    landing.land()?;
     println!(
         "\nReceived {name:?} from {}: {} into {path}. Its CRC-32 is {:08x}.",
         got.peer,
