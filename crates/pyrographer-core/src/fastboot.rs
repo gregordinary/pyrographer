@@ -370,13 +370,20 @@ async fn index_sparse(image: &mut dyn ReadAt, header: sparse::Header) -> Result<
     Ok(index)
 }
 
-/// The variables a plan cannot do without, asked for one at a time where a device
+/// The variables that say which phone this is. A plan asks for each by name, whatever
+/// `getvar:all` listed.
+///
+/// The act asks for them by name again, and compares. Nothing makes a bootloader word
+/// a value the same way in its list and on its own, so both answers come from the same
+/// question.
+pub(crate) const IDENTITY_VARIABLES: [&str; 2] = ["serialno", "product"];
+
+/// The other variables a plan cannot do without, asked for by name where a device
 /// leaves them out of `getvar:all`.
 ///
 /// Some bootloaders list less than they know **\[COMMUNITY\]**. Without the download
 /// limit, a large image would go out in one piece the device cannot take.
-pub(crate) const PLAN_VARIABLES: [&str; 4] =
-    ["product", "serialno", "unlocked", "max-download-size"];
+pub(crate) const PLAN_VARIABLES: [&str; 2] = ["unlocked", "max-download-size"];
 
 /// The variables asked one at a time when a device does not answer
 /// `getvar:all`. They are the ones a plan reads.
@@ -595,10 +602,15 @@ impl<T: Transport> Fastboot<T> {
         }
     }
 
-    /// [`variables`](Self::variables), with each of [`PLAN_VARIABLES`] the device
-    /// left out asked for by name.
+    /// [`variables`](Self::variables), with [`IDENTITY_VARIABLES`] asked for by name,
+    /// and each of [`PLAN_VARIABLES`] the device left out.
     async fn variables_for_a_plan(&mut self) -> Result<Variables> {
         let mut variables = self.variables().await?;
+        for name in IDENTITY_VARIABLES {
+            if let Some(value) = self.getvar(name).await? {
+                variables.insert(name, &value);
+            }
+        }
         for name in PLAN_VARIABLES {
             if variables.get(name).is_none()
                 && let Some(value) = self.getvar(name).await?
@@ -1658,16 +1670,20 @@ mod tests {
             reply("INFOunlocked: no"),
             reply("INFOproduct: dumpling"),
             reply("OKAY"),
-            // What it did not list is asked for by name.
+            // Which phone it is, asked by name whether it was listed or not. The
+            // product's own answer is the one the act will compare.
             write("getvar:serialno"),
             reply("OKAYabc123"),
+            write("getvar:product"),
+            reply("OKAYDUMPLING"),
+            // And what it did not list.
             write("getvar:max-download-size"),
             reply("FAILunknown variable"),
         ]));
         let plan = pollster::block_on(device.plan_unlock(UnlockVia::Oem)).unwrap();
         assert_eq!(plan.command(), "oem unlock");
         assert_eq!(plan.variables.unlocked(), Some(false));
-        assert_eq!(plan.variables.product(), Some("dumpling"));
+        assert_eq!(plan.variables.product(), Some("DUMPLING"));
         assert_eq!(plan.variables.serial(), Some("abc123"));
         assert!(unlock_refusal(&plan).is_none());
     }

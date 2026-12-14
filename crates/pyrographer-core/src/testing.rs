@@ -382,18 +382,28 @@ pub fn scripted_no_table(first_tag: u32) -> Vec<Step> {
 
 /// What a fastboot plan asks a phone for, and the phone's answers.
 ///
-/// The phone answers `getvar:all` with `lines`. The plan then asks by name for each
-/// variable it needs that the lines leave out, and the phone knows none of them.
+/// The phone answers `getvar:all` with `lines`. The plan then asks by name which phone
+/// it is, and for each other variable it needs that the lines leave out. The phone
+/// answers with what the lines say, and knows nothing else.
 pub fn fastboot_plan_variables(lines: &[&str]) -> Vec<Step> {
     let said = |text: &str| Step::Reply(text.as_bytes().to_vec());
     let mut steps = vec![Step::ExpectWrite(b"getvar:all".to_vec())];
     steps.extend(lines.iter().map(|line| said(&format!("INFO{line}"))));
     steps.push(said("OKAY"));
     let listed = crate::codec::fastboot::Variables::from_lines(lines.iter().copied());
+    let mut ask = |name: &str| {
+        steps.push(Step::ExpectWrite(format!("getvar:{name}").into_bytes()));
+        steps.push(match listed.get(name) {
+            Some(value) => said(&format!("OKAY{value}")),
+            None => said("FAILunknown variable"),
+        });
+    };
+    for name in crate::fastboot::IDENTITY_VARIABLES {
+        ask(name);
+    }
     for name in crate::fastboot::PLAN_VARIABLES {
         if listed.get(name).is_none() {
-            steps.push(Step::ExpectWrite(format!("getvar:{name}").into_bytes()));
-            steps.push(said("FAILunknown variable"));
+            ask(name);
         }
     }
     steps
