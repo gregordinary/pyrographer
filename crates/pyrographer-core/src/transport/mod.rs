@@ -781,9 +781,24 @@ pub mod testing {
     ///
     /// It asserts the exact bytes of every CBW, so a test written against it pins
     /// the wire format as well as the control flow.
+    ///
+    /// **A script has to be played to its end.** Dropping one with steps left panics,
+    /// so a test whose code stopped early, or sent nothing at all, fails whether or
+    /// not it calls [`assert_drained`](Self::assert_drained). A test of code that is
+    /// meant to stop early says so with [`may_stop_early`](Self::may_stop_early).
     pub struct ScriptedTransport {
         steps: VecDeque<Step>,
         control_deadlines: Vec<Duration>,
+        may_stop_early: bool,
+    }
+
+    impl Drop for ScriptedTransport {
+        fn drop(&mut self) {
+            // A test already failing says why itself, and a second panic aborts.
+            if !self.may_stop_early && !std::thread::panicking() {
+                self.assert_drained();
+            }
+        }
     }
 
     impl ScriptedTransport {
@@ -792,7 +807,15 @@ pub mod testing {
             Self {
                 steps: steps.into(),
                 control_deadlines: Vec::new(),
+                may_stop_early: false,
             }
+        }
+
+        /// Let this script be dropped with steps left, for a test of code that stops
+        /// partway through what a device would go on to say.
+        pub fn may_stop_early(mut self) -> Self {
+            self.may_stop_early = true;
+            self
         }
 
         /// The deadline each control transfer was given, in the order they were
@@ -1024,9 +1047,22 @@ pub mod testing {
     ///
     /// It can also drive a [`FarEnd`] in place of a script. A far end answers what
     /// it is sent, where a script of every byte would be too long to write.
+    ///
+    /// A script has to be played to its end, as [`ScriptedTransport`]'s does. One
+    /// dropped with steps left panics, unless it
+    /// [`may_stop_early`](Self::may_stop_early).
     pub struct ScriptedSerial {
         steps: VecDeque<SerialStep>,
         far_end: Option<Box<dyn FarEnd>>,
+        may_stop_early: bool,
+    }
+
+    impl Drop for ScriptedSerial {
+        fn drop(&mut self) {
+            if !self.may_stop_early && !std::thread::panicking() {
+                self.assert_drained();
+            }
+        }
     }
 
     /// A far end that answers what it is sent, in place of a script.
@@ -1066,7 +1102,15 @@ pub mod testing {
             Self {
                 steps: steps.into(),
                 far_end: None,
+                may_stop_early: false,
             }
+        }
+
+        /// Let this script be dropped with steps left. It is for a test of code that
+        /// stops before the far end has said everything.
+        pub fn may_stop_early(mut self) -> Self {
+            self.may_stop_early = true;
+            self
         }
 
         /// Create a serial whose far end answers for itself.
@@ -1076,6 +1120,7 @@ pub mod testing {
             Self {
                 steps: VecDeque::new(),
                 far_end: Some(Box::new(far_end)),
+                may_stop_early: false,
             }
         }
 
@@ -1298,6 +1343,21 @@ pub mod testing {
     struct NetScript {
         steps: VecDeque<NetStep>,
         bound: usize,
+    }
+
+    impl Drop for NetScript {
+        /// The last of the network and its sockets is gone, so nothing can play the
+        /// rest.
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                assert!(
+                    self.steps.is_empty(),
+                    "{} scripted network steps were never reached: {:?}",
+                    self.steps.len(),
+                    self.steps
+                );
+            }
+        }
     }
 
     /// A network that answers for itself, in place of a script.

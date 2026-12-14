@@ -1717,7 +1717,7 @@ fn a_bootstrap_forgets_the_board_it_uploaded_to_and_leaves_any_other_alone() {
 /// agent back on a slot the bootstrap had emptied.
 #[test]
 fn no_job_starts_while_a_bootstrap_holds_the_flow() {
-    let mut session = a_session(scripted_info(1));
+    let mut session = a_session(Vec::new());
     let work = session
         .start_bootstrap(
             ScriptedTransport::new(Vec::new()),
@@ -1949,12 +1949,28 @@ fn a_carried_identity_with_no_gadget_is_dropped_in_time() {
         identity: CarriedIdentity::bind(&bootrom, identity).unwrap(),
         since: 0.0,
         gadget: None,
+        left: false,
     });
 
     session.devices_seen(Vec::new(), 30.0);
     assert!(session.carried.is_some(), "still waiting for the gadget");
     session.devices_seen(Vec::new(), crate::state::CARRY_WAIT_SECONDS + 1.0);
     assert!(session.carried.is_none(), "it never came");
+
+    // A boot ROM on the port again, after the first had left, is the board resetting
+    // or another board plugged in there. The identity is not known to be its own.
+    let identity = BootRomIdentity::from_cpu(CpuInfo::parse(b"T31V\0\0\0\0").unwrap());
+    session.carried = Some(crate::state::Carried {
+        identity: CarriedIdentity::bind(&bootrom, identity).unwrap(),
+        since: 0.0,
+        gadget: None,
+        left: false,
+    });
+    session.devices_seen(vec![bootrom.clone()], 1.0);
+    assert!(session.carried.is_some(), "the one that was bootstrapped");
+    session.devices_seen(Vec::new(), 2.0);
+    session.devices_seen(vec![bootrom], 3.0);
+    assert!(session.carried.is_none(), "another has come up since");
 }
 
 /// A loader with nothing to upload, for the second-start refusal in
@@ -2645,7 +2661,6 @@ fn a_boot_override_plans_confirms_and_sets_the_order_without_saving_it() {
             SerialStep::ExpectTx(b"\r".to_vec()),
             SerialStep::Rx(b"\r\nstarting USB...\r\n".to_vec()),
             // The drain that follows a `boot`, spent on a line that has gone quiet.
-            SerialStep::Timeout,
             SerialStep::Timeout,
             SerialStep::Timeout,
             SerialStep::Timeout,

@@ -491,7 +491,7 @@ mod tests {
             steps.extend([SerialStep::Timeout, SerialStep::Timeout]);
         }
         let wait = |total| {
-            let mut serial = ScriptedSerial::new(steps.clone());
+            let mut serial = ScriptedSerial::new(steps.clone()).may_stop_early();
             let mut console = Console::new();
             pollster::block_on(look_for_patiently(
                 &mut serial,
@@ -637,7 +637,8 @@ mod tests {
     /// run out its budget first.
     #[test]
     fn a_canceled_watch_stops_between_reads() {
-        let mut serial = ScriptedSerial::new(vec![SerialStep::Rx(b"booting\r\n".to_vec())]);
+        let mut serial =
+            ScriptedSerial::new(vec![SerialStep::Rx(b"booting\r\n".to_vec())]).may_stop_early();
         let cancel = Cancel::new();
         cancel.cancel();
         let result = pollster::block_on(watch(

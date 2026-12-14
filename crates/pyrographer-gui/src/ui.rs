@@ -12978,7 +12978,7 @@ mod tests {
         let mut app = an_app();
         app.session
             .start_console(
-                ScriptedSerial::new(vec![SerialStep::Rx(b"=> ".to_vec())]),
+                ScriptedSerial::new(vec![SerialStep::Rx(b"=> ".to_vec())]).may_stop_early(),
                 &crate::state::ConsoleLine {
                     port: "/dev/ttyUSB0".to_string(),
                     baud: 115_200,

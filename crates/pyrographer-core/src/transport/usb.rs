@@ -33,8 +33,8 @@ use std::time::Duration;
 
 use super::{Control, DfuOpen, Transport, needs_zero_length_packet};
 use crate::codec::dfu;
-use crate::codec::dfu_alt::{self, AltSetting};
-use crate::discovery::{DeviceInfo, InterfaceClass, Mode};
+use crate::codec::dfu_alt;
+use crate::discovery::{DeviceInfo, InterfaceClass, Mode, serves_boot_protocol};
 use crate::{Error, Result};
 
 /// How long a descriptor read made while opening a device can take: the seam's
@@ -55,7 +55,7 @@ fn control_type(request_type: u8) -> Result<ControlType> {
         0 => Ok(ControlType::Standard),
         1 => Ok(ControlType::Class),
         2 => Ok(ControlType::Vendor),
-        _ => Err(Error::Protocol(format!(
+        _ => Err(Error::InvalidRequest(format!(
             "bmRequestType {request_type:#04x} names a reserved request type"
         ))),
     }
@@ -70,7 +70,7 @@ fn recipient(request_type: u8) -> Result<Recipient> {
         1 => Ok(Recipient::Interface),
         2 => Ok(Recipient::Endpoint),
         3 => Ok(Recipient::Other),
-        _ => Err(Error::Protocol(format!(
+        _ => Err(Error::InvalidRequest(format!(
             "bmRequestType {request_type:#04x} names a reserved recipient"
         ))),
     }
@@ -127,10 +127,16 @@ impl UsbTransport {
             .active_configuration()
             .map_err(|e| Error::Transport(format!("cannot read the active configuration: {e}")))?;
 
-        let pair = bulk_interface(&config, None).ok_or_else(|| {
+        // The interface the boot protocol is on, and not the first with a bulk pair: a
+        // board running Linux can present others beside it, and claiming one detaches
+        // the driver using it.
+        let pair = bulk_interface(&config, |interface| {
+            serves_boot_protocol(info.vendor_id, interface)
+        })
+        .ok_or_else(|| {
             Error::Protocol(
-                "the device has no interface with a bulk IN and bulk OUT endpoint, so it does \
-                 not use a boot protocol pyrographer supports"
+                "the device has no boot-protocol interface with a bulk IN and bulk OUT \
+                 endpoint. It can be running an operating system rather than a boot mode"
                     .to_string(),
             )
         })?;
@@ -171,7 +177,7 @@ impl UsbTransport {
             .active_configuration()
             .map_err(|e| Error::Transport(format!("cannot read the active configuration: {e}")))?;
 
-        let pair = bulk_interface(&config, Some(wanted)).ok_or_else(|| {
+        let pair = bulk_interface(&config, |interface| interface == wanted).ok_or_else(|| {
             Error::Protocol(format!(
                 "the device has no {} interface with a bulk IN and bulk OUT endpoint",
                 info.mode.name()
@@ -220,6 +226,13 @@ impl UsbTransport {
             .map_err(|e| {
                 Error::Transport(format!("cannot open bulk OUT {:#04x}: {e}", pair.bulk_out))
             })?;
+        // Every read is rounded up to whole packets of this size.
+        if bulk_in.max_packet_size() == 0 {
+            return Err(Error::Protocol(format!(
+                "bulk IN {:#04x} declares a packet size of zero, so nothing can be read from it",
+                pair.bulk_in
+            )));
+        }
 
         Ok(Self {
             interface,
@@ -275,8 +288,9 @@ impl UsbTransport {
     /// The DFU interface is the one that declares the DFU class:
     /// application-specific `0xFE`, subclass `0x01`. Its functional descriptor gives
     /// the transfer size, and each alt-setting's interface string names a
-    /// partition. A partition whose name cannot be read is named by its index, so a
-    /// missing string descriptor costs a label and the open still succeeds.
+    /// partition. A string that cannot be read refuses the open, because only its name
+    /// tells a region from a command that erases the flash. [`dfu_alt::parse_alts`]
+    /// describes why.
     ///
     /// **\[UNVERIFIED\]** until an Ingenic DFU board is on the bench. Such a board
     /// settles what an Ingenic U-Boot's descriptors say: the class it declares, and
@@ -338,30 +352,21 @@ impl UsbTransport {
             .unwrap_or(nusb::descriptors::language_id::US_ENGLISH);
 
         // Each alt-setting of the DFU interface is a partition, named by its
-        // interface string. A string that will not read leaves the partition named
-        // by its index, so the board is still usable with a label missing.
-        let mut alts: Vec<AltSetting> = config
-            .interface_alt_settings()
-            .filter(|alt| alt.interface_number() == interface_number)
-            .map(|alt| {
-                let number = alt.alternate_setting();
-                let name = alt.string_index().and_then(|index| {
-                    device
-                        .get_string_descriptor(index, language, CONTROL_TIMEOUT)
-                        .wait()
-                        .ok()
-                });
-                name.as_deref()
-                    .and_then(|string| dfu_alt::parse_alt(number, string).ok())
-                    .unwrap_or_else(|| AltSetting {
-                        index: number,
-                        name: format!("alt{number}"),
-                        size: None,
-                    })
-            })
-            .collect();
-        // Table order is alt-setting order, however the descriptors were laid out.
-        alts.sort_by_key(|alt| alt.index);
+        // interface string.
+        let alts = dfu_alt::parse_alts(
+            config
+                .interface_alt_settings()
+                .filter(|alt| alt.interface_number() == interface_number)
+                .map(|alt| {
+                    let name = alt.string_index().and_then(|index| {
+                        device
+                            .get_string_descriptor(index, language, CONTROL_TIMEOUT)
+                            .wait()
+                            .ok()
+                    });
+                    (alt.alternate_setting(), name)
+                }),
+        )?;
 
         // Claim the DFU interface for endpoint-0 control. DFU rides no bulk pair, so
         // the pipes stay empty and the bulk methods refuse, as they do for maskrom.
@@ -435,21 +440,23 @@ struct BulkPair {
 }
 
 /// Find the interface alternate setting that carries a bulk pipe pair, on an
-/// interface of the `wanted` class triple when one is named.
+/// interface whose class triple is `wanted`.
 ///
 /// Rockchip's loader declares its pair on interface 0, alternate setting 0.
 /// Reading the pair from the descriptors rather than hard-coding it lets the same
 /// transport serve the other vendors. That includes a vendor that declares its
 /// pair on a non-zero alternate setting, which the caller then selects. A phone
-/// declares more than one pair, and `wanted` names the one to claim.
+/// declares more than one pair, and `wanted` picks the one to claim.
 fn bulk_interface(
     config: &nusb::descriptors::ConfigurationDescriptor,
-    wanted: Option<InterfaceClass>,
+    wanted: impl Fn(InterfaceClass) -> bool,
 ) -> Option<BulkPair> {
     for alt in config.interface_alt_settings() {
-        if let Some(wanted) = wanted
-            && InterfaceClass::new(alt.class(), alt.subclass(), alt.protocol()) != wanted
-        {
+        if !wanted(InterfaceClass::new(
+            alt.class(),
+            alt.subclass(),
+            alt.protocol(),
+        )) {
             continue;
         }
         let mut bulk_in = None;
@@ -698,8 +705,8 @@ mod tests {
         // Type bits 0b11 and recipients above 3 are reserved: nusb has no
         // encoding for them, and picking a neighboring one would put a
         // different request on the wire than the caller asked for.
-        assert!(matches!(control_type(0x60), Err(Error::Protocol(_))));
-        assert!(matches!(recipient(0x04), Err(Error::Protocol(_))));
+        assert!(matches!(control_type(0x60), Err(Error::InvalidRequest(_))));
+        assert!(matches!(recipient(0x04), Err(Error::InvalidRequest(_))));
     }
 
     /// The open paths take nusb's blocking syscalls with `wait`, because there
@@ -834,7 +841,7 @@ mod tests {
             nusb::descriptors::ConfigurationDescriptor::new(&bytes).expect("a valid descriptor");
 
         assert_eq!(
-            bulk_interface(&descriptor, None),
+            bulk_interface(&descriptor, |_| true),
             Some(BulkPair {
                 interface: 0,
                 alt_setting: 0,
@@ -858,7 +865,7 @@ mod tests {
             nusb::descriptors::ConfigurationDescriptor::new(&bytes).expect("a valid descriptor");
 
         assert_eq!(
-            bulk_interface(&descriptor, None),
+            bulk_interface(&descriptor, |_| true),
             Some(BulkPair {
                 interface: 0,
                 alt_setting: 1,
@@ -875,7 +882,7 @@ mod tests {
         let descriptor =
             nusb::descriptors::ConfigurationDescriptor::new(&bytes).expect("a valid descriptor");
 
-        assert_eq!(bulk_interface(&descriptor, None), None);
+        assert_eq!(bulk_interface(&descriptor, |_| true), None);
     }
 
     /// A running phone presents MTP first, with a bulk pair of its own, and ADB
@@ -897,12 +904,13 @@ mod tests {
             nusb::descriptors::ConfigurationDescriptor::new(&bytes).expect("a valid descriptor");
 
         assert_eq!(
-            bulk_interface(&descriptor, None).map(|pair| pair.interface),
+            bulk_interface(&descriptor, |_| true).map(|pair| pair.interface),
             Some(0),
             "unnamed, the first pair is MTP's"
         );
         assert_eq!(
-            bulk_interface(&descriptor, Some(crate::discovery::ADB_INTERFACE)),
+            bulk_interface(&descriptor, |interface| interface
+                == crate::discovery::ADB_INTERFACE),
             Some(BulkPair {
                 interface: 1,
                 alt_setting: 0,
@@ -911,7 +919,8 @@ mod tests {
             })
         );
         assert_eq!(
-            bulk_interface(&descriptor, Some(crate::discovery::FASTBOOT_INTERFACE)),
+            bulk_interface(&descriptor, |interface| interface
+                == crate::discovery::FASTBOOT_INTERFACE),
             None,
             "a phone in ADB presents no fastboot interface"
         );

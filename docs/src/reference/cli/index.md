@@ -28,6 +28,10 @@ each phone maker uses its own. Its mode reads `fastboot` or `ADB`, whatever vend
 That includes a Rockchip device booted into Android. Neither mode reads flash back, so the block
 verbs refuse an Android device.
 
+A Rockchip or Ingenic board running Linux can present a network port, a serial port, a camera or a
+keyboard over USB. It keeps its maker's vendor ID as it does. It is in no boot mode, so it is not
+listed.
+
 The mode column is a claim, read from the low bit of `bcdUSB` and the serial string. An odd
 flag means a loader, and pyrographer trusts it. An even flag means either the BootROM or a loader
 that does not set the flag. The RK3576 SPL loader and the RK3588 usbplug loader both leave it

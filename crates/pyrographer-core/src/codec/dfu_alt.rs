@@ -163,6 +163,35 @@ impl AltSetting {
     }
 }
 
+/// Parse a board's alt-settings from the strings an open read for them, in
+/// alt-setting order.
+///
+/// `named` is each alternate-setting number with the string read for it, or `None`
+/// where none could be read. Both transports build their lists through this.
+///
+/// **An alt-setting with no readable name refuses the whole list.** A loader's
+/// `erase` alt-setting wipes the boot flash when it is written to, and only its name
+/// says which one it is. Called `alt3` and listed as a region, it would be offered
+/// for a dump or a write. A string read that fails once is usually read by the next
+/// open.
+pub fn parse_alts(
+    named: impl IntoIterator<Item = (u8, Option<String>)>,
+) -> Result<Vec<AltSetting>> {
+    let mut alts = named
+        .into_iter()
+        .map(|(index, name)| match name {
+            Some(name) => parse_alt(index, &name),
+            None => Err(Error::Protocol(format!(
+                "the name of DFU alt-setting {index} could not be read. A loader names the one \
+                 that erases the flash `erase`, so pyrographer does not guess which one it is. \
+                 Open the board again"
+            ))),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    alts.sort_by_key(|alt| alt.index);
+    Ok(alts)
+}
+
 /// Parse one alt-setting's interface string into an [`AltSetting`].
 ///
 /// `index` is the alternate-setting number, and `descriptor` the interface string
@@ -240,6 +269,22 @@ fn parse_byte_count(token: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The list comes back in alt-setting order, and one unreadable name refuses it.
+    #[test]
+    fn a_name_that_cannot_be_read_refuses_the_whole_list() {
+        let named = |name: &str| Some(name.to_string());
+        let alts = parse_alts([(1, named("erase")), (0, named("flash"))]).expect("both read");
+        assert_eq!((alts[0].index, alts[0].name.as_str()), (0, "flash"));
+        assert!(alts[1].is_command());
+
+        let error = parse_alts([(0, named("flash")), (1, None)]).expect_err("which is erase?");
+        assert!(error.to_string().contains("alt-setting 1"), "{error}");
+        assert!(
+            parse_alts([(0, named("  "))]).is_err(),
+            "a blank name names nothing"
+        );
+    }
 
     /// The common case: an alt-setting names its partition and nothing more, so it
     /// is names-only and its extent is unknown until a board is read.

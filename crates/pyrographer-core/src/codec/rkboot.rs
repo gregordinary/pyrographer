@@ -22,7 +22,7 @@
 //! (rkdeveloptool `RKBoot.cpp`, `RKComm.cpp`). The tests pin both against the real
 //! reference loader and against constructed fixtures.
 
-use crate::codec::crc::crc16_ccitt_false;
+use crate::codec::crc::{crc16_ccitt_false, crc32_rockchip};
 use crate::{Error, Result};
 
 /// The container tag on current loaders: `"LDR "`, little-endian.
@@ -65,6 +65,8 @@ const OFF_SIGN_FLAG: usize = 43;
 const OFF_RC4_FLAG: usize = 44;
 /// The smallest header that carries every descriptor field above.
 const HEADER_MIN: usize = OFF_RC4_FLAG + 1;
+/// The CRC-32 over the container that its last bytes hold.
+const TRAILER_LEN: usize = 4;
 
 // Entry field offsets, relative to the start of one 57-byte entry.
 const E_NAME: usize = 5;
@@ -227,9 +229,15 @@ impl LoaderImage {
 /// location of the sections. Each section's data is copied from the range its
 /// entry points at.
 ///
-/// A file that is not an RKBOOT container, or whose descriptors point past its own
-/// end, returns [`Error::InvalidRequest`]. The file is not a loader, and only the
-/// person who supplied it can fix that.
+/// The container's last four bytes are a CRC-32 over everything before them, in
+/// Rockchip's own variant ([`crc32_rockchip`]). It is checked, because a section
+/// uploaded to a maskrom board gets a fresh CRC-16 over whatever it holds. Nothing
+/// after this point can tell a damaged one. Rockchip's own tool makes the same check
+/// **\[DOC\]**. It holds over rkbin's RK3576 loader and FriendlyELEC's RK3588 one.
+///
+/// A file that is not an RKBOOT container, whose descriptors point past its own end,
+/// or whose CRC does not hold, returns [`Error::InvalidRequest`]. The file is not an
+/// intact loader, and only the person who supplied it can fix that.
 pub fn parse(bytes: &[u8]) -> Result<LoaderImage> {
     let tag = le_u32(bytes, OFF_TAG)?;
     if tag != TAG_LDR && tag != TAG_BOOT {
@@ -266,6 +274,19 @@ pub fn parse(bytes: &[u8]) -> Result<LoaderImage> {
         OFF_STAGE_ENTRY_SIZE,
         "flash-stage",
     )?;
+    // Checked after the tables, so a file cut short is told what it is missing
+    // rather than that its checksum fails.
+    let (body, trailer) = bytes.split_at(bytes.len() - TRAILER_LEN);
+    let computed = crc32_rockchip(body);
+    let stored = le_u32(trailer, 0)?;
+    if computed != stored {
+        return Err(malformed(format!(
+            "the container's checksum does not hold: its {} bytes give {computed:#010x}, and its \
+             last four bytes record {stored:#010x}. The file is damaged, or has bytes after its \
+             end",
+            body.len()
+        )));
+    }
     let rc4_disabled = bytes[OFF_RC4_FLAG] != 0;
     let sign_flag = Some(bytes[OFF_SIGN_FLAG]);
     // Infallible: `HEADER_MIN` is past the end of this field, and the length
@@ -529,7 +550,39 @@ mod tests {
                 .copy_from_slice(&delay.to_le_bytes());
             buf[blob_at[i]..blob_at[i] + data.len()].copy_from_slice(data);
         }
-        buf
+        sealed(buf)
+    }
+
+    /// `container` with its checksum on the end.
+    fn sealed(mut container: Vec<u8>) -> Vec<u8> {
+        let crc = crc32_rockchip(&container);
+        container.extend_from_slice(&crc.to_le_bytes());
+        container
+    }
+
+    /// [`sealed`], over a container that already carries a checksum.
+    fn resealed(mut container: Vec<u8>) -> Vec<u8> {
+        container.truncate(container.len() - TRAILER_LEN);
+        sealed(container)
+    }
+
+    /// A bit flipped anywhere in the container is caught before any of it is
+    /// uploaded. The upload gives each section a fresh checksum over whatever it
+    /// holds, so nothing after this can.
+    #[test]
+    fn a_damaged_container_is_refused() {
+        let intact = build(TAG_LDR, &[("UsbHead", &[1, 2, 3], 0)], &[("L", &[4], 0)], 1);
+        assert!(parse(&intact).is_ok());
+
+        let mut damaged = intact.clone();
+        let in_a_stage = damaged.len() - TRAILER_LEN - 1;
+        damaged[in_a_stage] ^= 0x01;
+        let why = parse(&damaged).expect_err("one bit").to_string();
+        assert!(why.contains("checksum does not hold"), "{why}");
+
+        let mut padded = intact;
+        padded.extend([0u8; 16]);
+        assert!(parse(&padded).is_err(), "bytes after the end");
     }
 
     /// The third table comes back as the flash stages, in table order and as
@@ -561,6 +614,7 @@ mod tests {
     fn an_empty_stage_table_is_empty() {
         let mut bytes = build(TAG_LDR, &[("UsbHead", &[1], 0)], &[], 0);
         bytes[OFF_STAGE_ENTRY_SIZE] = 0;
+        let bytes = resealed(bytes);
         assert!(parse(&bytes).expect("parses").flash_stages.is_empty());
         assert!(LoaderImage::from_raw(None, None).flash_stages.is_empty());
     }
@@ -600,6 +654,7 @@ mod tests {
     fn the_signature_flag_is_read_and_described() {
         let mut bytes = build(TAG_LDR, &[("UsbHead", &[1], 0)], &[], 1);
         bytes[OFF_SIGN_FLAG] = SIGNED;
+        let bytes = resealed(bytes);
         assert_eq!(parse(&bytes).expect("parses").sign_flag, Some(b'S'));
 
         assert_eq!(
@@ -750,7 +805,7 @@ mod tests {
     fn an_unrecognizable_chip_field_is_carried_rather_than_judged() {
         let mut bytes = build(TAG_LDR, &[("UsbHead", &[1], 0)], &[("L", &[2], 0)], 1);
         bytes[OFF_CHIP..OFF_CHIP + CHIP_LEN].copy_from_slice(&[0x50, 0x00, 0x00, 0x00]);
-        let loader = parse(&bytes).expect("a strange chip field is not a malformed file");
+        let loader = parse(&resealed(bytes)).expect("a strange chip field is not a malformed file");
         assert_eq!(loader.chip, Some([0x50, 0x00, 0x00, 0x00]));
     }
 

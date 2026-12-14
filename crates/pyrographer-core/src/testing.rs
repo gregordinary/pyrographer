@@ -1020,6 +1020,8 @@ pub fn loader_container() -> Vec<u8> {
         file[entry + 49..entry + 53].copy_from_slice(&(data.len() as u32).to_le_bytes());
         file.extend_from_slice(data);
     }
+    let crc = crate::codec::crc::crc32_rockchip(&file);
+    file.extend_from_slice(&crc.to_le_bytes());
     file
 }
 

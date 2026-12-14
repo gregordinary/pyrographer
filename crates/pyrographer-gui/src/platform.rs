@@ -429,7 +429,12 @@ mod native {
         CarriedIdentity::bind(board, identity)
     }
 
-    /// Whether `board` is the DFU gadget a carried identity is bound for.
+    /// Whether `device` is an Ingenic boot ROM on the port an identity is bound to.
+    pub fn carried_port_again(carried: &CarriedIdentity, device: &DeviceInfo) -> bool {
+        carried.on_its_port_again(device)
+    }
+
+    /// Whether `board` is an Ingenic DFU gadget on the port an identity is bound to.
     pub fn carried_fits(carried: &CarriedIdentity, board: &Handle) -> bool {
         carried.fits(board)
     }
@@ -1098,9 +1103,9 @@ pub mod blocks {
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     PickedCapture, PickedImage, PickedLoader, PickedSink, ask_for_backup, ask_for_blob,
-    ask_for_capture, ask_for_image, ask_for_loader, ask_for_sink, carried_fits, carry, clock,
-    handle_of, list, open, open_android, open_backup, open_bootrom, open_capture, open_maskrom,
-    open_serial_at, port_name, reopen_serial, same_board, serial_ports,
+    ask_for_capture, ask_for_image, ask_for_loader, ask_for_sink, carried_fits, carried_port_again,
+    carry, clock, handle_of, list, open, open_android, open_backup, open_bootrom, open_capture,
+    open_maskrom, open_serial_at, port_name, reopen_serial, same_board, serial_ports,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -1431,8 +1436,13 @@ mod web {
         None
     }
 
-    /// Whether `board` is the DFU gadget a carried identity is bound for. In a tab
-    /// nothing is carried, so nothing fits.
+    /// Whether `device` is an Ingenic boot ROM on the port an identity is bound to. In
+    /// a tab nothing is carried, so nothing is.
+    pub fn carried_port_again(_carried: &CarriedIdentity, _device: &DeviceInfo) -> bool {
+        false
+    }
+
+    /// No identity is carried in a tab, so none fits.
     pub fn carried_fits(_carried: &CarriedIdentity, _board: &Handle) -> bool {
         false
     }
@@ -1794,8 +1804,9 @@ mod web {
 pub use web::{
     PickedCapture, PickedImage, PickedLoader, PickedSink, ask_before_leaving, ask_for_backup,
     ask_for_blob, ask_for_board, ask_for_capture, ask_for_image, ask_for_loader, ask_for_port,
-    ask_for_sink, carried_fits, carry, clock, handle_of, list_permitted, open, open_android,
-    open_bootrom, open_maskrom, open_serial_at, port_name, reopen_serial, same_board, same_port,
+    ask_for_sink, carried_fits, carried_port_again, carry, clock, handle_of, list_permitted, open,
+    open_android, open_bootrom, open_maskrom, open_serial_at, port_name, reopen_serial, same_board,
+    same_port,
 };
 
 #[cfg(test)]

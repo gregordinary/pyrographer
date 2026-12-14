@@ -128,6 +128,53 @@ pub enum Vendor {
     Android,
 }
 
+/// The interface a rockusb device presents: vendor-specific, with mass storage's
+/// SCSI subclass and a protocol of its own.
+///
+/// U-Boot's rockusb gadget declares it **\[DOC\]**. The RK3576's BootROM and rkbin's
+/// SPL loader present it, verified on hardware, and so does an RK3588's BootROM
+/// **\[COMMUNITY\]**. It is the interface both transports claim on a Rockchip
+/// device, because it is the one a command block is for.
+pub const ROCKUSB_INTERFACE: InterfaceClass = InterfaceClass::new(CLASS_VENDOR, 0x06, 0x05);
+
+/// The vendor-specific interface class, which every boot protocol here uses.
+const CLASS_VENDOR: u8 = 0xff;
+
+/// Whether an interface is one this vendor's boot protocol can be served on, for an
+/// open to claim.
+///
+/// A Rockchip device has to present [`ROCKUSB_INTERFACE`]. What an Ingenic boot ROM
+/// declares beyond the vendor-specific class is **\[UNVERIFIED\]**, so that class is
+/// all that is asked of one.
+pub(crate) fn serves_boot_protocol(vendor_id: u16, interface: InterfaceClass) -> bool {
+    match Vendor::from_vid(vendor_id) {
+        Some(Vendor::Rockchip) => interface == ROCKUSB_INTERFACE,
+        _ => interface.class == CLASS_VENDOR,
+    }
+}
+
+/// Whether the interfaces are those of a running operating system's USB gadget, and
+/// none is vendor-specific.
+///
+/// A Rockchip or Ingenic board running Linux keeps its maker's vendor ID when it
+/// presents a network port, a serial port, a camera or a keyboard. Its parity bit and
+/// its serial string then say nothing about a boot mode. A command block sent to it
+/// would land in that function's data.
+///
+/// A list that could not be read is not evidence of one. Windows reports no
+/// interfaces for some devices, and a browser can report none before an open.
+fn is_gadget_of_a_running_system(interfaces: &[InterfaceClass]) -> bool {
+    /// Audio, communications, human interface, still image, communications data,
+    /// video and wireless controller, from the USB-IF's class list. **\[DOC\]**
+    const FUNCTIONS: [u8; 7] = [0x01, 0x02, 0x03, 0x06, 0x0a, 0x0e, 0xe0];
+    interfaces
+        .iter()
+        .any(|interface| FUNCTIONS.contains(&interface.class))
+        && !interfaces
+            .iter()
+            .any(|interface| interface.class == CLASS_VENDOR)
+}
+
 impl Vendor {
     /// The vendor's name, for a message a person has to read.
     pub fn name(self) -> &'static str {
@@ -314,6 +361,9 @@ impl DeviceInfo {
 /// U-Boot fastboot gadget can be built with any vendor's ID. Read by its vendor ID,
 /// either one would be a maskrom or a loader by the parity of its `bcdUSB`. A
 /// rockusb command would then go to an ADB daemon.
+///
+/// A board running Linux as a network or serial gadget keeps its maker's vendor ID
+/// too. It is in no boot mode, so no backend claims it.
 pub fn classify(
     vendor_id: u16,
     product_id: u16,
@@ -324,10 +374,14 @@ pub fn classify(
     if let Some(mode) = classify_android(interfaces) {
         return Some((Vendor::Android, mode));
     }
+    let vendor = Vendor::from_vid(vendor_id)?;
+    if is_gadget_of_a_running_system(interfaces) {
+        return None;
+    }
     let mass_storage = interfaces
         .iter()
         .any(|interface| interface.class == CLASS_MASS_STORAGE);
-    match Vendor::from_vid(vendor_id)? {
+    match vendor {
         Vendor::Rockchip => Some((
             Vendor::Rockchip,
             classify_rockchip(bcd_usb, mass_storage, serial),
@@ -629,6 +683,56 @@ pub fn describe_webusb(device: &web_sys::UsbDevice) -> Result<DeviceInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A board running Linux as a USB gadget is in no boot mode, whatever vendor ID
+    /// and parity it kept. One that also presents a vendor-specific interface is
+    /// still listed, and the open decides whether it serves a boot protocol.
+    #[test]
+    fn a_running_systems_gadget_is_not_a_board_in_a_boot_mode() {
+        let rndis = InterfaceClass::new(0xe0, 0x01, 0x03);
+        let cdc_data = InterfaceClass::new(0x0a, 0x00, 0x00);
+        let acm = InterfaceClass::new(0x02, 0x02, 0x01);
+        let uvc = InterfaceClass::new(0x0e, 0x01, 0x00);
+        for gadget in [&[rndis, cdc_data][..], &[acm, cdc_data], &[uvc]] {
+            assert_eq!(
+                classify(ROCKCHIP_VID, 0x0001, 0x0200, Some("serial"), gadget),
+                None
+            );
+            assert_eq!(classify(INGENIC_VID, 0xc309, 0x0200, None, gadget), None);
+        }
+        assert_eq!(
+            classify(ROCKCHIP_VID, 0x350e, 0x0200, None, &[]),
+            Some((Vendor::Rockchip, Mode::Maskrom)),
+            "a list that could not be read is no evidence"
+        );
+        assert_eq!(
+            classify(
+                ROCKCHIP_VID,
+                0x350e,
+                0x0200,
+                None,
+                &[ROCKUSB_INTERFACE, acm]
+            ),
+            Some((Vendor::Rockchip, Mode::Maskrom))
+        );
+    }
+
+    /// The interface an open claims is rockusb's own on a Rockchip device, and any
+    /// vendor-specific one on an Ingenic boot ROM.
+    #[test]
+    fn an_open_claims_the_interface_the_boot_protocol_is_on() {
+        let mtp = InterfaceClass::new(0xff, 0xff, 0x00);
+        assert!(serves_boot_protocol(ROCKCHIP_VID, ROCKUSB_INTERFACE));
+        assert!(!serves_boot_protocol(ROCKCHIP_VID, mtp));
+        assert!(serves_boot_protocol(
+            INGENIC_VID,
+            InterfaceClass::new(0xff, 0, 0)
+        ));
+        assert!(!serves_boot_protocol(
+            INGENIC_VID,
+            InterfaceClass::new(0x02, 2, 1)
+        ));
+    }
 
     #[test]
     fn an_even_bcd_usb_is_maskrom_and_an_odd_one_is_loader() {

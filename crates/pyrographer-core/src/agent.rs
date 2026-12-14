@@ -259,12 +259,25 @@ const PAST_LAST_SECTOR: u64 = 1 << 32;
 /// [`verbs::flash`]: crate::verbs::flash
 const DOWNLOAD_BLOCK_POLLS: u32 = 1024;
 
+/// The longest the waits a device asks for after one block add up to, in
+/// milliseconds: five minutes.
+///
+/// `bwPollTimeout` is 24 bits, so one answer can ask the host to stay away for over
+/// four hours, and a count of polls alone bounds nothing. A loader that flushes an
+/// 8 MiB buffer to a slow NOR takes a minute or two. The device that asks for more
+/// than is left of this is given up on at once, without waiting it out.
+const DOWNLOAD_BLOCK_WAIT_MS: u64 = 5 * 60 * 1000;
+
 /// The budget of `GETSTATUS` polls for the commit at the end of a DFU download.
 ///
 /// The counterpart of [`DOWNLOAD_BLOCK_POLLS`] for the whole region. During
 /// manifestation the device erases and programs everything it has been holding.
 /// It is the longest wait of a write, so it gets the larger budget.
 const MANIFEST_POLLS: u32 = 4096;
+
+/// The counterpart of [`DOWNLOAD_BLOCK_WAIT_MS`] for the commit: fifteen minutes,
+/// for a device that erases and programs its whole region there.
+const MANIFEST_WAIT_MS: u64 = 15 * 60 * 1000;
 
 /// How long a DFU download request waits for the device to take it.
 ///
@@ -606,7 +619,7 @@ impl<T: Transport> RockusbAgent<T> {
             )));
         }
 
-        let csw = bot::parse_csw(&self.transport.read_bulk(bot::CSW_LEN).await?)?;
+        let csw = self.read_csw().await?;
         if csw.tag != tag {
             return Err(Error::Protocol(format!(
                 "a CSW tagged {:#x} answered the command tagged {tag:#x}. The device and the host \
@@ -656,6 +669,20 @@ impl<T: Transport> RockusbAgent<T> {
         }
     }
 
+    /// Read a command's CSW, asking once more where the device stalls the read.
+    ///
+    /// Bulk-only transport has the host clear the halt and read the status again
+    /// (BOT 1.0, figure 2). A device that ends a short data phase and then halts the
+    /// pipe, as Linux's mass-storage gadget can, stalls this read rather than the data
+    /// phase. The transport has cleared the halt, and a second stall is returned.
+    async fn read_csw(&mut self) -> Result<bot::Csw> {
+        let bytes = match self.transport.read_bulk(bot::CSW_LEN).await {
+            Err(Error::Stalled { .. }) => self.transport.read_bulk(bot::CSW_LEN).await?,
+            other => other?,
+        };
+        bot::parse_csw(&bytes)
+    }
+
     /// Read the status of a command whose data phase the device stalled.
     ///
     /// The transport has cleared the halt, and the device sends the command's CSW
@@ -667,7 +694,7 @@ impl<T: Transport> RockusbAgent<T> {
     /// phase error leaves the agent poisoned, as it does anywhere. Anything that is
     /// not this command's CSW leaves it poisoned too, as no CSW arriving does.
     async fn status_after_stall(&mut self, opcode: Opcode, tag: u32) -> Result<Vec<u8>> {
-        let csw = bot::parse_csw(&self.transport.read_bulk(bot::CSW_LEN).await?)?;
+        let csw = self.read_csw().await?;
         if csw.tag != tag {
             return Err(Error::Protocol(format!(
                 "after {} stalled its data phase, a CSW tagged {:#x} answered the command tagged \
@@ -716,7 +743,8 @@ impl<T: Transport> RockusbAgent<T> {
     ///   CSW. A BootROM's unserved bulk pair behaves this way.
     /// - `Err`: a status answering the probe came back, and it reported a failure
     ///   or carried a reply this agent refuses. A loader is running, and the error
-    ///   is the finding.
+    ///   is the finding. A device that left the bus, and an agent that was out of
+    ///   step before the probe, are errors too. Neither says which mode a board is in.
     ///
     /// The bcdUSB flag cannot tell a BootROM from every loader, so a front-end opens
     /// a maskrom-flagged board and asks this. Reporting a board that answered as
@@ -726,8 +754,11 @@ impl<T: Transport> RockusbAgent<T> {
         match self.test_unit_ready().await {
             Ok(()) => Ok(true),
             // A phase error is a status that answered, even though it leaves the
-            // agent out of step.
-            Err(error @ Error::CommandFailed { .. }) => Err(error),
+            // agent out of step. A lost device and an agent already out of step
+            // answered nothing about the board.
+            Err(
+                error @ (Error::CommandFailed { .. } | Error::Disconnected | Error::Desynchronized),
+            ) => Err(error),
             Err(_) if self.desynchronized => Ok(false),
             Err(error) => Err(error),
         }
@@ -1111,6 +1142,12 @@ struct WriteCursor {
     ///
     /// [`finish_write`]: DfuAgent::finish_write
     start_lba: u64,
+    /// Whether a block of the session failed.
+    ///
+    /// The session is still the device's to end, so the cursor stays until it is
+    /// abandoned. Where the block counter stands is no longer known, so nothing
+    /// continues or commits it.
+    failed: bool,
 }
 
 impl<T: Transport> DfuAgent<T> {
@@ -1277,24 +1314,68 @@ impl<T: Transport> DfuAgent<T> {
         }
     }
 
+    /// Wait out the time a busy device asked for, out of `left`, the milliseconds
+    /// its waits can still add up to.
+    ///
+    /// A device that asks for more than is left is refused before the wait, and the
+    /// agent stays synchronized, because the device answered.
+    async fn wait_out(&mut self, status: &GetStatus, left: &mut u64) -> Result<()> {
+        let asked = u64::from(status.poll_timeout_ms);
+        if asked > *left {
+            self.desynchronized = false;
+            return Err(Error::Protocol(format!(
+                "the device is in {} and asked for another {:.0} s, past the longest pyrographer \
+                 waits for it",
+                status.state.name(),
+                asked as f64 / 1000.0
+            )));
+        }
+        *left -= asked;
+        crate::progress::settle(status.poll_timeout_ms).await;
+        Ok(())
+    }
+
     /// Bring the device to `dfuIDLE`, ready for a region's first block.
     ///
     /// A device mid-transfer is sent `DFU_ABORT`, and one in `dfuERROR` is sent
-    /// `DFU_CLRSTATUS`, up to [`IDLE_TRIES`] times. A device that answers every time
-    /// and never reaches `dfuIDLE` is reported, and stays synchronized, because it
-    /// answered. A transport failure finishes the agent.
+    /// `DFU_CLRSTATUS`, up to [`IDLE_TRIES`] times. Each is checked by asking for the
+    /// status again. DFU 1.1 takes `DFU_ABORT` only in the idle and sync states
+    /// (section 6.1.2) **\[DOC\]**, so a device still busy with a block is waited for
+    /// instead. One waiting for a USB reset, or running its application, is reported,
+    /// because no request brings either back.
+    ///
+    /// A device that answers every time and never reaches `dfuIDLE` is reported, and
+    /// stays synchronized, because it answered. A transport failure finishes the
+    /// agent.
     async fn make_idle(&mut self) -> Result<()> {
         if self.desynchronized {
             return Err(Error::Desynchronized);
         }
         self.desynchronized = true;
-        for _ in 0..IDLE_TRIES {
+        let mut tries = 0;
+        let mut busy_polls = 0;
+        let mut left = DOWNLOAD_BLOCK_WAIT_MS;
+        loop {
             let status = self.read_status().await?;
             match status.state {
                 State::DfuIdle => {
                     self.desynchronized = false;
                     return Ok(());
                 }
+                State::DownloadBusy | State::Manifest if busy_polls < DOWNLOAD_BLOCK_POLLS => {
+                    busy_polls += 1;
+                    self.wait_out(&status, &mut left).await?;
+                    continue;
+                }
+                State::ManifestWaitReset | State::AppIdle | State::AppDetach => {
+                    self.desynchronized = false;
+                    return Err(Error::Protocol(format!(
+                        "the DFU device is in {}, which only a USB reset leaves. Power-cycle the \
+                         board, or replug it",
+                        status.state.name()
+                    )));
+                }
+                _ if tries == IDLE_TRIES => break,
                 State::DfuError => {
                     self.send(dfu::clear_status(self.interface), &[]).await?;
                 }
@@ -1302,6 +1383,7 @@ impl<T: Transport> DfuAgent<T> {
                     self.send(dfu::abort(self.interface), &[]).await?;
                 }
             }
+            tries += 1;
         }
         self.desynchronized = false;
         Err(Error::Protocol(format!(
@@ -1310,10 +1392,17 @@ impl<T: Transport> DfuAgent<T> {
     }
 
     /// Select a region and bring the device to `dfuIDLE` before its first block.
+    ///
+    /// It ends whatever transfer the device was in, so both cursors go with it. A
+    /// cursor left from the other direction would let its next window continue a
+    /// sequence the device has dropped.
     async fn start_region(&mut self, alt: u8) -> Result<()> {
+        self.read_cursor = None;
+        self.write_cursor = None;
         self.select_alt(alt).await?;
         self.make_idle().await
     }
+
     /// Read the device's DFU status once.
     ///
     /// The write and read primitives poll status on their own, so this is a
@@ -1378,6 +1467,7 @@ impl<T: Transport> DfuAgent<T> {
         )
         .await?;
 
+        let mut left = DOWNLOAD_BLOCK_WAIT_MS;
         for _ in 0..DOWNLOAD_BLOCK_POLLS {
             let status = self.poll_status(LOST_POLLS_PER_BLOCK).await?;
             if status.status.is_error() {
@@ -1394,7 +1484,7 @@ impl<T: Transport> DfuAgent<T> {
                 // Still writing the last block: wait out the device's own timeout,
                 // then ask again.
                 State::DownloadBusy | State::DownloadSync => {
-                    crate::progress::settle(status.poll_timeout_ms).await;
+                    self.wait_out(&status, &mut left).await?;
                 }
                 // Ready for the next block.
                 State::DownloadIdle => {
@@ -1446,6 +1536,7 @@ impl<T: Transport> DfuAgent<T> {
         )
         .await?;
 
+        let mut left = MANIFEST_WAIT_MS;
         for _ in 0..MANIFEST_POLLS {
             let status = self.poll_status(LOST_POLLS_PER_COMMIT).await?;
             if status.status.is_error() {
@@ -1457,7 +1548,7 @@ impl<T: Transport> DfuAgent<T> {
             }
             match status.state {
                 State::ManifestSync | State::Manifest => {
-                    crate::progress::settle(status.poll_timeout_ms).await;
+                    self.wait_out(&status, &mut left).await?;
                 }
                 State::ManifestWaitReset | State::DfuIdle => {
                     self.desynchronized = false;
@@ -1620,6 +1711,19 @@ impl<T: Transport> DfuAgent<T> {
         let (alt_wide, offset_sectors) = dfu_alt::split_lba(lba);
         let alt = self.region(lba, alt_wide)?;
 
+        // A region's start drops whatever transfer the device is in. Blocks of a
+        // download nobody committed would go with it, unsaid.
+        if let Some(open) = &self.write_cursor
+            && !open.failed
+        {
+            return Err(Error::InvalidRequest(format!(
+                "a DFU download is still open on alt-setting {}, and the device serves no read \
+                 until it ends. Commit it with `finish_write`, or abandon it with \
+                 `abandon_download`, before reading",
+                open.alt
+            )));
+        }
+
         if offset_sectors == 0 {
             // The start of a region: select it, bring the device to `dfuIDLE`, and
             // begin the block counter at zero.
@@ -1702,7 +1806,7 @@ impl<T: Transport> DfuAgent<T> {
             return Err(Error::Desynchronized);
         }
         if !self.functional.can_download() {
-            return Err(Error::NotImplemented(
+            return Err(Error::Unsupported(
                 "the DFU interface does not advertise DNLOAD, so this device does not accept a \
                  write at all",
             ));
@@ -1751,9 +1855,10 @@ impl<T: Transport> DfuAgent<T> {
                 next_block: 0,
                 next_lba: lba,
                 start_lba: lba,
+                failed: false,
             });
         } else {
-            let continues = matches!(&self.write_cursor, Some(cursor) if cursor.alt == alt && cursor.next_lba == lba);
+            let continues = matches!(&self.write_cursor, Some(cursor) if cursor.alt == alt && cursor.next_lba == lba && !cursor.failed);
             if !continues {
                 return Err(Error::InvalidRequest(format!(
                     "a DFU write starting inside alt-setting {alt} (LBA {lba}) does not continue \
@@ -1766,13 +1871,19 @@ impl<T: Transport> DfuAgent<T> {
         let mut sent = 0;
         while sent < data.len() {
             let block = &data[sent..sent + block_bytes];
-            // A failed block leaves the cursor dropped: the session is in an unknown
-            // place and the next write must start a region over rather than continue
-            // from a counter nobody can trust.
-            if offset_sectors == 0 && cursor.next_lba == lba {
-                self.download_first_block(block).await?;
+            let sent_block = if offset_sectors == 0 && cursor.next_lba == lba {
+                self.download_first_block(block).await
             } else {
-                self.download_block(cursor.next_block, block).await?;
+                self.download_block(cursor.next_block, block).await
+            };
+            // A failed block leaves the session open on the device, in `dfuERROR` or
+            // out of reach. The cursor goes back marked, so the caller's unwind sees a
+            // session to abandon, and no later write continues from a counter nobody
+            // can trust.
+            if let Err(error) = sent_block {
+                cursor.failed = true;
+                self.write_cursor = Some(cursor);
+                return Err(error);
             }
             cursor.next_block = cursor.next_block.wrapping_add(1);
             cursor.next_lba += 1;
@@ -1797,6 +1908,13 @@ impl<T: Transport> DfuAgent<T> {
         let Some(cursor) = self.write_cursor.as_ref() else {
             return Ok(None);
         };
+        if cursor.failed {
+            return Err(Error::InvalidRequest(
+                "a block of the open DFU download failed, so the region is incomplete and is not \
+                 committed. Abandon it with `abandon_download`, and write the region again"
+                    .to_string(),
+            ));
+        }
         let start_lba = cursor.start_lba;
         let sectors = cursor.next_lba - cursor.start_lba;
         let next_block = cursor.next_block;
@@ -1814,9 +1932,10 @@ impl<T: Transport> DfuAgent<T> {
 
     /// Abandon an open download without committing it.
     ///
-    /// `DFU_ABORT` is the protocol's own way to end a session without finishing it.
-    /// The device drops what it is holding and returns to `dfuIDLE`. The next write
-    /// begins at a region's start with a fresh block counter. A write that failed
+    /// The device is brought back to `dfuIDLE`. A session still open is ended with `DFU_ABORT`, the protocol's own way to
+    /// end one without finishing it. A device that reported an error is in `dfuERROR`,
+    /// where it takes `DFU_CLRSTATUS` and stalls an abort. The next write begins at a
+    /// region's start with a fresh block counter. A write that failed
     /// partway calls this, so the agent it failed on is usable again. Without it the
     /// session stays open, and a later write to another region is refused until the
     /// device is reopened.
@@ -1833,20 +1952,15 @@ impl<T: Transport> DfuAgent<T> {
         if self.write_cursor.take().is_none() {
             return Ok(());
         }
-        if self.desynchronized {
-            return Err(Error::Desynchronized);
-        }
-        self.desynchronized = true;
-        self.send(dfu::abort(self.interface), &[]).await?;
-        self.desynchronized = false;
-        Ok(())
+        self.make_idle().await
     }
 
     /// Whether a download is open and uncommitted.
     ///
     /// The caller uses this to tell a write that ended from one that stopped
     /// partway. An open session means the device was sent blocks it has not been
-    /// told to commit.
+    /// told to commit. A block the device refused leaves it open, until
+    /// [`abandon_download`](Self::abandon_download) or a region's start ends it.
     pub fn has_open_download(&self) -> bool {
         self.write_cursor.is_some()
     }
@@ -2088,18 +2202,18 @@ impl<T: Transport> FlashAgent<T> {
     /// [`storage_medium`](Self::storage_medium), as
     /// [`verbs::switch_storage`](crate::verbs::switch_storage) does. A DFU board's
     /// regions are named by its own U-Boot, and a block device is the medium, so
-    /// both refuse with [`Error::NotImplemented`].
+    /// both refuse with [`Error::Unsupported`].
     pub async fn switch_storage(&mut self, medium: rockusb::StorageMedium) -> Result<()> {
         match self {
             FlashAgent::Rockusb(agent) => agent.switch_storage(medium).await,
-            FlashAgent::Dfu(_) => Err(Error::NotImplemented(
+            FlashAgent::Dfu(_) => Err(Error::Unsupported(
                 "a DFU board has no storage medium to switch: its regions are its alt-settings, \
                  each named by the board's own U-Boot",
             )),
-            FlashAgent::Block(_) => Err(Error::NotImplemented(
+            FlashAgent::Block(_) => Err(Error::Unsupported(
                 "a block device has no storage medium to switch: the device is the medium",
             )),
-            FlashAgent::UBoot(_) => Err(Error::NotImplemented(
+            FlashAgent::UBoot(_) => Err(Error::Unsupported(
                 "the stock loader's flash command addresses one medium, and has none to switch",
             )),
         }
@@ -2174,7 +2288,7 @@ impl<T: Transport> FlashAgent<T> {
     ///
     /// It is the read-back of [`ReadBack::PerWindowOnBoard`]. Only a backend that
     /// answers so implements it, and every other one refuses with
-    /// [`Error::NotImplemented`]. The flash's bytes stay on the board, and only the
+    /// [`Error::Unsupported`]. The flash's bytes stay on the board, and only the
     /// verdict crosses the line.
     pub async fn compare_on_board(
         &mut self,
@@ -2183,7 +2297,7 @@ impl<T: Transport> FlashAgent<T> {
     ) -> Result<Option<Difference>> {
         match self {
             FlashAgent::UBoot(agent) => agent.compare_on_board(lba, expected).await,
-            _ => Err(Error::NotImplemented(
+            _ => Err(Error::Unsupported(
                 "this backend reads back to the host, and compares nothing on the device",
             )),
         }
@@ -2339,19 +2453,20 @@ impl<T: Transport> FlashAgent<T> {
 
     /// Erase `n` sectors starting at logical block address `lba`.
     ///
-    /// Every backend in the set refuses it with [`Error::NotImplemented`].
+    /// Every backend in the set refuses it: rockusb with [`Error::NotImplemented`],
+    /// and the rest with [`Error::Unsupported`], because none of them has an erase.
     pub async fn erase(&mut self, _lba: u64, _n: u64) -> Result<()> {
         match self {
             FlashAgent::Rockusb(_) => Err(Error::NotImplemented("rockusb erase")),
-            FlashAgent::Dfu(_) => Err(Error::NotImplemented(
+            FlashAgent::Dfu(_) => Err(Error::Unsupported(
                 "DFU has no whole-region erase that pyrographer drives. The device erases as \
                  needed during a download",
             )),
-            FlashAgent::Block(_) => Err(Error::NotImplemented(
+            FlashAgent::Block(_) => Err(Error::Unsupported(
                 "a block device has no erase to drive: the block layer presents storage that is \
                  always writable, and a write overwrites it directly",
             )),
-            FlashAgent::UBoot(_) => Err(Error::NotImplemented(
+            FlashAgent::UBoot(_) => Err(Error::Unsupported(
                 "the stock loader's flash erase runs only inside a write, just before the same \
                  block is programmed and read back",
             )),
@@ -2362,20 +2477,19 @@ impl<T: Transport> FlashAgent<T> {
     ///
     /// The mode is a rockusb notion, that protocol's `K_FW_RESET` subcode, and DFU
     /// has nothing to map it onto. A DFU board therefore refuses every mode with
-    /// [`Error::NotImplemented`], rather than silently doing the one thing it could.
+    /// [`Error::Unsupported`], rather than silently doing the one thing it could.
     /// A block device refuses too, because it has no session to end.
     pub async fn reset(&mut self, mode: ResetMode) -> Result<()> {
         match self {
             FlashAgent::Rockusb(agent) => agent.reset(mode).await,
-            FlashAgent::Dfu(_) => Err(Error::NotImplemented(
-                "DFU reset is not implemented. Power-cycle or detach a DFU board instead of \
-                 resetting it through pyrographer",
+            FlashAgent::Dfu(_) => Err(Error::Unsupported(
+                "a DFU board has no reset that pyrographer drives. Power-cycle it instead",
             )),
-            FlashAgent::Block(_) => Err(Error::NotImplemented(
+            FlashAgent::Block(_) => Err(Error::Unsupported(
                 "a block device has no reset: it is storage, not a board in a bootstrap mode, and \
                  there is no session to end",
             )),
-            FlashAgent::UBoot(_) => Err(Error::NotImplemented(
+            FlashAgent::UBoot(_) => Err(Error::Unsupported(
                 "pyrographer does not reset a board at its prompt. Power-cycle it, or type reset at \
                  a terminal",
             )),
@@ -3231,10 +3345,7 @@ mod tests {
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(vec![])));
         let caps = agent.caps();
 
-        let refused = matches!(
-            pollster::block_on(agent.erase(0, 1)),
-            Err(Error::NotImplemented(_))
-        );
+        let refused = pollster::block_on(agent.erase(0, 1)).is_err();
         assert_eq!(
             caps.can_erase, !refused,
             "caps.can_erase must say exactly what erase does"
@@ -3986,11 +4097,11 @@ mod tests {
         let mut agent = dfu_flash_agent(vec![alt(0, "boot", Some(64))], vec![]);
         assert!(matches!(
             pollster::block_on(agent.erase(0, 1)),
-            Err(Error::NotImplemented(_))
+            Err(Error::Unsupported(_))
         ));
         assert!(matches!(
             pollster::block_on(agent.reset(ResetMode::Reset)),
-            Err(Error::NotImplemented(_))
+            Err(Error::Unsupported(_))
         ));
     }
 
@@ -4007,7 +4118,7 @@ mod tests {
         );
         assert!(matches!(
             pollster::block_on(agent.write(0, &[0u8; DFU_XFER as usize])),
-            Err(Error::NotImplemented(_))
+            Err(Error::Unsupported(_))
         ));
     }
 
@@ -4106,8 +4217,9 @@ mod tests {
     /// The device answered the zero-length block with an error status. The
     /// conversation is intact, and the blocks it was sent were never committed.
     /// `has_open_download` reports exactly this state. Dropping the cursor first
-    /// would report a write that ended where one stopped partway. `DFU_ABORT` then
-    /// ends the session, and the write path's unwind sends it.
+    /// would report a write that ended where one stopped partway. The write path's
+    /// unwind then brings the device back. It is in `dfuERROR`, where it takes
+    /// `DFU_CLRSTATUS`, and where U-Boot stalls a `DFU_ABORT`.
     #[test]
     fn a_commit_that_fails_leaves_the_download_open_until_it_is_abandoned() {
         let block = vec![0x5a; DFU_XFER as usize];
@@ -4128,8 +4240,13 @@ mod tests {
                     dfu::get_status(DFU_IFACE),
                     dfu_status(dfu::Status::NotDone, State::DfuError),
                 ),
-                // The way out, and the only one the host has.
-                dfu_out(dfu::abort(DFU_IFACE), Vec::new()),
+                // The way out: the state, then the one request that leaves it.
+                dfu_in(
+                    dfu::get_status(DFU_IFACE),
+                    dfu_status(dfu::Status::NotDone, State::DfuError),
+                ),
+                dfu_out(dfu::clear_status(DFU_IFACE), Vec::new()),
+                idle(),
             ]),
             DFU_IFACE,
             crate::testing::dfu_capable(DFU_XFER),
@@ -4145,8 +4262,135 @@ mod tests {
             "the blocks were sent and never committed, so the session is still open"
         );
 
-        pollster::block_on(agent.abandon_download()).expect("DFU_ABORT abandons it");
+        pollster::block_on(agent.abandon_download()).expect("the device comes back to idle");
         assert!(!agent.has_open_download());
+        assert!(!agent.is_desynchronized());
+        agent.transport().assert_drained();
+    }
+
+    /// A block the device refuses leaves the session open and marked failed. It
+    /// cannot be committed or continued, and a read is refused until it ends, so
+    /// the only way on is to abandon it.
+    #[test]
+    fn a_refused_block_leaves_a_session_only_to_abandon() {
+        let block = vec![0x5a; DFU_XFER as usize];
+        let error_status = || {
+            dfu_in(
+                dfu::get_status(DFU_IFACE),
+                dfu_status(dfu::Status::Write, State::DfuError),
+            )
+        };
+        let mut agent = DfuAgent::new(
+            ScriptedTransport::new(vec![
+                set_interface(0),
+                idle(),
+                dfu_out(dfu::download(DFU_IFACE, 0, DFU_XFER), block.clone()),
+                dfu_in(
+                    dfu::get_status(DFU_IFACE),
+                    dfu_status(dfu::Status::Ok, State::DownloadIdle),
+                ),
+                dfu_out(dfu::download(DFU_IFACE, 1, DFU_XFER), block.clone()),
+                error_status(),
+                // The abandon.
+                error_status(),
+                dfu_out(dfu::clear_status(DFU_IFACE), Vec::new()),
+                idle(),
+            ]),
+            DFU_IFACE,
+            crate::testing::dfu_capable(DFU_XFER),
+            vec![alt(0, "boot", Some(4 * u64::from(DFU_XFER)))],
+        );
+
+        pollster::block_on(agent.write(0, &block)).expect("the first block goes out");
+        assert!(
+            matches!(
+                pollster::block_on(agent.read(0, &mut [0u8; DFU_XFER as usize])),
+                Err(Error::InvalidRequest(_))
+            ),
+            "a read would drop the open download"
+        );
+        pollster::block_on(agent.write(1, &block)).expect_err("the device refused it");
+        assert!(
+            agent.has_open_download(),
+            "the device still holds a session"
+        );
+        assert!(
+            pollster::block_on(agent.write(1, &block)).is_err(),
+            "nothing continues it"
+        );
+        assert!(
+            pollster::block_on(agent.finish_write()).is_err(),
+            "and nothing commits it"
+        );
+        pollster::block_on(agent.abandon_download()).expect("back to idle");
+        assert!(!agent.has_open_download());
+        agent.transport().assert_drained();
+    }
+
+    /// `bwPollTimeout` can ask the host to stay away for over four hours. A device
+    /// that asks for longer than a block is given is refused at once, with no wait.
+    #[test]
+    fn a_device_that_asks_for_hours_is_refused_without_the_wait() {
+        let block = vec![0x5a; DFU_XFER as usize];
+        let busy = GetStatus {
+            status: dfu::Status::Ok,
+            poll_timeout_ms: 0x00ff_ffff,
+            state: State::DownloadBusy,
+            string_index: 0,
+        }
+        .to_bytes()
+        .to_vec();
+        let mut agent = DfuAgent::new(
+            ScriptedTransport::new(vec![
+                dfu_out(dfu::download(DFU_IFACE, 0, DFU_XFER), block.clone()),
+                dfu_in(dfu::get_status(DFU_IFACE), busy),
+            ]),
+            DFU_IFACE,
+            crate::testing::dfu_capable(DFU_XFER),
+            Vec::new(),
+        );
+        let error = pollster::block_on(agent.download_block(0, &block)).expect_err("hours");
+        assert!(error.to_string().contains("16777 s"), "{error}");
+        assert!(!agent.is_desynchronized(), "the device answered");
+    }
+
+    /// A device still writing is waited for before a region starts, because DFU takes
+    /// no abort from it, and one that only a USB reset brings back is reported.
+    #[test]
+    fn a_busy_device_is_waited_for_and_a_reset_is_asked_for() {
+        let status = |state| {
+            dfu_in(
+                dfu::get_status(DFU_IFACE),
+                dfu_status(dfu::Status::Ok, state),
+            )
+        };
+        let agent_over = |steps| {
+            DfuAgent::new(
+                ScriptedTransport::new(steps),
+                DFU_IFACE,
+                crate::testing::dfu_capable(DFU_XFER),
+                vec![alt(0, "boot", Some(u64::from(DFU_XFER)))],
+            )
+        };
+        let mut agent = agent_over(vec![
+            set_interface(0),
+            status(State::DownloadBusy),
+            status(State::DownloadIdle),
+            dfu_out(dfu::abort(DFU_IFACE), Vec::new()),
+            idle(),
+            dfu_in(
+                dfu::upload(DFU_IFACE, 0, DFU_XFER),
+                vec![0x5a; DFU_XFER as usize],
+            ),
+        ]);
+        pollster::block_on(agent.read(0, &mut [0u8; DFU_XFER as usize])).expect("read");
+        agent.transport().assert_drained();
+
+        let mut agent = agent_over(vec![set_interface(0), status(State::ManifestWaitReset)]);
+        let error = pollster::block_on(agent.read(0, &mut [0u8; DFU_XFER as usize]))
+            .expect_err("only a reset leaves it");
+        assert!(error.to_string().contains("USB reset"), "{error}");
+        agent.transport().assert_drained();
     }
 
     /// A device can answer every poll promptly, report that it is still busy, and
@@ -4172,7 +4416,7 @@ mod tests {
         }
 
         let mut agent = DfuAgent::new(
-            ScriptedTransport::new(steps),
+            ScriptedTransport::new(steps).may_stop_early(),
             DFU_IFACE,
             crate::testing::dfu_capable(DFU_XFER),
             vec![alt(0, "boot", Some(4 * u64::from(DFU_XFER)))],

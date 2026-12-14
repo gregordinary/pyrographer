@@ -37,7 +37,9 @@ Loader uploaded. A Rockchip loader appeared at 003:13.
 ```
 
 `db` parses the file before it opens any device, and refuses a file that is not an RKBOOT
-loader. It also refuses a board that is not in maskrom mode. A Rockchip firmware package
+loader. A container ends in a checksum over all of it. `db` refuses one whose checksum fails,
+because the BootROM would run whatever a damaged stage holds. `db` also refuses a board that is
+not in maskrom mode. A Rockchip firmware package
 (`update.img`) carries a loader, and `--loader` takes the package itself, as
 [A board in maskrom](firmware.md#a-board-in-maskrom) shows.
 
@@ -75,6 +77,12 @@ When an upload appears to go wrong, four behaviors matter:
 The board that comes back can still carry an even `bcdUSB` flag, because the RK3576 SPL loader
 and the RK3588 usbplug loader never set it. The verbs resolve that by asking, as
 [Listing devices](index.md#listing-devices) describes.
+
+Such a board is listed as a loader because it presents a serial string, and `db` refuses it. No
+BootROM has been seen to present one. If `info` says that nothing answers on a board listed that
+way, power it off and on in maskrom mode, and run `db` with `--maskrom`. `db` does not ask the
+board itself. An RK3588 BootROM that is sent a command takes no upload until its next power cycle
+`[COMMUNITY]`.
 
 ### Raw stages
 
@@ -140,7 +148,8 @@ would run the header as code.
 
 Before it uploads anything, `usbboot` asks the boot ROM which chip it is, and prints the answer.
 The board then re-enumerates as a DFU device, and `usbboot` watches the board's USB port for it
-for 30 seconds.
+for 30 seconds. If a boot ROM comes up on that port instead, `usbboot` stops. The board reset, or
+another board is on the port now.
 
 The boot ROM runs a stage 1 once per power-up. Power the board off and on again before another
 try. `[COMMUNITY]`

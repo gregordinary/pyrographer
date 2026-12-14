@@ -69,13 +69,6 @@ pub const REQUEST_TYPE_OUT: u8 = 0x40;
 /// uses it.
 pub const REQUEST_TYPE_IN: u8 = 0xc0;
 
-/// The direction bit of `bmRequestType`: set for a device-to-host transfer.
-///
-/// The driver reads this bit from a [`Setup`] to choose between a control-IN and a
-/// control-OUT. The direction is therefore stored once, in the request type byte,
-/// and not tracked alongside it. [`dfu`](super::dfu) uses the same arrangement.
-const DIR_IN: u8 = 0x80;
-
 /// A `VR_*` vendor request (`bRequest`).
 ///
 /// The enum covers the six requests of the stable bootstrap vocabulary, `0x00`
@@ -104,21 +97,6 @@ pub enum Request {
     /// `VR_PROGRAM_START2`: jump to an entry point in DRAM, which runs the stage2
     /// U-Boot. The boot ROM's USB device is then torn down.
     ProgramStart2 = 0x05,
-}
-
-impl Request {
-    /// The request's name, for a message a person reads. These are the reference
-    /// tools' own `VR_*` identifiers.
-    pub fn name(self) -> &'static str {
-        match self {
-            Request::GetCpuInfo => "VR_GET_CPU_INFO",
-            Request::SetDataAddress => "VR_SET_DATA_ADDRESS",
-            Request::SetDataLength => "VR_SET_DATA_LENGTH",
-            Request::FlushCaches => "VR_FLUSH_CACHES",
-            Request::ProgramStart1 => "VR_PROGRAM_START1",
-            Request::ProgramStart2 => "VR_PROGRAM_START2",
-        }
-    }
 }
 
 /// The length of a `VR_GET_CPU_INFO` reply, in bytes.
@@ -435,9 +413,7 @@ impl SecureBoot {
 /// a bare SETUP with no data phase, except [`get_cpu_info`], whose data phase is
 /// the device's 8-byte reply. The codec builds this, and the driver turns it into a
 /// [`Control`](crate::transport::Control), so the codec never names a transport.
-/// [`request_type`](Setup::request_type) carries the direction, and
-/// [`is_in`](Setup::is_in) reads it back. [`dfu::Setup`](super::dfu::Setup) has
-/// the same shape, for the same reason.
+/// [`dfu::Setup`](super::dfu::Setup) has the same shape, for the same reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Setup {
     /// `bmRequestType`: [`REQUEST_TYPE_IN`] or [`REQUEST_TYPE_OUT`].
@@ -452,16 +428,6 @@ pub struct Setup {
     /// host-to-device request (their operands travel in `wValue`/`wIndex`, not a
     /// data phase).
     pub length: u16,
-}
-
-impl Setup {
-    /// Whether this request's data phase is device-to-host (a control-IN).
-    ///
-    /// It is read from the direction bit of `bmRequestType`, so it cannot disagree
-    /// with the request itself. Only [`get_cpu_info`] is an IN.
-    pub fn is_in(self) -> bool {
-        self.request_type & DIR_IN != 0
-    }
 }
 
 /// Split a 32-bit word into the `(wValue, wIndex)` an Ingenic `VR_*` request
@@ -570,18 +536,19 @@ mod tests {
     use super::*;
 
     /// `VR_GET_CPU_INFO` is the one request that reads. Every other request has the
-    /// device-to-host direction bit clear. The driver picks a control-IN or
-    /// control-OUT from that bit alone. A request whose type disagreed with its
-    /// direction would drive the data phase the wrong way.
+    /// device-to-host direction bit clear. The driver sends the first as a control-IN
+    /// and the rest as control-OUTs. A request whose type disagreed with that would
+    /// drive the data phase the wrong way.
     #[test]
     fn only_get_cpu_info_reads() {
-        assert!(get_cpu_info().is_in());
+        let reads = |setup: Setup| setup.request_type & 0x80 != 0;
+        assert!(reads(get_cpu_info()));
 
-        assert!(!set_data_address(0).is_in());
-        assert!(!set_data_length(0).is_in());
-        assert!(!flush_caches().is_in());
-        assert!(!program_start1(0).is_in());
-        assert!(!program_start2(0).is_in());
+        assert!(!reads(set_data_address(0)));
+        assert!(!reads(set_data_length(0)));
+        assert!(!reads(flush_caches()));
+        assert!(!reads(program_start1(0)));
+        assert!(!reads(program_start2(0)));
     }
 
     /// The SETUP of `VR_GET_CPU_INFO` pins the wire format of the one read. It has
@@ -676,7 +643,7 @@ mod tests {
         assert_eq!(info.text(), "T31");
     }
 
-    /// `text` is a view for a person. It stops at the first NUL and shows any
+    /// `text` is a view for a person. It leaves every NUL out and shows any other
     /// non-printable byte as `.`, so a log line stays readable. The raw bytes stay
     /// the key.
     #[test]

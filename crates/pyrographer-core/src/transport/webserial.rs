@@ -729,8 +729,8 @@ impl Drop for WebSerialTransport {
     /// (succeeded, failed, or canceled) would leave the next attempt in the same
     /// tab facing a port the earlier attempt still holds. The GUI's recovery and
     /// console jobs each drop their transport as the job ends, which is where the
-    /// release must happen. `WebUsbTransport` needs no counterpart, because opening
-    /// an already-open USB device is a no-op.
+    /// release must happen. `WebUsbTransport` closes a device at its next open
+    /// instead, because opening an already-open USB device is a no-op.
     ///
     /// The teardown steps run in a fixed order. The reader is **canceled** rather
     /// than only released, because releasing a lock with a read still pending

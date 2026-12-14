@@ -1091,6 +1091,11 @@ pub struct Carried {
     /// second board plugged into the same port while a job holds off the scan comes
     /// up at another address, and inherits nothing.
     pub gadget: Option<Handle>,
+    /// Whether the boot ROM that was bootstrapped has been seen gone from its port.
+    ///
+    /// A boot ROM there after that is the board resetting, or another board, and the
+    /// identity is not known to be its own.
+    pub left: bool,
 }
 
 impl Carried {
@@ -1268,6 +1273,12 @@ impl<T: Transport> Session<T> {
         // appear and has not. A board swapped onto the same port afterward inherits
         // nothing.
         if let Some(carried) = self.carried.as_mut() {
+            let boot_rom = self
+                .devices
+                .iter()
+                .any(|seen| platform::carried_port_again(&carried.identity, seen));
+            carried.left |= !boot_rom;
+            let swapped = boot_rom && carried.left && carried.gadget.is_none();
             let present = self
                 .devices
                 .iter()
@@ -1275,7 +1286,10 @@ impl<T: Transport> Session<T> {
                 .find(|seen| carried.fits(seen));
             match present {
                 Some(gadget) => carried.gadget = Some(gadget),
-                None if carried.gadget.is_some() || now - carried.since >= CARRY_WAIT_SECONDS => {
+                None if swapped
+                    || carried.gadget.is_some()
+                    || now - carried.since >= CARRY_WAIT_SECONDS =>
+                {
                     self.carried = None;
                 }
                 None => {}
@@ -2265,6 +2279,7 @@ impl<T: Transport> Session<T> {
                 identity,
                 since: now,
                 gadget: None,
+                left: false,
             });
         }
 

@@ -85,21 +85,6 @@ pub enum Request {
     Abort = 6,
 }
 
-impl Request {
-    /// The request's name, for a message a person reads.
-    pub fn name(self) -> &'static str {
-        match self {
-            Request::Detach => "DFU_DETACH",
-            Request::Download => "DFU_DNLOAD",
-            Request::Upload => "DFU_UPLOAD",
-            Request::GetStatus => "DFU_GETSTATUS",
-            Request::ClearStatus => "DFU_CLRSTATUS",
-            Request::GetState => "DFU_GETSTATE",
-            Request::Abort => "DFU_ABORT",
-        }
-    }
-}
-
 /// The length of a `DFU_GETSTATUS` reply, in bytes.
 pub const GET_STATUS_LEN: usize = 6;
 
@@ -398,6 +383,10 @@ pub const FUNCTIONAL_DESCRIPTOR_TYPE: u8 = 0x21;
 /// The length of the DFU functional descriptor, in bytes.
 pub const FUNCTIONAL_DESCRIPTOR_LEN: usize = 9;
 
+/// The length of a DFU 1.0 functional descriptor, which ends before the version
+/// field DFU 1.1 added. **\[DOC\]**
+const FUNCTIONAL_DESCRIPTOR_LEN_1_0: usize = 7;
+
 // The `bmAttributes` bits of the functional descriptor.
 const ATTR_CAN_DOWNLOAD: u8 = 1 << 0;
 const ATTR_CAN_UPLOAD: u8 = 1 << 1;
@@ -428,14 +417,15 @@ pub struct Functional {
     /// size.
     pub transfer_size: u16,
     /// `bcdDFUVersion`: the DFU specification revision in BCD. It is `0x0110` for
-    /// DFU 1.1, `0x0100` for 1.0, and `0x011a` for the STMicro DfuSe extension.
+    /// DFU 1.1, `0x0100` for 1.0, and `0x011a` for the STMicro DfuSe extension. A
+    /// seven-byte descriptor has no such field, and reads as `0x0100`.
     pub dfu_version: u16,
 }
 
 impl Functional {
-    /// Parse the 9-byte functional descriptor.
+    /// Parse the functional descriptor: nine bytes, or the seven of DFU 1.0.
     ///
-    /// The input must be at least [`FUNCTIONAL_DESCRIPTOR_LEN`] bytes, and its
+    /// The input must be at least seven bytes, and its
     /// `bDescriptorType`, the second byte, must be [`FUNCTIONAL_DESCRIPTOR_TYPE`].
     /// Anything else is not this descriptor, and returns
     /// [`Protocol`](Error::Protocol), because the descriptor came from the wire. A
@@ -448,10 +438,10 @@ impl Functional {
     /// sector size. A zero would reach the verbs as a division by zero, instead of
     /// as a malformed descriptor.
     pub fn parse(descriptor: &[u8]) -> Result<Self> {
-        if descriptor.len() < FUNCTIONAL_DESCRIPTOR_LEN {
+        if descriptor.len() < FUNCTIONAL_DESCRIPTOR_LEN_1_0 {
             return Err(Error::Protocol(format!(
-                "a DFU functional descriptor is {FUNCTIONAL_DESCRIPTOR_LEN} bytes, but this one \
-                 is {}",
+                "a DFU functional descriptor is {FUNCTIONAL_DESCRIPTOR_LEN} bytes, or \
+                 {FUNCTIONAL_DESCRIPTOR_LEN_1_0} from DFU 1.0, but this one is {}",
                 descriptor.len()
             )));
         }
@@ -465,9 +455,8 @@ impl Functional {
         let transfer_size = u16::from_le_bytes([descriptor[5], descriptor[6]]);
         // The transfer size is what the agent above reports as its sector size, so
         // a zero here becomes a division by zero several layers up. Refused where
-        // it is a fact about a descriptor rather than a fact about one call site:
-        // every construction of a `Functional` comes through here, so no caller
-        // can hold one that names a size no block can be measured in.
+        // it is a fact about a descriptor rather than a fact about one call site.
+        // Every `Functional` read from a device comes through here.
         if transfer_size == 0 {
             return Err(Error::Protocol(
                 "the DFU functional descriptor advertises a transfer size of zero, which is not \
@@ -480,7 +469,10 @@ impl Functional {
             attributes: descriptor[2],
             detach_timeout_ms: u16::from_le_bytes([descriptor[3], descriptor[4]]),
             transfer_size,
-            dfu_version: u16::from_le_bytes([descriptor[7], descriptor[8]]),
+            dfu_version: match descriptor.get(7..FUNCTIONAL_DESCRIPTOR_LEN) {
+                Some(version) => u16::from_le_bytes([version[0], version[1]]),
+                None => 0x0100,
+            },
         })
     }
 
@@ -517,6 +509,55 @@ impl Functional {
 /// configuration descriptor, the interface record a functional descriptor follows.
 pub const INTERFACE_DESCRIPTOR_TYPE: u8 = 0x04;
 
+/// The `[bLength, bDescriptorType, ...]` records of a configuration descriptor, in
+/// order, each at least two bytes. A malformed one ends the walk.
+fn records(config: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = config;
+    std::iter::from_fn(move || {
+        let length = usize::from(*rest.first()?);
+        if length < 2 || length > rest.len() {
+            return None;
+        }
+        let (record, after) = rest.split_at(length);
+        rest = after;
+        Some(record)
+    })
+}
+
+/// The string descriptor index each alt-setting of `interface_number` is named by,
+/// in a raw configuration descriptor, as `(alternate setting, iInterface)`.
+///
+/// An index of zero is an alt-setting with no name. A browser can leave an
+/// interface's name out of the object it hands a page. The web transport then reads
+/// the string the descriptor points at.
+pub fn alt_setting_strings(config: &[u8], interface_number: u8) -> Vec<(u8, u8)> {
+    records(config)
+        .filter(|record| record[1] == INTERFACE_DESCRIPTOR_TYPE && record.len() >= 9)
+        .filter(|record| record[2] == interface_number)
+        .map(|record| (record[3], record[8]))
+        .collect()
+}
+
+/// The text of a string descriptor, or `None` for bytes that are not one.
+///
+/// A string descriptor is its length, the type `0x03`, and UTF-16 in little-endian
+/// order.
+pub fn string_descriptor(bytes: &[u8]) -> Option<String> {
+    const STRING_DESCRIPTOR_TYPE: u8 = 0x03;
+    let length = usize::from(*bytes.first()?);
+    if length < 2 || *bytes.get(1)? != STRING_DESCRIPTOR_TYPE {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .get(2..length)?
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
 /// Find the DFU functional descriptor an interface carries, in a raw
 /// configuration descriptor.
 ///
@@ -542,26 +583,16 @@ pub const INTERFACE_DESCRIPTOR_TYPE: u8 = 0x04;
 /// ends the walk. The walk does not try to re-synchronize inside a malformed chain.
 /// Stopping reports the descriptor as absent.
 pub fn functional_in_configuration(config: &[u8], interface_number: u8) -> Result<Functional> {
-    let mut at = 0usize;
     let mut current: Option<u8> = None;
-
-    while at + 2 <= config.len() {
-        let length = usize::from(config[at]);
-        let kind = config[at + 1];
-        if length < 2 || at + length > config.len() {
-            break;
-        }
-        let record = &config[at..at + length];
-
-        match kind {
+    for record in records(config) {
+        match record[1] {
             // bInterfaceNumber is the third byte of an interface descriptor.
-            INTERFACE_DESCRIPTOR_TYPE if length >= 3 => current = Some(record[2]),
+            INTERFACE_DESCRIPTOR_TYPE if record.len() >= 3 => current = Some(record[2]),
             FUNCTIONAL_DESCRIPTOR_TYPE if current == Some(interface_number) => {
                 return Functional::parse(record);
             }
             _ => {}
         }
-        at += length;
     }
 
     Err(Error::Protocol(format!(

@@ -111,6 +111,30 @@ pub(crate) async fn settle(millis: u32) {
     }
 }
 
+/// The longest a wait that a file names is honored for, in milliseconds.
+///
+/// A loader container's delay is 32 bits, and the delays real ones name are tens of
+/// milliseconds. A damaged field would otherwise hold a job for weeks.
+pub(crate) const LONGEST_SETTLE_MS: u32 = 30_000;
+
+/// [`settle`], for a wait somebody can cancel.
+///
+/// It sleeps a tenth of a second at a time, and returns
+/// [`Error::Canceled`](crate::Error::Canceled) once `cancel` is set.
+pub(crate) async fn settle_unless(millis: u32, cancel: &Cancel) -> crate::Result<()> {
+    const SLICE_MS: u32 = 100;
+    let mut left = millis;
+    while left > 0 {
+        if cancel.is_canceled() {
+            return Err(crate::Error::Canceled);
+        }
+        let slice = left.min(SLICE_MS);
+        settle(slice).await;
+        left -= slice;
+    }
+    Ok(())
+}
+
 /// How many seconds the rest of a job takes at the rate it has kept so far.
 ///
 /// `elapsed` is the caller's clock, the seconds since the job began. Core reads no
@@ -164,6 +188,23 @@ mod tests {
         assert_eq!(describe_seconds(21_475.0), "5h 58m");
         assert_eq!(describe_seconds(3599.6), "1h 00m");
         assert_eq!(describe_seconds(-3.0), "0s");
+    }
+
+    /// A wait somebody canceled ends at its next slice, so a container that names a
+    /// delay of weeks does not hold the job.
+    #[test]
+    fn a_wait_ends_once_it_is_canceled() {
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let outcome = pollster::block_on(settle_unless(u32::MAX, &cancel));
+        assert!(
+            matches!(outcome, Err(crate::Error::Canceled)),
+            "{outcome:?}"
+        );
+        assert!(
+            pollster::block_on(settle_unless(0, &cancel)).is_ok(),
+            "nothing to wait for"
+        );
     }
 
     #[test]

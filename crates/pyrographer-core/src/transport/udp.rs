@@ -85,7 +85,7 @@ impl UdpEndpoint {
         if sent == datagram.len() {
             Ok(())
         } else {
-            Err(Error::Transport(format!(
+            Err(Error::Network(format!(
                 "a UDP send carried {sent} of a {}-byte datagram",
                 datagram.len()
             )))
@@ -150,7 +150,7 @@ impl DatagramSocket for UdpEndpoint {
             io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable => {
                 Error::NoRoute(peer.ip())
             }
-            _ => Error::Transport(format!("cannot connect a UDP socket to {peer}: {err}")),
+            _ => Error::Network(format!("cannot connect a UDP socket to {peer}: {err}")),
         })?;
         self.connected = Some(peer);
         Ok(())
@@ -159,7 +159,7 @@ impl DatagramSocket for UdpEndpoint {
     fn local_addr(&self) -> Result<SocketAddr> {
         self.socket
             .local_addr()
-            .map_err(|err| Error::Transport(format!("cannot read a socket's address: {err}")))
+            .map_err(|err| Error::Network(format!("cannot read a socket's address: {err}")))
     }
 }
 

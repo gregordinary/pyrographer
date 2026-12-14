@@ -53,6 +53,10 @@ pub enum Error {
     /// A failure from the underlying USB or serial transport.
     Transport(String),
 
+    /// A failure from this machine's network, on a UDP socket. A board's USB or
+    /// serial connection has no part in it.
+    Network(String),
+
     /// A protocol frame or response was malformed, or was well-formed and left the
     /// exchange with no valid next step.
     ///
@@ -93,7 +97,9 @@ pub enum Error {
     CommandFailed {
         /// The command that failed.
         command: &'static str,
-        /// The device's `bCSWStatus` byte.
+        /// The device's own code for the failure: a rockusb loader's `bCSWStatus`,
+        /// or a DFU device's `bStatus`. [`command`](Error::CommandFailed::command)
+        /// says which protocol it is from.
         status: u8,
     },
 
@@ -530,11 +536,35 @@ pub enum Error {
     /// finish writing out. The error inside is what went wrong.
     BackupFailed(Box<Error>),
 
+    /// Bringing a board up from its boot ROM failed partway.
+    ///
+    /// It says which part failed, and keeps the error that stopped it, a cancel
+    /// included. The remedy for a lost device is that error's, so
+    /// [`hint`](Error::hint) gives it.
+    BootstrapFailed {
+        /// What failed and how far it got, in words for a person: "uploading CODE471
+        /// (UsbHead) to the maskrom board failed at byte 4096 of 791033".
+        what: String,
+        /// What stopped it.
+        cause: Box<Error>,
+        /// What the board needs before another attempt, as a sentence, or `None`.
+        then: Option<String>,
+    },
+
     /// The caller canceled the operation.
     Canceled,
 
     /// The operation is recognized but not yet implemented.
     NotImplemented(&'static str),
+
+    /// The device or the backend has no such operation, and no version of
+    /// pyrographer will give it one.
+    ///
+    /// A disk has no loader to reset, and a board at its prompt has no storage
+    /// medium to switch. It is kept apart from
+    /// [`NotImplemented`](Error::NotImplemented), so a person is not told to wait for
+    /// something that is not coming.
+    Unsupported(&'static str),
 }
 
 impl Error {
@@ -628,13 +658,15 @@ impl Error {
                  chip version to see what it answers. If the board is a {named}, that reply comes \
                  from a loader build that is not pinned yet. Report the reply."
             )),
-            // `found: "maskrom"` is raised only by the open-time probe: the flag
-            // claimed maskrom, and nothing answered TEST_UNIT_READY on the bulk
-            // endpoints. A BootROM presents the same endpoints a loader does,
+            // A maskrom board where a loader is needed is raised only by the
+            // open-time probe: the flag claimed maskrom, and nothing answered
+            // TEST_UNIT_READY on the bulk endpoints. Any other operation handed a
+            // maskrom board, such as a fastboot command, made no probe. A BootROM presents the same endpoints a loader does,
             // with nothing behind them, so this is what a maskrom board looks
             // like from the probe's side.
             Error::WrongMode {
-                found: "maskrom", ..
+                found: "maskrom",
+                needed: "loader",
             } => Some(
                 "the mode flag reports maskrom, and nothing answered a rockusb probe on the bulk \
                  endpoints. A maskrom board behaves this way: the BootROM presents the same \
@@ -729,6 +761,7 @@ impl Error {
                  115200 8N1."
                     .to_string(),
             ),
+            Error::BootstrapFailed { cause, .. } => cause.hint(),
             Error::NotListening(_) => Some(
                 "nothing at that address listens for this transfer. A TFTP server that has not \
                  started yet, or has ended, answers this way. Start the board's TFTP server, such \
@@ -843,6 +876,7 @@ impl fmt::Display for Error {
                 waited.as_secs_f64()
             ),
             Error::Transport(m) => write!(f, "transport error: {m}"),
+            Error::Network(m) => write!(f, "network error: {m}"),
             Error::Protocol(m) => write!(f, "protocol error: {m}"),
             Error::Stalled { what } => {
                 write!(
@@ -1110,8 +1144,20 @@ impl fmt::Display for Error {
                 "the copy of what the write overwrites did not finish, so nothing was written \
                  to the flash: {why}"
             ),
+            Error::BootstrapFailed { what, cause, then } => {
+                // A protocol error's own sentence, without its prefix a second time.
+                match &**cause {
+                    Error::Protocol(message) => write!(f, "{what}: {message}")?,
+                    other => write!(f, "{what}: {other}")?,
+                }
+                match then {
+                    Some(then) => write!(f, ". {then}"),
+                    None => Ok(()),
+                }
+            }
             Error::Canceled => write!(f, "canceled"),
             Error::NotImplemented(m) => write!(f, "not yet implemented: {m}"),
+            Error::Unsupported(m) => write!(f, "not supported: {m}"),
         }
     }
 }

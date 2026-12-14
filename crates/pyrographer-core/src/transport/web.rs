@@ -31,10 +31,25 @@ pub(super) fn describe(error: &JsValue) -> String {
         .unwrap_or_else(|| format!("{error:?}"))
 }
 
+/// A rejected promise as the crate's [`Error`], naming `what` was being done.
+///
+/// A device that leaves the bus rejects every call on it, pending ones included, and
+/// is [`Error::Disconnected`], which callers tell from a failure. A reset that the
+/// device left during is one that worked. Chromium says so in the rejection's message
+/// and in nothing else: "The device was disconnected." **\[COMMUNITY\]**, from its
+/// source. Any other rejection is [`Error::Transport`].
+pub(super) fn failure(what: &str, error: &JsValue) -> Error {
+    let said = describe(error);
+    if said.contains("device was disconnected") {
+        Error::Disconnected
+    } else {
+        Error::Transport(format!("{what} failed: {said}"))
+    }
+}
+
 /// Await a promise that resolves with nothing.
 ///
-/// A rejection becomes [`Error::Transport`], and its message names `what` was
-/// being done.
+/// A rejection becomes the error [`failure`] gives.
 pub(super) async fn await_js<T>(promise: Promise<T>, what: &str) -> Result<()>
 where
     T: wasm_bindgen::convert::FromWasmAbi + 'static,
@@ -42,7 +57,7 @@ where
     JsFuture::from(promise)
         .await
         .map(|_| ())
-        .map_err(|e| Error::Transport(format!("{what} failed: {}", describe(&e))))
+        .map_err(|e| failure(what, &e))
 }
 
 /// The value [`after`]'s promise resolves with, which nothing else produces.
@@ -113,7 +128,7 @@ pub(super) fn after(how_long: Duration) -> Result<Promise<JsValue>> {
 /// A promise the browser never settles would otherwise hold a job forever. This
 /// is for the calls outside a transfer: opening and closing a port, claiming an
 /// interface, setting a control line. A deadline that passes is
-/// [`Error::Timeout`], and a rejection is [`Error::Transport`] naming `what`.
+/// [`Error::Timeout`], and a rejection is the error [`failure`] gives.
 pub(super) async fn await_within<T>(
     promise: Promise<T>,
     deadline: Duration,
@@ -124,9 +139,7 @@ where
 {
     let timer = after(deadline)?;
     let race = Promise::race(js_sys::Array::of2(promise.as_ref(), timer.as_ref()).as_ref());
-    let settled = JsFuture::from(race)
-        .await
-        .map_err(|e| Error::Transport(format!("{what} failed: {}", describe(&e))))?;
+    let settled = JsFuture::from(race).await.map_err(|e| failure(what, &e))?;
     if timed_out(&settled) {
         return Err(Error::Timeout {
             what,

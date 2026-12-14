@@ -54,12 +54,16 @@ use web_sys::{
     UsbRequestType, UsbTransferStatus,
 };
 
-use super::web::{after, await_js, describe, timed_out};
+use super::web::{after, await_within, describe, failure, timed_out};
 use super::{Control, DfuOpen, Transport, needs_zero_length_packet};
 use crate::codec::dfu;
-use crate::codec::dfu_alt::{self, AltSetting};
-use crate::discovery::{self, InterfaceClass, Mode};
+use crate::codec::dfu_alt;
+use crate::discovery::{self, InterfaceClass, Mode, serves_boot_protocol};
 use crate::{Error, Result};
+
+/// How long a call outside a transfer can take, such as an open or a claim: the
+/// seam's [`CONTROL_DEADLINE`](super::CONTROL_DEADLINE).
+const CALL_DEADLINE: Duration = super::CONTROL_DEADLINE;
 
 /// How long the host waits for one bulk write: the seam's
 /// [`BULK_DEADLINE`](super::BULK_DEADLINE), which the native transport reads too.
@@ -71,6 +75,9 @@ const GET_DESCRIPTOR: u8 = 0x06;
 /// The configuration descriptor type, the high byte of `GET_DESCRIPTOR`'s
 /// `wValue`.
 const DESCRIPTOR_TYPE_CONFIGURATION: u8 = 0x02;
+
+/// The string descriptor type.
+const DESCRIPTOR_TYPE_STRING: u8 = 0x03;
 
 /// The length of a configuration descriptor's header, which carries the
 /// descriptor's total length.
@@ -257,28 +264,21 @@ impl WebUsbTransport {
     /// transport finds its endpoints here and owns them. The native transport has
     /// the same shape, and neither takes an endpoint address on every call.
     pub async fn open(device: UsbDevice) -> Result<Self> {
-        await_js(device.open(), "opening the device").await?;
+        open_afresh(&device).await?;
 
-        // A device that has just enumerated may have no configuration selected.
-        // The boot protocols all live on the first one.
-        if device.configuration().is_none() {
-            await_js(device.select_configuration(1), "selecting configuration 1").await?;
-        }
-
-        let pair = bulk_pair(&device, None).ok_or_else(|| {
+        let vendor_id = device.vendor_id();
+        let pair = bulk_pair(&device, |interface| {
+            serves_boot_protocol(vendor_id, interface)
+        })
+        .ok_or_else(|| {
             Error::Protocol(
-                "the device has no interface with a bulk IN and a bulk OUT endpoint, so it does \
-                 not use a boot protocol pyrographer supports"
+                "the device has no boot-protocol interface with a bulk IN and a bulk OUT \
+                 endpoint. It can be running an operating system rather than a boot mode"
                     .to_string(),
             )
         })?;
 
-        await_js(
-            device.claim_interface(pair.interface),
-            "claiming the interface",
-        )
-        .await
-        .map_err(claim_error)?;
+        claim_pair(&device, &pair).await?;
 
         Ok(Self {
             device,
@@ -306,25 +306,16 @@ impl WebUsbTransport {
             ))
         })?;
 
-        await_js(device.open(), "opening the device").await?;
+        open_afresh(&device).await?;
 
-        if device.configuration().is_none() {
-            await_js(device.select_configuration(1), "selecting configuration 1").await?;
-        }
-
-        let pair = bulk_pair(&device, Some(wanted)).ok_or_else(|| {
+        let pair = bulk_pair(&device, |interface| interface == wanted).ok_or_else(|| {
             Error::Protocol(format!(
                 "the device has no {} interface with a bulk IN and a bulk OUT endpoint",
                 mode.name()
             ))
         })?;
 
-        await_js(
-            device.claim_interface(pair.interface),
-            "claiming the interface",
-        )
-        .await
-        .map_err(|error| match claim_error(error) {
+        claim_pair(&device, &pair).await.map_err(|error| match error {
             Error::Busy(reason) if mode == Mode::Adb => Error::Busy(format!(
                 "{reason} A running adb server holds every ADB interface on this computer: stop \
                  it with `adb kill-server` and try again."
@@ -351,15 +342,9 @@ impl WebUsbTransport {
     /// transfers on a real maskrom board is **\[UNVERIFIED\]**. This path has not
     /// run in a browser or against a board.
     pub async fn open_maskrom(device: UsbDevice) -> Result<Self> {
-        await_js(device.open(), "opening the device").await?;
+        open_afresh(&device).await?;
 
-        if device.configuration().is_none() {
-            await_js(device.select_configuration(1), "selecting configuration 1").await?;
-        }
-
-        await_js(device.claim_interface(0), "claiming the interface")
-            .await
-            .map_err(claim_error)?;
+        claim(&device, 0).await?;
 
         Ok(Self {
             device,
@@ -375,8 +360,8 @@ impl WebUsbTransport {
     /// same three facts by a different route. The DFU interface and its
     /// alt-settings are browser objects. `USBAlternateInterface` carries the
     /// class and subclass that identify the interface. It also carries
-    /// `interfaceName`, the string descriptor nusb must fetch separately, so the
-    /// partition names need no extra request.
+    /// `interfaceName`, the string descriptor nusb must fetch separately. A name
+    /// neither route reads refuses the open, as natively.
     ///
     /// The browser does not expose the functional descriptor. WebUSB exposes no
     /// class-specific descriptor, and `wTransferSize` is only in that descriptor.
@@ -392,13 +377,11 @@ impl WebUsbTransport {
     ///
     /// - That Chromium passes a standard `GET_DESCRIPTOR` through at all
     /// - What an Ingenic U-Boot's DFU descriptors say
-    /// - That `interfaceName` is populated before an interface is claimed
+    /// - That `interfaceName` is populated before an interface is claimed. Where it
+    ///   is not, the string is read with a `GET_DESCRIPTOR` of its own. webdfu does
+    ///   the same for Chrome **\[COMMUNITY\]**.
     pub async fn open_dfu(device: UsbDevice) -> Result<DfuOpen<Self>> {
-        await_js(device.open(), "opening the device").await?;
-
-        if device.configuration().is_none() {
-            await_js(device.select_configuration(1), "selecting configuration 1").await?;
-        }
+        open_afresh(&device).await?;
 
         let configuration = device.configuration().ok_or_else(|| {
             Error::Protocol(
@@ -434,29 +417,6 @@ impl WebUsbTransport {
             ));
         };
 
-        // Each alt-setting of the DFU interface is a partition, named by its
-        // interface string. A name the browser did not populate leaves the
-        // partition named by its index, so the board is still usable with a
-        // label missing -- the same fallback the native open makes for a string
-        // descriptor that will not read.
-        let mut alts: Vec<AltSetting> = alternates
-            .iter()
-            .map(|alternate| {
-                let number = alternate.alternate_setting();
-                alternate
-                    .interface_name()
-                    .as_deref()
-                    .and_then(|string| dfu_alt::parse_alt(number, string).ok())
-                    .unwrap_or_else(|| AltSetting {
-                        index: number,
-                        name: format!("alt{number}"),
-                        size: None,
-                    })
-            })
-            .collect();
-        // Table order is alt-setting order, however the descriptors were laid out.
-        alts.sort_by_key(|alt| alt.index);
-
         // The transfer size that caps a block, from the one descriptor the
         // browser will not hand over as an object.
         let mut transport = Self {
@@ -467,6 +427,25 @@ impl WebUsbTransport {
         };
         let raw = transport.configuration_descriptor().await?;
         let functional = dfu::functional_in_configuration(&raw, interface_number)?;
+
+        // Each alt-setting of the DFU interface is a partition, named by its
+        // interface string. A browser can leave the name out of the object it hands
+        // over, so the string is then read from the device, at the index its
+        // descriptor gives.
+        let indexes = dfu::alt_setting_strings(&raw, interface_number);
+        let mut named = Vec::new();
+        for alternate in &alternates {
+            let number = alternate.alternate_setting();
+            let name = match alternate.interface_name() {
+                Some(name) if !name.is_empty() => Some(name),
+                _ => match indexes.iter().find(|(alt, _)| *alt == number) {
+                    Some(&(_, index)) if index != 0 => transport.string(index).await.ok().flatten(),
+                    _ => None,
+                },
+            };
+            named.push((number, name));
+        }
+        let alts = dfu_alt::parse_alts(named)?;
         if !functional.can_upload() {
             return Err(Error::Protocol(
                 "the DFU interface does not advertise UPLOAD, so its flash cannot be read back"
@@ -474,12 +453,7 @@ impl WebUsbTransport {
             ));
         }
 
-        await_js(
-            transport.device.claim_interface(interface_number),
-            "claiming the interface",
-        )
-        .await
-        .map_err(claim_error)?;
+        claim(&transport.device, interface_number).await?;
 
         Ok(DfuOpen {
             transport,
@@ -550,6 +524,34 @@ impl WebUsbTransport {
         .await
     }
 
+    /// Read string descriptor `index`, in the device's first language, or US English
+    /// where it lists none.
+    ///
+    /// `None` is an answer that was not a string descriptor.
+    async fn string(&mut self, index: u8) -> Result<Option<String>> {
+        const US_ENGLISH: u16 = 0x0409;
+        let language = self
+            .string_bytes(0, 0)
+            .await
+            .ok()
+            .and_then(|list| Some(u16::from_le_bytes([*list.get(2)?, *list.get(3)?])))
+            .unwrap_or(US_ENGLISH);
+        let bytes = self.string_bytes(index, language).await?;
+        Ok(dfu::string_descriptor(&bytes))
+    }
+
+    /// The bytes of one string descriptor.
+    async fn string_bytes(&mut self, index: u8, language: u16) -> Result<Vec<u8>> {
+        self.control(Control::In {
+            request_type: 0x80,
+            request: GET_DESCRIPTOR,
+            value: (u16::from(DESCRIPTOR_TYPE_STRING) << 8) | u16::from(index),
+            index: language,
+            length: 255,
+        })
+        .await
+    }
+
     /// The `UsbDevice` this transport drives, so a caller can tell one board from
     /// another.
     ///
@@ -572,9 +574,78 @@ fn no_bulk_pipe() -> Error {
     )
 }
 
+/// Open a device with no transfer left over from an earlier connection, and with a
+/// configuration selected.
+///
+/// A transfer that timed out stays queued on a device that is still open, because
+/// WebUSB cannot take one back. `open()` on an open device changes nothing, so the
+/// next connection's first reply would go to that transfer. A loader's answer to the
+/// mode probe would be lost, and the board reported as maskrom. `close()` aborts
+/// every transfer pending on the device **\[DOC\]**, so a device this page already
+/// holds is closed first.
+///
+/// It is done here rather than when a transport is dropped. A connection replaced by
+/// a newer one to the same board is dropped after the newer one opens, and closing
+/// then would end that one.
+async fn open_afresh(device: &UsbDevice) -> Result<()> {
+    if device.opened() {
+        // A close that fails leaves the device as it was, and the open below reports
+        // what is wrong with it.
+        let _ = await_within(device.close(), CALL_DEADLINE, "closing the device").await;
+    }
+    await_within(device.open(), CALL_DEADLINE, "opening the device").await?;
+
+    // A device that has just enumerated may have no configuration selected. The boot
+    // protocols all live on the first one, as the native transport takes it.
+    if device.configuration().is_none() {
+        let first = device
+            .configurations()
+            .iter()
+            .next()
+            .map_or(1, |configuration| configuration.configuration_value());
+        await_within(
+            device.select_configuration(first),
+            CALL_DEADLINE,
+            "selecting a configuration",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Claim an interface, turning a refusal into one that names the remedy.
+async fn claim(device: &UsbDevice, interface: u8) -> Result<()> {
+    await_within(
+        device.claim_interface(interface),
+        CALL_DEADLINE,
+        "claiming the interface",
+    )
+    .await
+    .map_err(claim_error)
+}
+
+/// Claim a bulk pair's interface, and select the alternate setting the pair is
+/// declared on. A claim leaves the interface on the setting it was on.
+async fn claim_pair(device: &UsbDevice, pair: &BulkPair) -> Result<()> {
+    claim(device, pair.interface).await?;
+    if pair.selected {
+        return Ok(());
+    }
+    await_within(
+        device.select_alternate_interface(pair.interface, pair.alt_setting),
+        CALL_DEADLINE,
+        "selecting an alt-setting",
+    )
+    .await
+}
+
 /// A bulk pipe pair, and the interface it is on.
 struct BulkPair {
     interface: u8,
+    /// The alternate setting the pair is declared on.
+    alt_setting: u8,
+    /// Whether the interface is already on that setting.
+    selected: bool,
     bulk_in: u8,
     bulk_out: u8,
     /// The bulk OUT endpoint's packet size, which says when a write ends on a full
@@ -582,27 +653,30 @@ struct BulkPair {
     bulk_out_packet: usize,
 }
 
-/// Find the interface with a bulk IN and a bulk OUT endpoint, of the `wanted`
-/// class triple when one is named.
+/// Find the alternate setting with a bulk IN and a bulk OUT endpoint, on an
+/// interface whose class triple is `wanted`.
 ///
 /// It makes the same search the native transport makes over nusb's descriptors,
 /// over the browser's objects instead. Mass Storage is not skipped here. The
 /// browser refuses to claim that class, and [`crate::discovery`] has already
 /// classified a device that presents it as out of pyrographer's reach. A phone
-/// declares more than one pair, and `wanted` names the one to claim.
-fn bulk_pair(device: &UsbDevice, wanted: Option<InterfaceClass>) -> Option<BulkPair> {
+/// declares more than one pair, and `wanted` picks the one to claim.
+fn bulk_pair(device: &UsbDevice, wanted: impl Fn(InterfaceClass) -> bool) -> Option<BulkPair> {
     let configuration = device.configuration()?;
 
-    for interface in configuration.interfaces().iter() {
-        let alternate = interface.alternate();
-
-        if let Some(wanted) = wanted
-            && InterfaceClass::new(
-                alternate.interface_class(),
-                alternate.interface_subclass(),
-                alternate.interface_protocol(),
-            ) != wanted
-        {
+    let interfaces: Vec<_> = configuration.interfaces().iter().collect();
+    let settings = interfaces.iter().flat_map(|interface| {
+        let alternates: Vec<_> = interface.alternates().iter().collect();
+        alternates
+            .into_iter()
+            .map(move |alternate| (interface, alternate))
+    });
+    for (interface, alternate) in settings {
+        if !wanted(InterfaceClass::new(
+            alternate.interface_class(),
+            alternate.interface_subclass(),
+            alternate.interface_protocol(),
+        )) {
             continue;
         }
 
@@ -630,6 +704,9 @@ fn bulk_pair(device: &UsbDevice, wanted: Option<InterfaceClass>) -> Option<BulkP
         if let (Some(bulk_in), Some((bulk_out, bulk_out_packet))) = (bulk_in, bulk_out) {
             return Some(BulkPair {
                 interface: interface.interface_number(),
+                alt_setting: alternate.alternate_setting(),
+                selected: interface.alternate().alternate_setting()
+                    == alternate.alternate_setting(),
                 bulk_in,
                 bulk_out,
                 bulk_out_packet,
@@ -751,6 +828,9 @@ impl Transport for WebUsbTransport {
     }
 
     async fn read_bulk_within(&mut self, len: usize, deadline: Duration) -> Result<Vec<u8>> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
         let bulk_in = self.bulk_in.ok_or_else(no_bulk_pipe)?;
         let wanted = u32::try_from(len).map_err(|_| {
             Error::InvalidRequest(format!(
@@ -806,8 +886,9 @@ impl Transport for WebUsbTransport {
             ))
         })?;
 
-        await_js(
+        await_within(
             self.device.select_alternate_interface(interface, alt),
+            CALL_DEADLINE,
             "selecting an alt-setting",
         )
         .await
@@ -877,9 +958,7 @@ where
     let timer = after(deadline)?;
     let race = Promise::race(Array::of2(transfer.as_ref(), timer.as_ref()).as_ref());
 
-    let settled = JsFuture::from(race)
-        .await
-        .map_err(|e| Error::Transport(format!("{what} failed: {}", describe(&e))))?;
+    let settled = JsFuture::from(race).await.map_err(|e| failure(what, &e))?;
 
     if timed_out(&settled) {
         return Err(Error::Timeout {
@@ -904,8 +983,9 @@ where
 /// is still returned as the error, and clearing only lets the next command
 /// through, as on the native side.
 async fn clear_halt(device: &UsbDevice, direction: UsbDirection, endpoint: u8) {
-    let _ = await_js(
+    let _ = await_within(
         device.clear_halt(direction, endpoint),
+        CALL_DEADLINE,
         "clearing a stalled endpoint",
     )
     .await;
@@ -946,8 +1026,13 @@ fn bytes_of(data: Option<&js_sys::DataView>) -> Vec<u8> {
 ///
 /// The browser refuses to claim an interface another driver holds, and it refuses
 /// one whose class is Mass Storage. Both arrive here as the same rejection, and
-/// both have the same remedy for a person: something else has the device.
+/// both have the same remedy for a person: something else has the device. A device
+/// that left, or a claim nobody answered, is not one of those, and is returned as it
+/// came.
 fn claim_error(error: Error) -> Error {
+    if !matches!(error, Error::Transport(_)) {
+        return error;
+    }
     Error::Busy(format!(
         "{error}. The browser does not claim an interface that another driver holds, and it \
          never claims a Mass Storage interface. On Windows, the device needs a WinUSB driver."

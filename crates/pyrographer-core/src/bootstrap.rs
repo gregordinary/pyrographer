@@ -38,7 +38,7 @@ pub mod mediatek;
 pub mod starfive;
 
 use crate::codec::rkboot::{self, CHUNK_SIZE, LoaderImage};
-use crate::progress::{Cancel, Progress, ProgressSink};
+use crate::progress::{Cancel, LONGEST_SETTLE_MS, Progress, ProgressSink};
 use crate::transport::{Control, Transport};
 use crate::{Error, Result};
 
@@ -76,24 +76,21 @@ impl Section {
     /// A bare "the device stalled control OUT" cannot distinguish a BootROM that
     /// refused the first chunk from one that took 340 KiB and then stopped. On the
     /// multi-megabyte 472 of a RAM-booted mainline U-Boot, the offset shows how
-    /// much the BootROM accepted before it stopped. The error keeps the
-    /// transport's own message (a stall and a timeout mean different things), with
-    /// the byte offset in front of it.
+    /// much the BootROM accepted before it stopped. The transport's own error is
+    /// kept, because a stall and a timeout mean different things, and a lost device
+    /// has a remedy.
     fn failed_at(&self, done_in_section: usize, cause: Error) -> Error {
-        // The cause's own message, without re-nesting its Display prefix: a
-        // stall is `Protocol`, so its inner string is the sentence to quote.
-        let detail = match &cause {
-            Error::Protocol(message) => message.clone(),
-            other => other.to_string(),
-        };
-        Error::Protocol(format!(
-            "uploading CODE{:x} ({}) to the maskrom board failed at byte {} of {}: {}",
-            self.code,
-            self.name,
-            done_in_section,
-            self.payload.len(),
-            detail
-        ))
+        Error::BootstrapFailed {
+            what: format!(
+                "uploading CODE{:x} ({}) to the maskrom board failed at byte {} of {}",
+                self.code,
+                self.name,
+                done_in_section,
+                self.payload.len(),
+            ),
+            cause: Box::new(cause),
+            then: None,
+        }
     }
 }
 
@@ -191,7 +188,9 @@ pub async fn download_boot<T: Transport>(
                 .map_err(|cause| section.failed_at(done_in_section, cause))?;
         }
 
-        crate::progress::settle(section.delay_ms).await;
+        // The container's own number, so it is bounded, and a person can stop it.
+        let delay = section.delay_ms.min(LONGEST_SETTLE_MS);
+        crate::progress::settle_unless(delay, cancel).await?;
     }
 
     progress(Progress::Finished { done_bytes: done });
@@ -312,6 +311,30 @@ mod tests {
         transport.assert_drained();
     }
 
+    /// An upload that loses the board keeps the remedy a lost board has. A powered
+    /// USB-2 hub is the fix that works most often, and it is this failure's advice.
+    #[test]
+    fn an_upload_that_times_out_keeps_the_timeouts_hint() {
+        let loader = LoaderImage {
+            chip: None,
+            code_471: vec![blob("UsbHead", vec![0x11; 16])],
+            code_472: vec![],
+            flash_stages: Vec::new(),
+            rc4_disabled: true,
+            sign_flag: None,
+        };
+        let mut transport = ScriptedTransport::new(vec![Step::Timeout]);
+        let error = pollster::block_on(download_boot(
+            &mut transport,
+            &loader,
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("nothing answered");
+        let hint = error.hint().expect("a timeout has a remedy");
+        assert!(hint.contains("powered USB-2 hub"), "{hint}");
+    }
+
     /// A loader built from raw sections goes on the wire exactly as a parsed
     /// container's would: same codes, same chunking, same payload treatment.
     /// This is the binman-artifact path (bare usb471/usb472 files with no
@@ -378,9 +401,11 @@ mod tests {
         ))
         .expect_err("the second chunk stalls");
 
-        let Error::Protocol(message) = error else {
-            panic!("a stalled upload is a protocol error: {error:?}");
+        let Error::BootstrapFailed { cause, .. } = &error else {
+            panic!("a stalled upload keeps its cause: {error:?}");
         };
+        assert!(matches!(**cause, Error::Stalled { .. }), "{cause:?}");
+        let message = error.to_string();
         // Which stage, where it stopped, and the transport's own reason.
         assert!(message.contains("CODE472"), "names the stage: {message}");
         assert!(

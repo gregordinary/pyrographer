@@ -1315,7 +1315,7 @@ mod tests {
         written(&mut steps);
         let cancel = Cancel::new();
         let plan = plan_recover(&request).expect("a plan");
-        let mut serial = ScriptedSerial::new(steps);
+        let mut serial = ScriptedSerial::new(steps).may_stop_early();
         let result = pollster::block_on(recover(
             &mut serial,
             &request,
@@ -1421,7 +1421,6 @@ mod tests {
         steps.push(SerialStep::Rx(
             b"End init lpddr4, test ddr fail\r\n".to_vec(),
         ));
-        steps.push(SerialStep::Rx(MENU_TEXT.to_vec()));
         let (result, _) = run(&request, steps);
         let Err(Error::Protocol(message)) = result else {
             panic!("{result:?}");

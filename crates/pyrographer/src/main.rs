@@ -181,6 +181,9 @@ OPTIONS:
                                       pyrographer verify --partition boot boot.img
 
 DB OPTIONS (db):
+    --maskrom                     Upload to a board that `list` shows as a loader
+                                  because it presents a serial string, when nothing
+                                  answers on it
     --soc <soc>                   The SoC the board is, like rk3576. An rkbin
                                   container names the SoC it was built for, and
                                   db checks that name against this one. A file
@@ -3882,6 +3885,7 @@ fn parse_db(args: &mut pico_args::Arguments) -> std::result::Result<DbSource, Cl
 fn cmd_db(mut args: pico_args::Arguments) -> Run {
     let selector = device_option(&mut args)?;
     let soc = soc_option(&mut args)?;
+    let said_maskrom = args.contains("--maskrom");
     let source = parse_db(&mut args)?;
     no_more(args)?;
 
@@ -3920,13 +3924,27 @@ fn cmd_db(mut args: pico_args::Arguments) -> Run {
     let device = choose_target(selector.as_ref())?;
     let device = device.usb("db")?;
     if device.vendor != pyrographer_core::discovery::Vendor::Rockchip {
-        return Err(Error::NotImplemented(
+        return Err(Error::Unsupported(
             "db uploads a Rockchip loader. Bootstrap an Ingenic board to DFU with `usbboot` \
              instead",
         )
         .into());
     }
-    if device.mode != Mode::Maskrom {
+    // A loader behind an even mode flag is known by its serial string alone, and a
+    // BootROM that presented one would be listed the same way. `db` does not probe to
+    // settle it: an RK3588 BootROM sent a command block takes no upload until its next
+    // power cycle [COMMUNITY]. The person who knows better says so.
+    let listed_by_its_string = device.mode == Mode::Loader && device.probe_settles_mode();
+    if listed_by_its_string && !said_maskrom {
+        return Err(CliError::Finding(
+            "This board is listed as a loader, because it presents a serial string. A board that \
+             runs a loader needs no upload. If `pyrographer info` says that nothing answers, the \
+             board is in maskrom: power it off and on in maskrom mode, and run `db` again with \
+             --maskrom."
+                .to_string(),
+        ));
+    }
+    if device.mode != Mode::Maskrom && !listed_by_its_string {
         return Err(Error::WrongMode {
             found: device.mode.name(),
             needed: "maskrom",
@@ -4136,7 +4154,7 @@ fn read_ingenic_loader(args: UsbBootArgs) -> Result<IngenicLoader> {
 /// the boot ROM said about the chip.
 fn run_ingenic_bootstrap(board: &DeviceInfo, loader: &IngenicLoader) -> Result<BootRomIdentity> {
     if board.vendor != discovery::Vendor::Ingenic {
-        return Err(Error::NotImplemented(
+        return Err(Error::Unsupported(
             "an Ingenic bootstrap is for an Ingenic XBurst board, and this device is not one",
         ));
     }
@@ -4224,24 +4242,85 @@ fn render_identity(identity: &BootRomIdentity) -> String {
     out
 }
 
+/// What came up on the port a bootstrap was run on.
+enum CameUp {
+    /// The DFU gadget.
+    Found(Box<DeviceInfo>),
+    /// A boot ROM again, after the one that was bootstrapped had left.
+    BootRom,
+    /// Neither, in the time given.
+    Nothing,
+}
+
+impl CameUp {
+    /// Why this is not the gadget, as a sentence, or the gadget.
+    fn or_why_not(self, carried: &CarriedIdentity) -> std::result::Result<DeviceInfo, String> {
+        let port = carried.port();
+        match self {
+            CameUp::Found(device) => Ok(*device),
+            CameUp::BootRom => Err(format!(
+                "The upload finished, and a boot ROM came up on {port} again instead of a DFU \
+                 gadget. Either the board reset, or another board is on that port now. Check \
+                 which board is connected, power it off and on, and run this again."
+            )),
+            CameUp::Nothing => Err(format!(
+                "The upload finished, and no DFU gadget came up on {port} within 30 seconds. Run \
+                 `list` to see what the board did. A board that needs another try needs a power \
+                 cycle first, because its boot ROM runs a stage1 once per power-up."
+            )),
+        }
+    }
+}
+
 /// Wait for the DFU gadget a bootstrap brings up, on the port the boot ROM was on.
 ///
 /// The gadget is a new device, at a new address. The port is what ties it to the
 /// board that was bootstrapped. U-Boot probes its storage before it starts the
 /// gadget, and thingino-dfu reports eight to ten seconds before it answers
-/// **\[COMMUNITY\]**, so the window is thirty. A miss is returned as `None`, for
-/// the caller to report.
-fn await_dfu_gadget(carried: &CarriedIdentity) -> Option<DeviceInfo> {
+/// **\[COMMUNITY\]**, so the window is thirty.
+///
+/// `board` is the boot ROM that was bootstrapped. Once it has left the bus, a boot
+/// ROM on its port again ends the wait. The board reset, or somebody plugged another
+/// one in, and the identity read before the upload is not known to be that board's.
+fn await_dfu_gadget(board: &DeviceInfo, carried: &CarriedIdentity) -> CameUp {
     let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    let mut left = false;
     while Instant::now() < deadline {
-        if let Ok(devices) = verbs::list()
-            && let Some(found) = devices.into_iter().find(|d| carried.fits(d))
-        {
-            return Some(found);
+        if let Ok(devices) = verbs::list() {
+            match watch_for_gadget(&devices, board, carried, &mut left) {
+                CameUp::Nothing => {}
+                seen => return seen,
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
-    None
+    CameUp::Nothing
+}
+
+/// One look at the bus for [`await_dfu_gadget`]. `left` is whether the boot ROM that
+/// was bootstrapped has been seen gone.
+fn watch_for_gadget(
+    devices: &[DeviceInfo],
+    board: &DeviceInfo,
+    carried: &CarriedIdentity,
+    left: &mut bool,
+) -> CameUp {
+    if let Some(found) = devices.iter().find(|device| carried.fits(device)) {
+        return CameUp::Found(Box::new(found.clone()));
+    }
+    let boot_rom = devices
+        .iter()
+        .find(|device| carried.on_its_port_again(device));
+    match boot_rom {
+        // The address tells the boot ROM that was bootstrapped, still winding down,
+        // from one that enumerated since.
+        Some(device) if *left || device.device_address != board.device_address => CameUp::BootRom,
+        Some(_) => CameUp::Nothing,
+        None => {
+            *left = true;
+            CameUp::Nothing
+        }
+    }
 }
 
 /// How long to leave a DFU gadget after it appears, before the first request.
@@ -4283,24 +4362,17 @@ fn cmd_usbboot(mut args: pico_args::Arguments) -> Run {
         );
         return Ok(());
     };
-    match await_dfu_gadget(&carried) {
-        Some(gadget) => println!(
-            "Bootstrapped. The DFU gadget came up on {} at bus {} address {}.",
-            carried.port(),
-            gadget.bus_id,
-            gadget.device_address
-        ),
-        // The same miss inside `flash --stage1` is an error, and it is one here: the
-        // command is for bringing a gadget up, and none came.
-        None => {
-            return Err(CliError::Finding(format!(
-                "The upload finished, and no DFU gadget came up on {} within 30 seconds. Run \
-                 `list` to see what the board did. A board that needs another try needs a power \
-                 cycle first, because its boot ROM runs a stage1 once per power-up.",
-                carried.port()
-            )));
-        }
-    }
+    // The same miss inside `flash --stage1` is an error, and it is one here: the
+    // command is for bringing a gadget up, and none came.
+    let gadget = await_dfu_gadget(device, &carried)
+        .or_why_not(&carried)
+        .map_err(CliError::Finding)?;
+    println!(
+        "Bootstrapped. The DFU gadget came up on {} at bus {} address {}.",
+        carried.port(),
+        gadget.bus_id,
+        gadget.device_address
+    );
     Ok(())
 }
 
@@ -4325,14 +4397,9 @@ fn bootstrap_for_write(
                 .to_string(),
         )
     })?;
-    let gadget = await_dfu_gadget(&carried).ok_or_else(|| {
-        CliError::Usage(format!(
-            "no DFU gadget came up on {} within 30 seconds of the bootstrap, so nothing was \
-             written. Power the board off and on again before trying again, because its boot ROM \
-             runs a stage1 once per power-up",
-            carried.port()
-        ))
-    })?;
+    let gadget = await_dfu_gadget(board, &carried)
+        .or_why_not(&carried)
+        .map_err(|why| CliError::Finding(format!("{why} Nothing was written.")))?;
     std::thread::sleep(GADGET_SETTLE);
     println!(
         "The DFU gadget came up on {} at bus {} address {}.",
@@ -7452,6 +7519,57 @@ mod tests {
         }
         let boot = ["--port", "/dev/ttyUSB0", "--boot-from", "usb0", "--dry-run"];
         assert!(parse_uboot(&mut arguments(&boot)).is_ok());
+    }
+
+    /// The wait for a DFU gadget gives up on a boot ROM that came up after the one it
+    /// bootstrapped had left. That is the board resetting or another board on the
+    /// port, and the identity read before the upload is not known to be its own.
+    #[test]
+    fn a_boot_rom_on_the_port_again_ends_the_wait_for_the_gadget() {
+        use pyrographer_core::codec::ingenic_boot::CpuInfo;
+        let device = |mode, address| DeviceInfo {
+            vendor: discovery::Vendor::Ingenic,
+            vendor_id: discovery::INGENIC_VID,
+            product_id: 0xc309,
+            bcd_usb: 0x0200,
+            mode,
+            bus_id: "001".to_string(),
+            device_address: address,
+            port_chain: vec![1, 4],
+        };
+        let board = device(Mode::BootRom, 7);
+        let magic = CpuInfo::parse(b"T31V\0\0\0\0").expect("a magic");
+        let carried = CarriedIdentity::bind(&board, BootRomIdentity::from_cpu(magic))
+            .expect("the port is known");
+        let look = |devices: &[DeviceInfo], left: &mut bool| {
+            watch_for_gadget(devices, &board, &carried, left)
+        };
+
+        let mut left = false;
+        assert!(
+            matches!(
+                look(std::slice::from_ref(&board), &mut left),
+                CameUp::Nothing
+            ),
+            "the board it bootstrapped, still there"
+        );
+        assert!(matches!(look(&[], &mut left), CameUp::Nothing));
+        assert!(left, "it has gone");
+        assert!(matches!(
+            look(&[device(Mode::Dfu, 8)], &mut left),
+            CameUp::Found(_)
+        ));
+        assert!(
+            matches!(
+                look(std::slice::from_ref(&board), &mut left),
+                CameUp::BootRom
+            ),
+            "back at any address, it is a boot ROM that enumerated since"
+        );
+        assert!(matches!(
+            look(&[device(Mode::BootRom, 9)], &mut false),
+            CameUp::BootRom
+        ));
     }
 
     /// A FIT the write covers is described under the partitions, in core's words,

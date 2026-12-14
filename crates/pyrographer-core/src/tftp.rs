@@ -1650,7 +1650,7 @@ fn ends_one_transfer(err: &Error) -> bool {
             | Error::NoRoute(_)
             | Error::DeviceRefused { .. }
             | Error::Protocol(_)
-            | Error::Transport(_)
+            | Error::Network(_)
     )
 }
 

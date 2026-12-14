@@ -162,36 +162,32 @@ pub struct Stage {
 
 impl Stage {
     /// Wrap a transport failure with which stage it hit and what the driver was
-    /// doing, keeping the cause's own words.
+    /// doing, keeping the cause.
     fn failed(&self, doing: &str, cause: Error) -> Error {
-        Error::Protocol(format!(
-            "bootstrapping the Ingenic board failed while {doing} for stage '{}': {}",
-            self.name,
-            detail(&cause)
-        ))
+        Error::BootstrapFailed {
+            what: format!(
+                "bootstrapping the Ingenic board failed while {doing} for stage '{}'",
+                self.name
+            ),
+            cause: Box::new(cause),
+            then: None,
+        }
     }
 
     /// Wrap a bulk-upload failure with the offset in the stage where it stopped. A
     /// stage too large for its target memory then reports how many bytes the boot
     /// ROM accepted, not a bare "the write failed".
     fn failed_at(&self, done_in_stage: usize, cause: Error) -> Error {
-        Error::Protocol(format!(
-            "uploading the Ingenic stage '{}' failed at byte {} of {}: {}",
-            self.name,
-            done_in_stage,
-            self.data.len(),
-            detail(&cause)
-        ))
-    }
-}
-
-/// The cause's own message, without re-nesting a `Protocol` error's Display
-/// prefix. The Rockchip driver unwraps the same way, so a wrapped stall reads as
-/// one sentence.
-fn detail(cause: &Error) -> String {
-    match cause {
-        Error::Protocol(message) => message.clone(),
-        other => other.to_string(),
+        Error::BootstrapFailed {
+            what: format!(
+                "uploading the Ingenic stage '{}' failed at byte {} of {}",
+                self.name,
+                done_in_stage,
+                self.data.len()
+            ),
+            cause: Box::new(cause),
+            then: None,
+        }
     }
 }
 
@@ -232,16 +228,15 @@ struct PlanStep<'a> {
 /// A stage1 with a boot header started at its first byte runs the header as code.
 /// That loader is refused before the board is touched.
 ///
-/// [`cancel`](Cancel) is checked before identification, before each bulk chunk, and
-/// again before each stage's start request. A canceled bootstrap therefore stops
-/// between transfers, never mid-transfer, and never starts a stage it has not fully
-/// uploaded. No check follows a start request, so a started stage's settle delay
-/// always runs in full. A cancel after stage1 starts takes effect once stage2's
-/// address and length requests have gone out. A cancel after the last start
-/// request has no effect.
+/// [`cancel`](Cancel) is checked before identification, before each bulk chunk,
+/// again before each stage's start request, and while stage1's delay runs. A canceled
+/// bootstrap therefore stops between transfers, never mid-transfer, and never starts
+/// a stage it has not fully uploaded. A cancel after the jump into U-Boot has no
+/// effect.
 ///
 /// The boot ROM runs a stage1 once per power-up **\[COMMUNITY\]**. A bootstrap that
-/// fails after stage1 started says to power-cycle the board before trying again.
+/// fails or is canceled after stage1 started says to power-cycle the board before
+/// trying again.
 ///
 /// The caller records the returned [`BootRomIdentity`] as the board's identity,
 /// and arms the write gate with it through a [`CarriedIdentity`]. This is the only
@@ -259,6 +254,15 @@ pub async fn download_boot<T: Transport>(
             "the Ingenic loader has an empty stage1, so there is no DRAM-init code to upload"
                 .to_string(),
         ));
+    }
+    if let Some(stage2) = &loader.stage2
+        && stage2.data.is_empty()
+    {
+        return Err(Error::InvalidRequest(format!(
+            "the stage2 '{}' is empty. Nothing would be loaded, and the board would jump into \
+             DRAM that holds no code",
+            stage2.name
+        )));
     }
     check_stage1(&loader.stage1)?;
     if cancel.is_canceled() {
@@ -337,7 +341,7 @@ pub async fn download_boot<T: Transport>(
         let mut done_in_stage = 0usize;
         for chunk in payload.chunks(BULK_CHUNK) {
             if cancel.is_canceled() {
-                return Err(Error::Canceled);
+                return Err(hint(stage1_started, Error::Canceled));
             }
             transport
                 .write_bulk(chunk)
@@ -352,7 +356,7 @@ pub async fn download_boot<T: Transport>(
         }
 
         if cancel.is_canceled() {
-            return Err(Error::Canceled);
+            return Err(hint(stage1_started, Error::Canceled));
         }
         if step.into_uboot {
             // The CPU has to see U-Boot rather than stale cache lines, so the
@@ -377,7 +381,14 @@ pub async fn download_boot<T: Transport>(
             stage1_started = true;
         }
 
-        crate::progress::settle(stage.settle_ms).await;
+        if step.into_uboot {
+            // The bootstrap is over, so a cancel here has nothing left to stop.
+            crate::progress::settle(stage.settle_ms).await;
+        } else {
+            crate::progress::settle_unless(stage.settle_ms, cancel)
+                .await
+                .map_err(|cause| hint(true, cause))?;
+        }
     }
 
     progress(Progress::Finished { done_bytes: done });
@@ -417,11 +428,22 @@ fn power_cycle_first(identity: &BootRomIdentity, error: Error) -> Error {
     } else {
         ""
     };
-    Error::Protocol(format!(
-        "{}. The boot ROM runs a stage1 once per power-up, so power the board off and on again \
-         before trying again.{unread}",
-        detail(&error)
-    ))
+    let then = format!(
+        "The boot ROM runs a stage1 once per power-up, so power the board off and on again \
+         before trying again.{unread}"
+    );
+    match error {
+        Error::BootstrapFailed { what, cause, .. } => Error::BootstrapFailed {
+            what,
+            cause,
+            then: Some(then),
+        },
+        cause => Error::BootstrapFailed {
+            what: "the bootstrap stopped after stage1 had started".to_string(),
+            cause: Box::new(cause),
+            then: Some(then),
+        },
+    }
 }
 
 /// Ask the boot ROM who it is: its `VR_GET_CPU_INFO` magic, its SoC ID register,
@@ -538,6 +560,19 @@ impl CarriedIdentity {
     pub fn fits(&self, device: &DeviceInfo) -> bool {
         device.vendor == Vendor::Ingenic
             && device.mode == Mode::Dfu
+            && device.bus_id == self.bus_id
+            && device.port_chain == self.port_chain
+    }
+
+    /// Whether `device` is an Ingenic boot ROM on the port the identity is bound to.
+    ///
+    /// Once the boot ROM that was bootstrapped has left the bus, a boot ROM there
+    /// again is a board that reset, or another board. The identity is no longer known
+    /// to be that board's, so a front-end waiting for the gadget gives up on seeing
+    /// one.
+    pub fn on_its_port_again(&self, device: &DeviceInfo) -> bool {
+        device.vendor == Vendor::Ingenic
+            && device.mode == Mode::BootRom
             && device.bus_id == self.bus_id
             && device.port_chain == self.port_chain
     }
@@ -917,11 +952,94 @@ mod tests {
         script.push(Step::StallControlOut);
         let (result, transport) = run(&loader, script);
         transport.assert_drained();
-        let Err(Error::Protocol(why)) = result else {
-            panic!("a failed stage2: {result:?}");
-        };
+        let why = result.expect_err("a failed stage2").to_string();
         assert!(why.contains("stalled control OUT"), "{why}");
         assert!(why.contains("power the board off and on again"), "{why}");
+    }
+
+    /// A cancel after stage1 started costs the same power cycle a failure does, and
+    /// says so. It is still a cancel underneath.
+    #[test]
+    fn a_cancel_after_stage1_started_says_to_power_cycle() {
+        let stage1 = Stage {
+            settle_ms: 200,
+            ..stage(
+                "spl.bin",
+                vec![0x11; 32],
+                STAGE1_LOAD_ADDRESS,
+                STAGE1_LOAD_ADDRESS,
+            )
+        };
+        let mut steps = expect_identify();
+        steps.extend(expect_stage1(&stage1));
+        let loader = IngenicLoader {
+            stage1,
+            stage2: Some(stage(
+                "uboot.bin",
+                vec![0x22; 32],
+                UBOOT_LOAD_ADDRESS,
+                UBOOT_LOAD_ADDRESS,
+            )),
+        };
+        let mut transport = ScriptedTransport::new(steps);
+        let cancel = Cancel::new();
+        let from_progress = cancel.clone();
+        // The last byte of stage1 is up, and its start request follows. The cancel
+        // lands while the delay after it runs.
+        let mut canceling = move |event| {
+            if matches!(event, Progress::Advanced { done_bytes: 32, .. }) {
+                let cancel = from_progress.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    cancel.cancel();
+                });
+            }
+        };
+        let error = pollster::block_on(download_boot(
+            &mut transport,
+            &loader,
+            &mut canceling,
+            &cancel,
+        ))
+        .expect_err("canceled");
+        assert!(
+            matches!(&error, Error::BootstrapFailed { cause, .. } if matches!(**cause, Error::Canceled)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("power the board off"), "{error}");
+        transport.assert_drained();
+    }
+
+    /// A stage2 with no bytes is refused before the board is touched. Nothing would
+    /// be loaded, and the jump would run whatever DRAM held.
+    #[test]
+    fn an_empty_stage2_is_refused() {
+        let loader = IngenicLoader {
+            stage1: stage(
+                "spl.bin",
+                vec![0x11; 32],
+                STAGE1_LOAD_ADDRESS,
+                STAGE1_LOAD_ADDRESS,
+            ),
+            stage2: Some(stage(
+                "uboot.bin",
+                Vec::new(),
+                UBOOT_LOAD_ADDRESS,
+                UBOOT_LOAD_ADDRESS,
+            )),
+        };
+        let mut transport = ScriptedTransport::new(Vec::new());
+        let error = pollster::block_on(download_boot(
+            &mut transport,
+            &loader,
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("nothing to load");
+        assert!(
+            error.to_string().contains("'uboot.bin' is empty"),
+            "{error}"
+        );
     }
 
     /// A failure before stage1 starts costs no power cycle, and says nothing about
@@ -942,9 +1060,7 @@ mod tests {
         script.push(Step::StallControlOut);
         let (result, transport) = run(&loader, script);
         transport.assert_drained();
-        let Err(Error::Protocol(why)) = result else {
-            panic!("a refused address: {result:?}");
-        };
+        let why = result.expect_err("a refused address").to_string();
         assert!(!why.contains("power"), "{why}");
     }
 
@@ -1056,6 +1172,10 @@ mod tests {
         let mut elsewhere = board(Mode::Dfu, 9, vec![1, 4]);
         elsewhere.bus_id = "4".to_string();
         assert!(!carried.fits(&elsewhere), "another bus");
+
+        assert!(carried.on_its_port_again(&board(Mode::BootRom, 9, vec![1, 4])));
+        assert!(!carried.on_its_port_again(&board(Mode::BootRom, 9, vec![1, 3])));
+        assert!(!carried.on_its_port_again(&board(Mode::Dfu, 9, vec![1, 4])));
     }
 
     /// A board whose port is not known carries nothing, because nothing could tie

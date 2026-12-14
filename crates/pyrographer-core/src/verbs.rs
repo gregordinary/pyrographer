@@ -2604,7 +2604,7 @@ async fn write_windows_inner<T: Transport, S: Transport>(
     // loop.
     let read_back = agent.read_back();
     if let ReadBack::Impossible(why) = read_back {
-        return Err(Error::NotImplemented(why));
+        return Err(Error::Unsupported(why));
     }
 
     let sector_size = u64::from(agent.sector_size());
@@ -6037,7 +6037,7 @@ mod tests {
             &Cancel::new(),
         ))
         .expect_err("an unverifiable write is not made");
-        assert!(matches!(error, Error::NotImplemented(_)), "{error:?}");
+        assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
     }
 
     /// The DFU write refusal names the gate that is shut.
@@ -6087,8 +6087,7 @@ mod tests {
             .expect("a DFU plan");
         assert_eq!(plan.read_back, ReadBack::AfterCommit);
 
-        let rockusb =
-            FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(scripted_plan(1))));
+        let rockusb = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(Vec::new())));
         assert_eq!(rockusb.read_back(), ReadBack::PerWindow);
     }
 
@@ -8522,7 +8521,7 @@ mod tests {
         let mut agent = dfu_board(1, 0, Vec::new());
         let error = pollster::block_on(switch_storage(&mut agent, rockusb::StorageMedium::Sd0))
             .expect_err("nothing to switch");
-        assert!(matches!(error, Error::NotImplemented(_)), "{error:?}");
+        assert!(matches!(error, Error::Unsupported(_)), "{error:?}");
         assert_eq!(agent.known_medium(), KnownMedium::NotAsked);
     }
 
