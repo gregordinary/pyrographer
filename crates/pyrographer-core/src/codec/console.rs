@@ -496,8 +496,9 @@ pub fn unescape(pattern: &str) -> Result<Vec<u8>, String> {
                 let (Some(hi), Some(lo)) = (hi, lo) else {
                     return Err("\\x needs two hex digits, as in \\x1b".to_string());
                 };
-                let byte = u8::from_str_radix(&format!("{hi}{lo}"), 16)
-                    .map_err(|_| format!("\\x{hi}{lo} is not two hex digits"))?;
+                let byte = super::hex_u64(&format!("{hi}{lo}"))
+                    .and_then(|byte| u8::try_from(byte).ok())
+                    .ok_or_else(|| format!("\\x{hi}{lo} is not two hex digits"))?;
                 out.push(byte);
             }
             Some(other) => {

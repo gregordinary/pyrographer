@@ -169,8 +169,9 @@ pub fn parse_number(value: &str) -> Option<u64> {
         .strip_prefix("0x")
         .or_else(|| value.strip_prefix("0X"))
     {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None => value.parse().ok(),
+        Some(hex) => super::hex_u64(hex),
+        None if super::is_decimal(value) => value.parse().ok(),
+        None => None,
     }
 }
 

@@ -439,16 +439,7 @@ impl Label {
     /// character, and each byte that is not UTF-8, is replaced by `U+FFFD`.
     pub fn text(&self) -> String {
         let end = self.0.iter().position(|&b| b == 0).unwrap_or(LABEL_LEN);
-        String::from_utf8_lossy(&self.0[..end])
-            .chars()
-            .map(|c| {
-                if c.is_control() {
-                    char::REPLACEMENT_CHARACTER
-                } else {
-                    c
-                }
-            })
-            .collect::<String>()
+        super::printable(&String::from_utf8_lossy(&self.0[..end]))
             .trim()
             .to_string()
     }

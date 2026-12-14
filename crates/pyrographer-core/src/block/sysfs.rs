@@ -17,8 +17,6 @@
 //! The thin readers that fetch this text from a real `/sys` are in the parent
 //! module. Everything here is pure.
 
-use std::collections::BTreeMap;
-
 /// Where a block device sits: the transport it is attached through, as far as its
 /// position in the sysfs tree reveals.
 ///
@@ -74,10 +72,13 @@ impl Bus {
 
 /// Read the bus out of a device's resolved sysfs path.
 ///
-/// It checks the most specific bus first. A USB disk's path runs through both
-/// `/usb` and `/scsi`, because a USB mass-storage bridge presents a SCSI device.
+/// It checks the most specific bus first. A USB disk's path runs through a SCSI
+/// host and target too, because a USB mass-storage bridge presents a SCSI device.
 /// What a report needs about such a disk is that it is removable and on a cable,
-/// so it reads as [`Usb`](Bus::Usb).
+/// so it reads as [`Usb`](Bus::Usb). A SATA disk's path runs through `ataN`
+/// before its SCSI host, and reads as [`Ata`](Bus::Ata). What is left with a
+/// SCSI host and target in its path (SAS, a SCSI card, iSCSI) is
+/// [`Scsi`](Bus::Scsi).
 pub fn bus_from_path(path: &str) -> Bus {
     for (needle, bus) in [
         ("/usb", Bus::Usb),
@@ -85,16 +86,30 @@ pub fn bus_from_path(path: &str) -> Bus {
         ("/virtio", Bus::Virtio),
         ("/mmc_host", Bus::Mmc),
         ("/ata", Bus::Ata),
-        ("/scsi", Bus::Scsi),
     ] {
         if path.contains(needle) {
             return bus;
         }
     }
+    if has_scsi_target(path) {
+        return Bus::Scsi;
+    }
     if path.contains("/virtual/") {
         return Bus::Virtual;
     }
     Bus::Unknown
+}
+
+/// Whether a sysfs path runs through a SCSI host and, below it, one of its
+/// targets: `.../host2/target2:0:0/...`, which is how the kernel places every
+/// SCSI disk. A SAS disk has its port and end device between the two.
+fn has_scsi_target(path: &str) -> bool {
+    let mut components = path.split('/');
+    components.any(|component| {
+        component
+            .strip_prefix("host")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    }) && components.any(|component| component.starts_with("target"))
 }
 
 /// An SD/MMC device's bus, from its card's `device/type` attribute.
@@ -120,17 +135,7 @@ pub fn mmc_bus(card_type: Option<&str>) -> Bus {
 /// header's name. Surrounding whitespace is trimmed first.
 pub fn printable(text: &str) -> Option<String> {
     let text = text.trim();
-    (!text.is_empty()).then(|| {
-        text.chars()
-            .map(|c| {
-                if c.is_control() {
-                    char::REPLACEMENT_CHARACTER
-                } else {
-                    c
-                }
-            })
-            .collect()
-    })
+    (!text.is_empty()).then(|| crate::codec::printable(text))
 }
 
 /// The first fact that differs between a device as it was listed and as it is
@@ -156,44 +161,116 @@ pub fn changed(listed: &[(&str, String)], now: &[(&str, String)]) -> Option<Stri
 /// the device.
 pub const SYSFS_SECTOR: u64 = 512;
 
-/// Every mounted filesystem, as `major:minor` to mount point.
+/// One line of `/proc/self/mountinfo`, as far as the guard reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    /// The filesystem's device number, `major:minor`.
+    ///
+    /// A filesystem with no single block device has an anonymous number, major
+    /// `0`. It names no device in `/sys/dev/block`. btrfs, ZFS, bcachefs, overlay,
+    /// NFS and every virtual filesystem have one.
+    pub number: String,
+    /// Where it is mounted, with the kernel's octal escapes undone.
+    pub point: String,
+    /// The filesystem type, such as `ext4` or `btrfs`.
+    pub fs_type: String,
+    /// What it was mounted from, as the filesystem names it: a device path, a
+    /// dataset name, or a word such as `proc`. Octal escapes undone.
+    pub source: String,
+}
+
+impl Mount {
+    /// Whether the device number is anonymous, so the device has to be found
+    /// another way. See [`number`](Self::number).
+    pub fn is_anonymous(&self) -> bool {
+        self.number.starts_with("0:")
+    }
+}
+
+/// Every mounted filesystem, in the order `/proc/self/mountinfo` lists them.
 ///
-/// It reads `/proc/self/mountinfo`, whose third field is the device number. So a
-/// mount is matched to a device **by number**, not by the source path. The source
-/// path can be a symlink, a bind mount, or absent entirely.
-///
-/// The first mount of a device wins, which affects only what a report prints. A
-/// device mounted twice is held either way, and the refusal depends only on whether
-/// it is held.
-pub fn parse_mountinfo(text: &str) -> BTreeMap<String, String> {
-    let mut table = BTreeMap::new();
+/// A mount is matched to a device **by number** where the number names one. The
+/// source path can be a symlink, a bind mount, or absent entirely. A device
+/// mounted at several places appears once for each.
+pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
+    let mut mounts = Vec::new();
     for line in text.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         // Fields are 1-indexed in the kernel's documentation: 3 is the device
-        // number and 5 is the mount point.
-        if fields.len() >= 5 {
-            table
-                .entry(fields[2].to_string())
-                .or_insert_with(|| fields[4].to_string());
+        // number and 5 is the mount point. Optional fields follow, up to a lone
+        // `-`, and then the filesystem type and the source.
+        if fields.len() < 5 {
+            continue;
         }
+        let (fs_type, source) = match fields.iter().position(|field| *field == "-") {
+            Some(dash) => (
+                fields.get(dash + 1).copied().unwrap_or_default(),
+                fields.get(dash + 2).copied().unwrap_or_default(),
+            ),
+            None => ("", ""),
+        };
+        mounts.push(Mount {
+            number: fields[2].to_string(),
+            point: unescape_octal(fields[4]),
+            fs_type: fs_type.to_string(),
+            source: unescape_octal(source),
+        });
     }
-    table
+    mounts
 }
 
-/// The device number `/` is mounted from.
-///
-/// On any ordinary desktop this is **not a disk**: it is routinely a
-/// device-mapper target, built through several layers on a disk.
-/// [`physical_disks_under`] turns this answer into the disks a write guard
-/// refuses.
-pub fn root_device_number(mountinfo: &str) -> Option<String> {
-    for line in mountinfo.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        if fields.len() >= 5 && fields[4] == "/" {
-            return Some(fields[2].to_string());
+/// Undo the kernel's escapes in a mountinfo field: a space as `\040`, a tab as
+/// `\011`, a newline as `\012` and a backslash as `\134`.
+pub fn unescape_octal(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let digits = bytes.get(at + 1..at + 4);
+        match digits {
+            Some(digits)
+                if bytes[at] == b'\\' && digits.iter().all(|d| (b'0'..=b'7').contains(d)) =>
+            {
+                let value = digits
+                    .iter()
+                    .fold(0u32, |value, d| value * 8 + u32::from(d - b'0'));
+                match u8::try_from(value) {
+                    Ok(byte) => out.push(byte),
+                    Err(_) => out.extend_from_slice(&bytes[at..at + 4]),
+                }
+                at += 4;
+            }
+            _ => {
+                out.push(bytes[at]);
+                at += 1;
+            }
         }
     }
-    None
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The mount `/` is mounted from.
+///
+/// On any ordinary desktop its device is **not a disk**: it is routinely a
+/// device-mapper target, built through several layers on a disk.
+/// [`physical_disks_under`] turns its device into the disks a write guard
+/// refuses.
+pub fn root_mount(mounts: &[Mount]) -> Option<&Mount> {
+    mounts.iter().find(|mount| mount.point == "/")
+}
+
+/// The devices of the btrfs filesystem that holds `name`, given the listing of
+/// `/sys/fs/btrfs`: each filesystem's UUID with the kernel names in its
+/// `devices/` directory.
+///
+/// A btrfs filesystem can span several devices, and its mount names only one of
+/// them as its source. Every device of it holds the filesystem. `None` when no
+/// listed filesystem holds `name`.
+pub fn btrfs_members(filesystems: &[(String, Vec<String>)], name: &str) -> Option<Vec<String>> {
+    filesystems
+        .iter()
+        .find(|(_, devices)| devices.iter().any(|device| device == name))
+        .map(|(_, devices)| devices.clone())
 }
 
 /// Whether a mount point belongs to the running system, rather than to media
@@ -234,7 +311,7 @@ pub fn parse_swaps(text: &str) -> Vec<String> {
 ///
 /// It is a seam, so that [`physical_disks_under`] can be tested against topologies
 /// a test describes. The real implementation reads `/sys`, and the tests supply a
-/// map. Both answer the same four questions, which are the only ones the walk
+/// map. Both answer the same questions, which are the only ones the walk
 /// asks.
 pub trait Topology {
     /// What this device is built on: the contents of its `slaves/` directory.
@@ -319,9 +396,12 @@ impl Reached {
     /// Whether the topology was established completely.
     ///
     /// `false` means a caller must refuse rather than trust
-    /// [`disks`](Reached::disks), which is necessarily incomplete.
+    /// [`disks`](Reached::disks), which is necessarily incomplete. A walk that
+    /// reached no disk at all is incomplete too. Every block device rests on at
+    /// least one disk, so an empty answer is a tree this walk could not follow,
+    /// such as a cycle.
     pub fn is_complete(&self) -> bool {
-        self.unresolved.is_empty()
+        self.unresolved.is_empty() && !self.disks.is_empty()
     }
 }
 
@@ -380,12 +460,15 @@ pub fn physical_disks_under<T: Topology + ?Sized>(tree: &T, device: &str) -> Rea
             return;
         }
 
-        // A partition resolves to the disk that carries it -- and if it cannot,
-        // that is recorded rather than papered over. Reporting the partition as
-        // a disk of its own would leave the real disk unrefused.
+        // A partition resolves to the device that carries it, and the walk goes
+        // on from there. That device can be composed itself: a partitioned RAID
+        // array (`md126p2`, as every Intel IMSM array is), or a partitioned
+        // bcache device. Ending at it would name the array as the disk and leave
+        // its members unrefused. If the parent cannot be determined, that is
+        // recorded rather than papered over.
         if tree.is_partition(name) {
             match tree.partition_parent(name) {
-                Some(disk) => push_unique(&mut out.disks, &disk),
+                Some(disk) => walk(tree, &disk, out, seen),
                 None => push_unique(&mut out.unresolved, name),
             }
             return;
@@ -434,34 +517,44 @@ pub fn rests_on_any<T: Topology + ?Sized>(tree: &T, device: &str, disks: &[Strin
     reached.disks.iter().any(|d| disks.iter().any(|s| s == d))
 }
 
-/// Every physical disk carrying a mounted filesystem, given a way to turn a
-/// device number into a name.
+/// Every physical disk carrying one of `mounts`, given a way to name a mount's
+/// devices.
 ///
 /// Only the booted disk is refused with no override. A disk carrying any mount is
 /// in use, and a plan that names one says so.
+///
+/// A mount whose devices cannot be named is skipped. A virtual filesystem has
+/// none, and `O_EXCL` still refuses a device a mount holds. A walk that cannot be
+/// completed from a device that was named is `None`. A list with a gap in it
+/// would read as permission for what is missing.
 pub fn disks_with_mounts<T: Topology + ?Sized>(
     tree: &T,
-    mounts: &BTreeMap<String, String>,
-    name_of: impl Fn(&str) -> Option<String>,
-) -> Vec<String> {
+    mounts: &[&Mount],
+    names_of: impl Fn(&Mount) -> Option<Vec<String>>,
+) -> Option<Vec<String>> {
     let mut found: Vec<String> = Vec::new();
-    for number in mounts.keys() {
-        let Some(name) = name_of(number) else {
+    for mount in mounts {
+        let Some(names) = names_of(mount) else {
             continue;
         };
-        for disk in physical_disks_under(tree, &name).disks {
-            if !found.contains(&disk) {
-                found.push(disk);
+        for name in names {
+            let reached = physical_disks_under(tree, &name);
+            if !reached.is_complete() {
+                return None;
+            }
+            for disk in reached.disks {
+                push_unique(&mut found, &disk);
             }
         }
     }
     found.sort();
-    found
+    Some(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// A serial or a model is printed as the device gave it, less what could
     /// drive a terminal, and a blank one is no serial at all.
@@ -677,9 +770,43 @@ mod tests {
             present: ["dm-0", "dm-1"].iter().map(|s| s.to_string()).collect(),
         };
         // The answer names no disk -- there is none under a cycle -- and the
-        // point is that it returns at all. A caller reads "no disks" as a
-        // refusal, never as permission.
-        assert!(physical_disks_under(&tree, "dm-0").disks.is_empty());
+        // point is that it returns at all. An answer with no disk is not a
+        // complete one, so the rule refuses.
+        let reached = physical_disks_under(&tree, "dm-0");
+        assert!(reached.disks.is_empty());
+        assert!(!reached.is_complete());
+        assert!(
+            rests_on_any(&tree, "dm-0", &["sda".to_string()]),
+            "a walk that reached no disk refuses rather than permits"
+        );
+    }
+
+    /// A partition of a composed device is walked through to the members. `/` on
+    /// `md126p2`, a partition of an array over `sda` and `sdb`, rests on both
+    /// disks, and both are refused.
+    #[test]
+    fn a_partitioned_array_resolves_to_its_members() {
+        let tree = Described {
+            slaves: [(
+                "md126".to_string(),
+                vec!["sda".to_string(), "sdb".to_string()],
+            )]
+            .into_iter()
+            .collect(),
+            partitions: [("md126p2".to_string(), "md126".to_string())]
+                .into_iter()
+                .collect(),
+            present: ["md126", "md126p2", "sda", "sdb"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        let reached = physical_disks_under(&tree, "md126p2");
+        assert_eq!(reached.disks, vec!["sda".to_string(), "sdb".to_string()]);
+        assert!(reached.is_complete());
+        assert!(rests_on_any(&tree, "sda", &reached.disks));
+        assert!(rests_on_any(&tree, "sdb", &reached.disks));
+        assert!(rests_on_any(&tree, "md126", &reached.disks));
     }
 
     /// A name the kernel does not know resolves to nothing, rather than being
@@ -862,23 +989,100 @@ mod tests {
 30 1 253:1 / / rw,relatime shared:1 - ext4 /dev/mapper/data-root rw
 40 30 259:1 / /boot/efi rw shared:9 - vfat /dev/nvme0n1p1 rw";
         let mounts = parse_mountinfo(text);
-        assert_eq!(mounts.get("253:1").map(String::as_str), Some("/"));
-        assert_eq!(mounts.get("259:1").map(String::as_str), Some("/boot/efi"));
-        assert_eq!(root_device_number(text).as_deref(), Some("253:1"));
+        let root = root_mount(&mounts).expect("a root line");
+        assert_eq!(root.number, "253:1");
+        assert_eq!(root.fs_type, "ext4");
+        assert!(!root.is_anonymous());
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.number == "259:1" && m.point == "/boot/efi")
+        );
+        assert!(
+            mounts
+                .iter()
+                .any(|m| m.point == "/proc" && m.is_anonymous())
+        );
     }
 
     /// The device number in a mountinfo line identifies the device, and the source
     /// path does not. `/dev/mapper/data-root` is a symlink.
     #[test]
     fn the_root_is_found_by_number_not_by_its_source_path() {
-        let text = "30 1 253:1 / / rw - ext4 /dev/mapper/some-alias rw";
-        assert_eq!(root_device_number(text).as_deref(), Some("253:1"));
+        let mounts = parse_mountinfo("30 1 253:1 / / rw - ext4 /dev/mapper/some-alias rw");
+        assert_eq!(
+            root_mount(&mounts).map(|m| m.number.as_str()),
+            Some("253:1")
+        );
     }
 
     #[test]
     fn a_mountinfo_without_a_root_line_answers_none() {
-        let text = "25 30 0:22 / /proc rw - proc proc rw";
-        assert_eq!(root_device_number(text), None);
+        let mounts = parse_mountinfo("25 30 0:22 / /proc rw - proc proc rw");
+        assert_eq!(root_mount(&mounts), None);
+    }
+
+    /// A btrfs root has an anonymous device number, and its source names the
+    /// device. Optional fields before the `-` do not shift what follows it.
+    #[test]
+    fn a_btrfs_root_is_read_with_its_source() {
+        let text = "\
+62 1 0:31 /root / rw,relatime shared:1 master:2 - btrfs /dev/nvme0n1p3 rw,ssd,subvol=/root";
+        let mounts = parse_mountinfo(text);
+        let root = root_mount(&mounts).expect("a root line");
+        assert!(root.is_anonymous());
+        assert_eq!(root.fs_type, "btrfs");
+        assert_eq!(root.source, "/dev/nvme0n1p3");
+    }
+
+    /// Every mount of a device is kept, and the kernel's escapes in a mount
+    /// point are undone.
+    #[test]
+    fn every_mount_is_kept_and_its_escapes_undone() {
+        let text = "\
+40 30 8:17 / /media/you/MY\\040CARD rw - vfat /dev/sdb1 rw
+41 30 8:17 / /srv/card rw - vfat /dev/sdb1 rw";
+        let mounts = parse_mountinfo(text);
+        let points: Vec<&str> = mounts.iter().map(|m| m.point.as_str()).collect();
+        assert_eq!(points, ["/media/you/MY CARD", "/srv/card"]);
+        assert_eq!(unescape_octal("a\\134b\\011c"), "a\\b\tc");
+        assert_eq!(unescape_octal("no\\9escape\\04"), "no\\9escape\\04");
+    }
+
+    /// A multi-device btrfs filesystem is held by every device in it, whichever
+    /// one its mount names.
+    #[test]
+    fn a_btrfs_filesystem_names_all_its_devices() {
+        let listing = vec![
+            ("1111".to_string(), vec!["sda2".to_string()]),
+            (
+                "2222".to_string(),
+                vec!["nvme0n1p3".to_string(), "sdb1".to_string()],
+            ),
+        ];
+        assert_eq!(
+            btrfs_members(&listing, "sdb1"),
+            Some(vec!["nvme0n1p3".to_string(), "sdb1".to_string()])
+        );
+        assert_eq!(btrfs_members(&listing, "sdc1"), None);
+    }
+
+    /// A mount whose walk cannot be completed refuses the whole list, rather
+    /// than handing back the disks it did reach.
+    #[test]
+    fn a_mount_that_cannot_be_walked_refuses_the_list() {
+        let tree = Described::lvm_over_luks();
+        let mounts = parse_mountinfo("40 30 8:99 / /boot rw - ext4 /dev/sdz1 rw");
+        let refs: Vec<&Mount> = mounts.iter().collect();
+        assert_eq!(
+            disks_with_mounts(&tree, &refs, |_| Some(vec!["sdz".to_string()])),
+            None
+        );
+        assert_eq!(
+            disks_with_mounts(&tree, &refs, |_| None),
+            Some(Vec::new()),
+            "a mount with no device to name is skipped"
+        );
     }
 
     #[test]
@@ -896,8 +1100,8 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
 
     #[test]
     fn a_desktops_automount_of_somebodys_media_is_not_the_running_system() {
-        assert!(!is_system_mount("/media/gregordinary/df673c1c-5b24"));
-        assert!(!is_system_mount("/run/media/gregordinary/sdcard"));
+        assert!(!is_system_mount("/media/you/df673c1c-5b24"));
+        assert!(!is_system_mount("/run/media/you/sdcard"));
         assert!(!is_system_mount("/mnt/scratch"));
         assert!(!is_system_mount("/media"));
     }
@@ -953,7 +1157,20 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
                 Bus::Mmc,
             ),
             (
+                "/sys/devices/pci0000:00/0000:00:03.0/0000:05:00.0/host2/port-2:0/end_device-2:0/\
+                 target2:0:0/2:0:0:0/block/sdc",
+                Bus::Scsi,
+            ),
+            (
+                "/sys/devices/platform/host7/session1/target7:0:0/7:0:0:1/block/sdd",
+                Bus::Scsi,
+            ),
+            (
                 "/sys/devices/something/entirely/new/block/xda",
+                Bus::Unknown,
+            ),
+            (
+                "/sys/devices/platform/hostess/targeted/block/xdb",
                 Bus::Unknown,
             ),
         ] {
@@ -973,13 +1190,16 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
         assert_eq!(Bus::Sd.name(), "sd");
     }
 
-    /// A USB disk's path runs through both `/usb` and `/scsi`, because the
+    /// A USB disk's path runs through both `/usb` and a SCSI host, because the
     /// bridge presents a SCSI device. What a report needs is that the disk is on a
     /// cable, so it reads as USB.
     #[test]
     fn a_usb_disk_reads_as_usb_rather_than_scsi() {
         let path = "/sys/devices/pci0000:00/usb2/2-1/host6/target6:0:0/6:0:0:0/block/sdb";
-        assert!(path.contains("scsi") || path.contains("host"));
+        assert!(
+            has_scsi_target(path),
+            "the path does run through a SCSI host"
+        );
         assert_eq!(bus_from_path(path), Bus::Usb);
     }
 }

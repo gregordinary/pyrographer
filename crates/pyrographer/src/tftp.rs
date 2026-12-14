@@ -294,6 +294,9 @@ pub(super) fn hex_address(text: &str) -> std::result::Result<u64, String> {
         .strip_prefix("0x")
         .or_else(|| text.strip_prefix("0X"))
         .unwrap_or(text);
+    if !pyrographer_core::codec::is_hex(digits) {
+        return Err(format!("{text:?} is not a hexadecimal address"));
+    }
     u64::from_str_radix(digits, 16)
         .map_err(|e| format!("{text:?} is not a hexadecimal address: {e}"))
 }
@@ -821,7 +824,7 @@ struct ReceiveArgs {
 /// Read a CRC-32 written as eight hex digits, with or without `0x`.
 fn crc32_value(text: &str) -> std::result::Result<u32, String> {
     let digits = text.strip_prefix("0x").unwrap_or(text);
-    if digits.len() != 8 {
+    if digits.len() != 8 || !pyrographer_core::codec::is_hex(digits) {
         return Err(format!(
             "{text:?} is not a CRC-32, which is eight hex digits"
         ));

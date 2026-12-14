@@ -163,3 +163,73 @@ pub mod uimage;
 pub mod wire;
 pub mod xmodem;
 pub mod zip;
+
+/// `text` with every control character replaced by the replacement character,
+/// U+FFFD.
+///
+/// A name read from a device or a file is shown to a person: a partition's name,
+/// a package's model, a volume's label. A control character in one is acted on by
+/// the terminal that prints it. An escape sequence in a crafted partition name or
+/// firmware package could move the cursor and rewrite the lines of a plan above
+/// its prompt. Every such name is passed through this where it is decoded, so no
+/// front-end has to remember to.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Whether `digits` is one or more hexadecimal digits, and nothing else.
+///
+/// std's `from_str_radix` also takes a leading `+`, so `"+B"` reads as eleven and
+/// `"0x+10"` as sixteen once its prefix is stripped. A number a device, a file or a
+/// person writes is never either, and every hexadecimal parser here asks this first.
+pub fn is_hex(digits: &str) -> bool {
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `digits` is one or more decimal digits, and nothing else: the decimal
+/// counterpart of [`is_hex`], since `str::parse` takes a leading `+` too.
+pub fn is_decimal(digits: &str) -> bool {
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `digits` as a hexadecimal number, or `None` where it is not one ([`is_hex`]) or
+/// does not fit 64 bits.
+pub fn hex_u64(digits: &str) -> Option<u64> {
+    if !is_hex(digits) {
+        return None;
+    }
+    u64::from_str_radix(digits, 16).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    /// A sign is not a digit, in either base.
+    #[test]
+    fn a_number_is_its_digits_and_nothing_else() {
+        assert_eq!(super::hex_u64("1f"), Some(0x1f));
+        assert_eq!(super::hex_u64("+1f"), None);
+        assert_eq!(super::hex_u64(""), None);
+        assert!(super::is_decimal("42"));
+        assert!(!super::is_decimal("+42"));
+        assert!(!super::is_decimal(""));
+    }
+
+    /// A control character becomes the replacement character, and everything else
+    /// is kept as it was.
+    #[test]
+    fn a_control_character_is_not_passed_to_a_terminal() {
+        assert_eq!(
+            super::printable("boot\x1b[2J\u{7f}\u{9b}A"),
+            "boot\u{fffd}[2J\u{fffd}\u{fffd}A"
+        );
+        assert_eq!(super::printable("rootfs ä"), "rootfs ä");
+    }
+}

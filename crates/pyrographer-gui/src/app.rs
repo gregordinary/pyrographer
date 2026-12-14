@@ -2999,7 +2999,7 @@ impl App {
                 .strip_prefix("0x")
                 .or_else(|| typed.strip_prefix("0X"))
                 .unwrap_or(typed);
-            u64::from_str_radix(digits, 16).map_err(|_| {
+            pyrographer_core::codec::hex_u64(digits).ok_or_else(|| {
                 Error::InvalidRequest(format!(
                     "{what} is hexadecimal, as U-Boot writes it, like 0x81800000, and {typed:?} \
                      is not"
@@ -3563,6 +3563,9 @@ pub(crate) fn parse_load_address(s: &str) -> std::result::Result<u32, String> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
+    if !pyrographer_core::codec::is_hex(digits) {
+        return Err(format!("'{s}' is not a 32-bit hex address"));
+    }
     u32::from_str_radix(digits, 16).map_err(|e| format!("'{s}' is not a 32-bit hex address: {e}"))
 }
 

@@ -610,7 +610,7 @@ impl<S: Serial, N: Datagram> UBootAgent<S, N> {
         let loadaddr = prompt.note(loadaddr)?;
         let loadaddr = loadaddr
             .as_deref()
-            .and_then(|value| u64::from_str_radix(value.trim_start_matches("0x"), 16).ok())
+            .and_then(|value| crate::codec::hex_u64(value.trim().trim_start_matches("0x")))
             .ok_or_else(|| {
                 Error::Protocol(format!(
                     "the loader's loadaddr is {}, which is not an address to load into",

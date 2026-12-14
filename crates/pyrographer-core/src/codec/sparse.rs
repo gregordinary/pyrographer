@@ -433,6 +433,11 @@ pub fn split_raw(len: u64, block_size: u32, limit: u64) -> Result<Vec<Split>> {
             "an empty image has nothing to send".to_string(),
         ));
     }
+    if block_size == 0 {
+        return Err(Error::InvalidRequest(
+            "a sparse block of no bytes cannot carry an image".to_string(),
+        ));
+    }
     let block = u64::from(block_size);
     let total_blocks = u32::try_from(len.div_ceil(block)).map_err(|_| {
         Error::InvalidRequest(format!(

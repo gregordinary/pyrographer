@@ -598,11 +598,12 @@ fn number(field: &str, lineno: usize) -> Result<u64> {
         .strip_prefix("0x")
         .or_else(|| field.strip_prefix("0X"))
     {
-        Some(hex) => u64::from_str_radix(hex, 16),
-        None => field.parse::<u64>(),
+        Some(hex) => crate::codec::hex_u64(hex),
+        None if crate::codec::is_decimal(field) => field.parse::<u64>().ok(),
+        None => None,
     };
 
-    parsed.map_err(|_| {
+    parsed.ok_or_else(|| {
         Error::InvalidRequest(format!(
             "layout line {lineno}: '{field}' is not a number of sectors"
         ))

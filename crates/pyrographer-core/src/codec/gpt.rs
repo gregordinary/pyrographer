@@ -593,28 +593,35 @@ pub fn rebuild_primary_from_backup(
     }
 
     // The header's declared length, carried across verbatim so the CRC below
-    // covers the same bytes the backup's did. `parse_header` has already refused
-    // one outside [HEADER_LEN, sector_size].
+    // covers the same bytes the backup's did. `parse_header` refused one longer
+    // than the buffer it was handed, which can be longer than a sector, so the
+    // sector is checked here.
     let header_len = le_u32(backup_header, 0x0c)? as usize;
+    if header_len > sector_size {
+        return Err(corrupt(format!(
+            "the backup GPT header declares itself {header_len} bytes, longer than the \
+             {sector_size}-byte sector it is rebuilt into"
+        )));
+    }
 
-    let mut primary = vec![0u8; sector_size];
-    primary[0x00..0x08].copy_from_slice(SIGNATURE);
-    primary[0x08..0x0c].copy_from_slice(&header.revision.to_le_bytes());
-    primary[0x0c..0x10].copy_from_slice(&(header_len as u32).to_le_bytes());
-    // 0x10..0x14 is the header CRC, computed last over zeros here.
-    // 0x14..0x18 is reserved, and stays zero.
-    primary[0x18..0x20].copy_from_slice(&HEADER_LBA.to_le_bytes()); // this copy is the primary
-    primary[0x20..0x28].copy_from_slice(&backup_lba.to_le_bytes()); // its twin is where we found it
-    primary[0x28..0x30].copy_from_slice(&header.first_usable_lba.to_le_bytes());
-    primary[0x30..0x38].copy_from_slice(&header.last_usable_lba.to_le_bytes());
-    primary[0x38..0x48].copy_from_slice(&header.disk_guid.0);
-    primary[0x48..0x50].copy_from_slice(&array_lba.to_le_bytes()); // the primary's own array
-    primary[0x50..0x54].copy_from_slice(&header.entry_count.to_le_bytes());
-    primary[0x54..0x58].copy_from_slice(&header.entry_len.to_le_bytes());
-    primary[0x58..0x5c].copy_from_slice(&header.entry_array_crc.to_le_bytes());
-
-    let crc = crc32(&primary[..header_len]);
-    primary[0x10..0x14].copy_from_slice(&crc.to_le_bytes());
+    let primary = header_sector(
+        &HeaderFields {
+            revision: header.revision,
+            header_len,
+            // This copy is the primary, and its twin is where the backup was found.
+            my_lba: HEADER_LBA,
+            alternate_lba: backup_lba,
+            first_usable: header.first_usable_lba,
+            last_usable: header.last_usable_lba,
+            disk_guid: header.disk_guid,
+            // The primary's own array.
+            array_lba,
+            entry_count: header.entry_count,
+            entry_len: header.entry_len,
+            array_crc: header.entry_array_crc,
+        },
+        sector_size,
+    );
 
     // The header sector, then the array padded to whole sectors: one contiguous
     // run from HEADER_LBA. The array is copied for exactly its declared length --
@@ -713,25 +720,31 @@ pub fn rebuild_backup_from_primary(
     }
 
     let header_len = le_u32(primary_header, 0x0c)? as usize;
+    if header_len > sector_size {
+        return Err(corrupt(format!(
+            "the primary GPT header declares itself {header_len} bytes, longer than the \
+             {sector_size}-byte sector it is rebuilt into"
+        )));
+    }
 
-    let mut backup = vec![0u8; sector_size];
-    backup[0x00..0x08].copy_from_slice(SIGNATURE);
-    backup[0x08..0x0c].copy_from_slice(&header.revision.to_le_bytes());
-    backup[0x0c..0x10].copy_from_slice(&(header_len as u32).to_le_bytes());
-    // 0x10..0x14 is the header CRC, computed last over zeros here.
-    // 0x14..0x18 is reserved, and stays zero.
-    backup[0x18..0x20].copy_from_slice(&last_lba.to_le_bytes()); // this copy is the backup
-    backup[0x20..0x28].copy_from_slice(&HEADER_LBA.to_le_bytes()); // its twin is the primary
-    backup[0x28..0x30].copy_from_slice(&header.first_usable_lba.to_le_bytes());
-    backup[0x30..0x38].copy_from_slice(&header.last_usable_lba.to_le_bytes());
-    backup[0x38..0x48].copy_from_slice(&header.disk_guid.0);
-    backup[0x48..0x50].copy_from_slice(&array_lba.to_le_bytes()); // the backup's own array
-    backup[0x50..0x54].copy_from_slice(&header.entry_count.to_le_bytes());
-    backup[0x54..0x58].copy_from_slice(&header.entry_len.to_le_bytes());
-    backup[0x58..0x5c].copy_from_slice(&header.entry_array_crc.to_le_bytes());
-
-    let crc = crc32(&backup[..header_len]);
-    backup[0x10..0x14].copy_from_slice(&crc.to_le_bytes());
+    let backup = header_sector(
+        &HeaderFields {
+            revision: header.revision,
+            header_len,
+            // This copy is the backup, and its twin is the primary.
+            my_lba: last_lba,
+            alternate_lba: HEADER_LBA,
+            first_usable: header.first_usable_lba,
+            last_usable: header.last_usable_lba,
+            disk_guid: header.disk_guid,
+            // The backup's own array.
+            array_lba,
+            entry_count: header.entry_count,
+            entry_len: header.entry_len,
+            array_crc: header.entry_array_crc,
+        },
+        sector_size,
+    );
 
     // The array first, then the header in the last sector: a backup's layout is a
     // primary's reversed. The run begins at `array_lba` and its header lands on
@@ -1129,22 +1142,23 @@ pub fn author(
     let array_crc = crc32(&array);
 
     // The primary header at HEADER_LBA, naming its own position and the backup's.
-    let mut header = vec![0u8; sector_size];
-    header[0x00..0x08].copy_from_slice(SIGNATURE);
-    header[0x08..0x0c].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // revision 1.0
-    header[0x0c..0x10].copy_from_slice(&(HEADER_LEN as u32).to_le_bytes());
-    // 0x10..0x14 is the header CRC, computed last over zeros here.
-    header[0x18..0x20].copy_from_slice(&HEADER_LBA.to_le_bytes()); // this copy is the primary
-    header[0x20..0x28].copy_from_slice(&last_lba.to_le_bytes()); // the backup is the last sector
-    header[0x28..0x30].copy_from_slice(&first_usable.to_le_bytes());
-    header[0x30..0x38].copy_from_slice(&last_usable.to_le_bytes());
-    header[0x38..0x48].copy_from_slice(&disk_guid.0);
-    header[0x48..0x50].copy_from_slice(&array_lba.to_le_bytes());
-    header[0x50..0x54].copy_from_slice(&GPT_ENTRIES.to_le_bytes());
-    header[0x54..0x58].copy_from_slice(&(ENTRY_LEN as u32).to_le_bytes());
-    header[0x58..0x5c].copy_from_slice(&array_crc.to_le_bytes());
-    let crc = crc32(&header[..HEADER_LEN]);
-    header[0x10..0x14].copy_from_slice(&crc.to_le_bytes());
+    let header = header_sector(
+        &HeaderFields {
+            revision: 0x0001_0000, // 1.0
+            header_len: HEADER_LEN,
+            // This copy is the primary, and the backup is the last sector.
+            my_lba: HEADER_LBA,
+            alternate_lba: last_lba,
+            first_usable,
+            last_usable,
+            disk_guid,
+            array_lba,
+            entry_count: GPT_ENTRIES,
+            entry_len: ENTRY_LEN as u32,
+            array_crc,
+        },
+        sector_size,
+    );
 
     // The backup, from the primary header and array by the same function a repair
     // uses. It validates the primary on the way through, which is a check that this
@@ -1152,10 +1166,13 @@ pub fn author(
     let backup = rebuild_backup_from_primary(&header, &array, flash_sectors, sector_size)?;
 
     // The primary run: the protective MBR, the header, and the array, one contiguous
-    // write from sector 0. The array is a whole number of sectors already.
+    // write from sector 0. The array's 16 KiB is a whole number of sectors up to
+    // 16 KiB sectors. A larger sector holds it with room to spare, and the rest of
+    // that sector is zeroed, as `usable_range` counted it.
     let mut bytes = protective_mbr(flash_sectors, sector_size);
     bytes.extend_from_slice(&header);
     bytes.extend_from_slice(&array);
+    bytes.resize(bytes.len().div_ceil(sector_size) * sector_size, 0);
     let primary = RebuiltGpt { lba: 0, bytes };
 
     Ok(AuthoredGpt {
@@ -1163,6 +1180,50 @@ pub fn author(
         backup,
         disk_guid,
     })
+}
+
+/// What a GPT header sector says, for [`header_sector`] to lay out.
+struct HeaderFields {
+    revision: u32,
+    /// The bytes the header CRC covers, at most a sector.
+    header_len: usize,
+    /// The sector this copy sits at.
+    my_lba: u64,
+    /// The sector the other copy sits at.
+    alternate_lba: u64,
+    first_usable: u64,
+    last_usable: u64,
+    disk_guid: Guid,
+    /// The sector this copy's own entry array begins at.
+    array_lba: u64,
+    entry_count: u32,
+    entry_len: u32,
+    array_crc: u32,
+}
+
+/// A GPT header sector, its CRC computed over the first `header_len` bytes.
+///
+/// Every header this module writes is laid out here: a repair's primary or
+/// backup, and an authored primary. The layout is UEFI 2.10, section 5.3.2
+/// **\[DOC\]**. The reserved field at `0x14` and the rest of the sector stay zero.
+fn header_sector(fields: &HeaderFields, sector_size: usize) -> Vec<u8> {
+    let mut sector = vec![0u8; sector_size];
+    sector[0x00..0x08].copy_from_slice(SIGNATURE);
+    sector[0x08..0x0c].copy_from_slice(&fields.revision.to_le_bytes());
+    sector[0x0c..0x10].copy_from_slice(&(fields.header_len as u32).to_le_bytes());
+    // 0x10..0x14 is the header CRC, computed last over zeros here.
+    sector[0x18..0x20].copy_from_slice(&fields.my_lba.to_le_bytes());
+    sector[0x20..0x28].copy_from_slice(&fields.alternate_lba.to_le_bytes());
+    sector[0x28..0x30].copy_from_slice(&fields.first_usable.to_le_bytes());
+    sector[0x30..0x38].copy_from_slice(&fields.last_usable.to_le_bytes());
+    sector[0x38..0x48].copy_from_slice(&fields.disk_guid.0);
+    sector[0x48..0x50].copy_from_slice(&fields.array_lba.to_le_bytes());
+    sector[0x50..0x54].copy_from_slice(&fields.entry_count.to_le_bytes());
+    sector[0x54..0x58].copy_from_slice(&fields.entry_len.to_le_bytes());
+    sector[0x58..0x5c].copy_from_slice(&fields.array_crc.to_le_bytes());
+    let crc = crc32(&sector[..fields.header_len]);
+    sector[0x10..0x14].copy_from_slice(&crc.to_le_bytes());
+    sector
 }
 
 /// The protective MBR in sector 0 of an authored GPT disk.
@@ -1204,16 +1265,17 @@ fn protective_mbr(flash_sectors: u64, sector_size: usize) -> Vec<u8> {
 /// in the group's own order, and the parse applies the swizzle.
 fn hex_bytes(group: &str) -> Option<Vec<u8>> {
     (0..group.len() / 2)
-        .map(|index| u8::from_str_radix(group.get(index * 2..index * 2 + 2)?, 16).ok())
+        .map(|index| u8::try_from(super::hex_u64(group.get(index * 2..index * 2 + 2)?)?).ok())
         .collect()
 }
 
 /// Decode a partition name: up to 36 UTF-16 code units, little-endian, and
 /// whatever follows the first NUL is padding.
 ///
-/// An unpaired surrogate becomes the replacement character, not an error. The name
-/// is a label for a person to read. A table that passes its CRC is not rejected
-/// over one malformed character in one partition's name.
+/// An unpaired surrogate becomes the replacement character, not an error, and so
+/// does a control character ([`printable`](super::printable)). The name is a label
+/// for a person to read. A table that passes its CRC is not rejected over one
+/// malformed character in one partition's name.
 fn utf16_name(bytes: &[u8]) -> String {
     let units = bytes
         .as_chunks::<2>()
@@ -1222,9 +1284,10 @@ fn utf16_name(bytes: &[u8]) -> String {
         .map(|&pair| u16::from_le_bytes(pair))
         .take_while(|&unit| unit != 0);
 
-    char::decode_utf16(units)
+    let name: String = char::decode_utf16(units)
         .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+        .collect();
+    super::printable(&name)
 }
 
 /// Read a little-endian `u32` at `offset`.
@@ -1746,6 +1809,45 @@ mod tests {
         assert_eq!(header.first_usable_lba, 34);
         let entries = parse_entries(&header, &rebuilt.bytes[512..]).unwrap();
         assert_eq!(entries.len(), 1, "the 127 empty slots are not partitions");
+    }
+
+    /// A header that declares itself longer than the sector it is rebuilt into is
+    /// refused, not sliced past the sector. The buffer handed in can be longer than
+    /// a sector, so `parse_header`'s own bound is the buffer's.
+    #[test]
+    fn a_header_longer_than_its_sector_is_refused_on_rebuild() {
+        let (backup, array) = a_table();
+        let mut long = backup.clone();
+        long.resize(1024, 0);
+        long[0x0c..0x10].copy_from_slice(&600u32.to_le_bytes());
+        long[0x10..0x14].copy_from_slice(&[0; 4]);
+        let crc = crc32(&long[..600]);
+        long[0x10..0x14].copy_from_slice(&crc.to_le_bytes());
+
+        let error = rebuild_primary_from_backup(&long, &array, 0x1fff_ffff, 512)
+            .expect_err("600 bytes do not fit a 512-byte sector");
+        assert!(
+            matches!(error, Error::CorruptTable { format: "GPT", .. }),
+            "{error:?}"
+        );
+        let error = rebuild_backup_from_primary(&long, &array, 0x2000_0000, 512)
+            .expect_err("nor do they on the other copy");
+        assert!(
+            matches!(error, Error::CorruptTable { format: "GPT", .. }),
+            "{error:?}"
+        );
+    }
+
+    /// On a sector larger than the 16 KiB entry array, the authored primary run is
+    /// still whole sectors, with the rest of the array's sector zeroed.
+    #[test]
+    fn an_authored_table_on_large_sectors_is_whole_sectors() {
+        let parts = [authored("rootfs", 8, 16, 0x22)];
+        let table = author(&parts, Guid([0xcd; 16]), 4096, 32_768).expect("a layout");
+        assert_eq!(table.primary.bytes.len(), 3 * 32_768, "MBR, header, array");
+        assert_eq!(table.primary.bytes.len() % 32_768, 0);
+        let header = parse_header(&table.primary.bytes[32_768..65_536]).expect("a header");
+        assert_eq!(header.first_usable_lba, 3);
     }
 
     /// No standard primary can be laid out from a backup whose usable region

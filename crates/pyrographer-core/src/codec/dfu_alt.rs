@@ -149,6 +149,8 @@ impl AltSetting {
     /// sector.
     pub fn sectors(&self, sector_size: u32) -> u64 {
         match self.size {
+            // A sector of no bytes counts nothing, rather than dividing by zero.
+            Some(_) if sector_size == 0 => 0,
             Some(bytes) => bytes.div_ceil(u64::from(sector_size)),
             None => 0,
         }
@@ -216,8 +218,9 @@ fn parse_byte_count(token: &str) -> Option<u64> {
         .strip_prefix("0x")
         .or_else(|| digits.strip_prefix("0X"));
     let value = match base {
-        Some(hex) => u64::from_str_radix(hex, 16).ok()?,
-        None => digits.parse::<u64>().ok()?,
+        Some(hex) => super::hex_u64(hex)?,
+        None if super::is_decimal(digits) => digits.parse::<u64>().ok()?,
+        None => return None,
     };
 
     value.checked_mul(multiplier)

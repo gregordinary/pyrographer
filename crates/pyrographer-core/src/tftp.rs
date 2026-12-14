@@ -811,7 +811,7 @@ pub async fn pull_through_uboot<S: Serial, N: Datagram>(
             said.as_deref()
                 .and_then(|value| {
                     let value = value.trim();
-                    u64::from_str_radix(value.strip_prefix("0x").unwrap_or(value), 16).ok()
+                    crate::codec::hex_u64(value.strip_prefix("0x").unwrap_or(value))
                 })
                 .ok_or_else(|| {
                     Error::InvalidRequest(format!(

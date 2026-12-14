@@ -104,6 +104,8 @@ pub fn read(bytes: &[u8]) -> Option<Fit> {
     let mut saw_images = false;
     let mut complete = false;
     let mut at = structure;
+    // Whether the image node being read was listed, or fell past the cap.
+    let mut kept = false;
 
     while let Some(token) = (at + 4 <= end).then(|| be32(bytes, at)).flatten() {
         at += 4;
@@ -118,11 +120,16 @@ pub fn read(bytes: &[u8]) -> Option<Fit> {
                 if path.len() == 2 && under_images {
                     saw_images = true;
                 }
-                if path.len() == 3 && under_images && images.len() < IMAGES_MAX {
-                    images.push(Image {
-                        name: clean(&path[2]),
-                        data: None,
-                    });
+                if path.len() == 3 && under_images {
+                    // An image past the cap is not listed, and its properties
+                    // must not land on the last image that was.
+                    kept = images.len() < IMAGES_MAX;
+                    if kept {
+                        images.push(Image {
+                            name: clean(&path[2]),
+                            data: None,
+                        });
+                    }
                 }
             }
             END_NODE => {
@@ -142,7 +149,7 @@ pub fn read(bytes: &[u8]) -> Option<Fit> {
                 };
                 at = align4(value_end);
                 let in_image = path.len() == 3 && path[1] == "images";
-                let Some(image) = images.last_mut().filter(|_| in_image) else {
+                let Some(image) = images.last_mut().filter(|_| in_image && kept) else {
                     continue;
                 };
                 let Some(property) = strings
@@ -227,16 +234,7 @@ fn c_string(bytes: &[u8], at: usize) -> Option<String> {
 /// `name`, cut to [`NAME_MAX`] characters, with each control character replaced by
 /// `U+FFFD` so it is safe to print.
 fn clean(name: &str) -> String {
-    name.chars()
-        .take(NAME_MAX)
-        .map(|c| {
-            if c.is_control() {
-                char::REPLACEMENT_CHARACTER
-            } else {
-                c
-            }
-        })
-        .collect()
+    super::printable(&name.chars().take(NAME_MAX).collect::<String>())
 }
 
 /// `at`, rounded up to four bytes.

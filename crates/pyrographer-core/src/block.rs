@@ -91,8 +91,17 @@ pub struct BlockDevice {
     ///
     /// It drives the no-override refusal. It is `true` for the disk an
     /// LVM-over-LUKS root is built on, as it is for a disk mounted directly.
-    /// [`sysfs::physical_disks_under`] walks the stack to the hardware.
+    /// [`sysfs::physical_disks_under`] walks the stack to the hardware. It is also
+    /// `true` for every device when the running system's disks could not be
+    /// determined, with [`system_disks_unknown`](Self::system_disks_unknown) set.
     pub carries_running_system: bool,
+    /// Whether the running system's disks could not be determined, so every device
+    /// is refused as [`carries_running_system`](Self::carries_running_system).
+    ///
+    /// A root whose source names no block device the guard can follow is one: a
+    /// ZFS dataset, an overlay, a network share. The refusal then says that it
+    /// could not tell, rather than that this device holds the system.
+    pub system_disks_unknown: bool,
 }
 
 impl BlockDevice {
@@ -193,8 +202,9 @@ pub struct BlockAgent {
     /// The open device. `O_EXCL` so nothing else holds it, `O_DIRECT` so a
     /// read-back is answered by the device.
     file: std::fs::File,
-    /// What the device is, read before it was opened.
-    device: BlockDevice,
+    /// What the device is, read before it was opened. Boxed, because it is most of
+    /// the agent's size, and every agent variant is held by value.
+    device: Box<BlockDevice>,
     /// An aligned scratch buffer. `O_DIRECT` requires the buffer, the offset and
     /// the length all to be multiples of the logical block size. A `Vec<u8>` a
     /// verb passes in has no such alignment.
@@ -209,6 +219,13 @@ pub struct BlockAgent {
     /// Whether the device is a UF2 bootloader's drive, as an open for writing
     /// found it. A read opens with this unset, because nothing is refused there.
     uf2_drive: bool,
+    /// The device's length in bytes when it was opened, checked again before each
+    /// write, or `None` for an agent over an ordinary file.
+    ///
+    /// A card swapped in a reader while the agent is held keeps the reader's node
+    /// and its descriptor. Its length is what changes. A write to a medium that
+    /// changed is refused, and the agent refuses everything after it.
+    length_at_open: Option<u64>,
 }
 
 impl BlockAgent {
@@ -414,6 +431,9 @@ pub fn check_range(name: &str, lba: u64, len: usize, block: usize, size_bytes: u
 /// This answer comes first, so a person is told why in words that are true. A
 /// window draws it in place of a disk's buttons.
 pub fn open_refusal(device: &BlockDevice) -> Option<String> {
+    if device.system_disks_unknown {
+        return Some(unknown_system(device, "open it, to read or to write"));
+    }
     device.carries_running_system.then(|| {
         format!(
             "`{}` holds the running system, so pyrographer will not open it, to read or to \
@@ -422,6 +442,18 @@ pub fn open_refusal(device: &BlockDevice) -> Option<String> {
             device.name
         )
     })
+}
+
+/// The refusal when the running system's disks could not be determined, for an
+/// act described by `act`.
+fn unknown_system(device: &BlockDevice, act: &str) -> String {
+    format!(
+        "pyrographer could not determine which disks the running system rests on, so it will \
+         not {act}: `{}` cannot be shown to be apart from it. The root filesystem names no \
+         block device it can follow, as on ZFS, an overlay or a network root. There is no \
+         override",
+        device.name
+    )
 }
 
 /// Why a write to this device would be refused before anything is opened.
@@ -435,6 +467,9 @@ pub fn open_refusal(device: &BlockDevice) -> Option<String> {
 /// `None` does not promise the write goes through. The kernel still has to agree
 /// that nothing else holds the device, and only [`open`] can ask that.
 pub fn write_refusal(device: &BlockDevice) -> Option<String> {
+    if device.system_disks_unknown {
+        return Some(unknown_system(device, "write to it"));
+    }
     if device.carries_running_system {
         return Some(format!(
             "`{}` holds the running system, so pyrographer will not write to it. A write would \
@@ -501,6 +536,7 @@ impl BlockAgent {
         }
         let block = self.device.logical_block as usize;
         self.check(lba, data.len(), block)?;
+        self.check_medium()?;
 
         self.bounce.ensure(data.len());
         let len = data.len();
@@ -540,6 +576,28 @@ impl BlockAgent {
         check_range(&self.device.name, lba, len, block, self.device.bytes)
     }
 
+    /// Refuse a write to a medium whose length changed since the open: a card
+    /// swapped in its reader. The agent refuses everything after it.
+    fn check_medium(&mut self) -> Result<()> {
+        let Some(expected) = self.length_at_open else {
+            return Ok(());
+        };
+        let now = self
+            .file
+            .seek(SeekFrom::End(0))
+            .map_err(|e| Error::Io(format!("measuring `{}`: {e}", self.device.name)))?;
+        if now != expected {
+            self.desynchronized = true;
+            return Err(Error::InvalidRequest(format!(
+                "the medium in `{}` changed since it was opened: it is {now} bytes now, and was \
+                 {expected}. Nothing more was written to it. Open it again, and plan the write \
+                 again against what is there now",
+                self.device.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Seek to a sector, in bytes.
     fn seek(&mut self, lba: u64, block: usize) -> Result<()> {
         let offset = lba
@@ -565,7 +623,6 @@ mod linux {
     use super::{Access, AlignedBuf, BlockAgent, BlockDevice, DEFAULT_WINDOW};
     use crate::codec::{fat, mbr};
     use crate::{Error, Result};
-    use std::collections::BTreeMap;
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
@@ -582,18 +639,75 @@ mod linux {
     /// check this code can make. Measured: it refused a LUKS container with a
     /// volume stacked on it, and two active swap devices. None of them carries a
     /// mount that any code here could have consulted.
-    const O_EXCL: i32 = 0o200;
+    ///
+    /// The value is the kernel's per-architecture one, as [`O_DIRECT`] is. Most
+    /// architectures share `asm-generic`'s. MIPS and SPARC have their own.
+    const O_EXCL: i32 = FLAGS.0;
 
     /// `O_DIRECT`, which bypasses the page cache.
     ///
     /// Without it, a read-back can be answered from a page the host is holding,
     /// which proves nothing about what reached the device. That failure makes a
-    /// Windows verify meaningless. The value is architecture-specific. x86 has
-    /// its own, and every architecture on `asm-generic` shares another.
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    const O_DIRECT: i32 = 0o40000;
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    const O_DIRECT: i32 = 0o200000;
+    /// Windows verify meaningless.
+    ///
+    /// **The value is architecture-specific, and a wrong one is not harmless.** On
+    /// one architecture the bit is `O_DIRECTORY`, which fails every open of a
+    /// device. On another it is `O_LARGEFILE`, which opens through the page cache
+    /// and silently voids every read-back.
+    const O_DIRECT: i32 = FLAGS.1;
+
+    /// `(O_EXCL, O_DIRECT)` for the architecture this is built for, from the
+    /// kernel's `asm-generic/fcntl.h` and each architecture's own `fcntl.h`, and
+    /// checked against the `libc` crate's tables.
+    ///
+    /// An architecture not listed is a build error rather than a guess.
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "csky",
+    ))]
+    const FLAGS: (i32, i32) = (0o200, 0o40000);
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64", target_arch = "m68k"))]
+    const FLAGS: (i32, i32) = (0o200, 0o200000);
+    #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64"))]
+    const FLAGS: (i32, i32) = (0o200, 0o400000);
+    #[cfg(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6",
+    ))]
+    const FLAGS: (i32, i32) = (0x400, 0x8000);
+    #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+    const FLAGS: (i32, i32) = (0x800, 0x100000);
+    #[cfg(not(any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "csky",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "m68k",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64",
+    )))]
+    compile_error!(
+        "the Block backend needs this architecture's O_EXCL and O_DIRECT values. Add them to \
+         `FLAGS` in block.rs from the kernel's fcntl.h"
+    );
 
     /// Read a sysfs attribute, trimmed.
     fn attr(base: &Path, name: &str) -> Option<String> {
@@ -613,7 +727,7 @@ mod linux {
         PathBuf::from("/sys/class/block").join(name)
     }
 
-    /// The real `/sys`, answering the four questions the guard asks.
+    /// The real `/sys`, answering the questions the guard asks.
     struct Sysfs;
 
     impl Topology for Sysfs {
@@ -658,6 +772,51 @@ mod linux {
             .and_then(|real| real.file_name().map(|n| n.to_string_lossy().into_owned()))
     }
 
+    /// The kernel names of the block devices a mount rests on, or `None` where they
+    /// cannot be named.
+    ///
+    /// A device number that names a device is followed through `/sys/dev/block`.
+    /// An anonymous one (btrfs, bcachefs, and the like) is followed through the
+    /// mount's source, when the source is a device node. A btrfs filesystem
+    /// names every device it spans, from `/sys/fs/btrfs`. A source that is not a
+    /// device node (a ZFS dataset, an overlay, a network share, a virtual
+    /// filesystem) names nothing.
+    fn names_of(mount: &sysfs::Mount) -> Option<Vec<String>> {
+        if !mount.is_anonymous() {
+            return name_for_devnum(&mount.number).map(|name| vec![name]);
+        }
+        if !mount.source.starts_with("/dev/") {
+            return None;
+        }
+        let name = std::fs::canonicalize(&mount.source)
+            .ok()?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned();
+        if mount.fs_type == "btrfs" {
+            let listing: Vec<(String, Vec<String>)> = std::fs::read_dir("/sys/fs/btrfs")
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| {
+                            let devices = std::fs::read_dir(entry.path().join("devices"))
+                                .map(|devices| {
+                                    devices
+                                        .flatten()
+                                        .map(|d| d.file_name().to_string_lossy().into_owned())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            (entry.file_name().to_string_lossy().into_owned(), devices)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Some(sysfs::btrfs_members(&listing, &name).unwrap_or_else(|| vec![name]));
+        }
+        Some(vec![name])
+    }
+
     /// Every physical disk the running system rests on.
     ///
     /// It covers more than `/`. A disk that `/boot`, `/boot/efi` or any other
@@ -671,18 +830,30 @@ mod linux {
     /// returns `None`, not an empty list.
     fn refused_disks() -> Option<Vec<String>> {
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-        let root = sysfs::root_device_number(&mountinfo)?;
-        let root_name = name_for_devnum(&root)?;
+        let mounts = sysfs::parse_mountinfo(&mountinfo);
+        let root = sysfs::root_mount(&mounts)?;
 
-        let reached = sysfs::physical_disks_under(&Sysfs, &root_name);
         // An incomplete walk is a refusal of everything, not a short list. The
         // topology could not be established, so nothing in it can be shown to be
         // safe -- and the one thing this must never do is hand back a partial
-        // list that reads as permission for whatever is missing from it.
-        if !reached.is_complete() || reached.disks.is_empty() {
+        // list that reads as permission for whatever is missing from it. A root
+        // whose devices cannot be named at all (ZFS, an overlay, a network root)
+        // is the same refusal.
+        let mut refused: Vec<String> = Vec::new();
+        for name in names_of(root)? {
+            let reached = sysfs::physical_disks_under(&Sysfs, &name);
+            if !reached.is_complete() {
+                return None;
+            }
+            for disk in reached.disks {
+                if !refused.contains(&disk) {
+                    refused.push(disk);
+                }
+            }
+        }
+        if refused.is_empty() {
             return None;
         }
-        let mut refused = reached.disks;
 
         // Every other disk **the system itself** has mounted, for the same
         // reason: `/boot` and `/boot/efi` are as load-bearing as `/`, and on a
@@ -695,13 +866,11 @@ mod linux {
         // system would refuse it here instead, with no override and a sentence
         // about destroying the machine that is not true of an SD card. See
         // [`sysfs::is_system_mount`].
-        let mounts = sysfs::parse_mountinfo(&mountinfo);
-        let system: BTreeMap<String, String> = mounts
+        let system: Vec<&sysfs::Mount> = mounts
             .iter()
-            .filter(|(_, point)| sysfs::is_system_mount(point))
-            .map(|(number, point)| (number.clone(), point.clone()))
+            .filter(|mount| sysfs::is_system_mount(&mount.point))
             .collect();
-        for disk in sysfs::disks_with_mounts(&Sysfs, &system, name_for_devnum) {
+        for disk in sysfs::disks_with_mounts(&Sysfs, &system, names_of)? {
             if !refused.contains(&disk) {
                 refused.push(disk);
             }
@@ -725,10 +894,15 @@ mod linux {
         // everything. Unlike the walk from `/`, this is an addition to a list that
         // was already established, and turning the whole listing into "every disk
         // carries the system" over a file that is absent on a machine with no swap
-        // would be a guard that fires where there is nothing to guard.
+        // would be a guard that fires where there is nothing to guard. A swap
+        // device the walk cannot follow is a refusal of everything, as for `/`.
         let swaps = std::fs::read_to_string("/proc/swaps").unwrap_or_default();
         for name in sysfs::parse_swaps(&swaps) {
-            for disk in sysfs::physical_disks_under(&Sysfs, &name).disks {
+            let reached = sysfs::physical_disks_under(&Sysfs, &name);
+            if !reached.is_complete() {
+                return None;
+            }
+            for disk in reached.disks {
                 if !refused.contains(&disk) {
                     refused.push(disk);
                 }
@@ -754,15 +928,26 @@ mod linux {
         names.sort();
 
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        let mounts = sysfs::parse_mountinfo(&mountinfo);
+        // Each mount with the devices it rests on, named once for the listing.
+        let held: Vec<(Vec<String>, String)> = sysfs::parse_mountinfo(&mountinfo)
+            .into_iter()
+            .filter_map(|mount| names_of(&mount).map(|names| (names, mount.point)))
+            .collect();
         // `None` means the running system's disks could not be determined. Every
         // device is then marked as carrying it, because a guard that cannot tell
-        // must refuse rather than permit.
+        // must refuse rather than permit, and marked as unknown, so the refusal
+        // says that rather than asserting that each disk holds the system.
         let refused = refused_disks();
 
         let mut devices = Vec::new();
         for name in names {
             let base = PathBuf::from("/sys/block").join(&name);
+            // An entry with no device number has no node to open. NVMe multipath
+            // lists each controller's path to a namespace (`nvme0c0n1`) this way,
+            // hidden behind the namespace's own device.
+            if attr(&base, "dev").is_none() {
+                continue;
+            }
             devices.push(BlockDevice {
                 bytes: attr_u64(&base, "size").unwrap_or(0) * sysfs::SYSFS_SECTOR,
                 logical_block: attr_u64(&base, "queue/logical_block_size").unwrap_or(512) as u32,
@@ -772,7 +957,7 @@ mod linux {
                 bus: bus_of(&base),
                 model: model_of(&base),
                 serial: serial_of(&base),
-                mounts: mounts_of(&base, &mounts),
+                mounts: mounts_of(&base, &name, &held),
                 // Not "is this one of the system's disks" but "does this rest
                 // on one", which catches every layer of the stack: the LVM
                 // volume holding `/`, the LUKS container under it, the
@@ -783,31 +968,40 @@ mod linux {
                     Some(list) => sysfs::rests_on_any(&Sysfs, &name, list),
                     None => true,
                 },
-                node: format!("/dev/{name}"),
+                system_disks_unknown: refused.is_none(),
+                node: node_for(&name),
                 name,
             });
         }
         Ok(devices)
     }
 
-    /// Where this disk, or any of its partitions, is mounted.
-    fn mounts_of(base: &Path, mounts: &BTreeMap<String, String>) -> Vec<String> {
-        let mut found = Vec::new();
-        let mut note = |dir: &Path| {
-            if let Some(point) = attr(dir, "dev").and_then(|num| mounts.get(&num)) {
-                found.push(point.clone());
-            }
-        };
-        note(base);
+    /// The device node for a kernel name. The kernel writes a `/` in a device's
+    /// name as `!` in sysfs, so `cciss!c0d0` is `/dev/cciss/c0d0`.
+    fn node_for(name: &str) -> String {
+        format!("/dev/{}", name.replace('!', "/"))
+    }
+
+    /// Where this disk, or any of its partitions, is mounted: every place, in the
+    /// order the kernel lists them.
+    ///
+    /// A mount is matched by the devices it rests on ([`names_of`]), so a btrfs
+    /// filesystem, whose device number is anonymous, is found on its disk as an
+    /// ext4 one is.
+    fn mounts_of(base: &Path, name: &str, held: &[(Vec<String>, String)]) -> Vec<String> {
+        let mut names = vec![name.to_string()];
         if let Ok(children) = std::fs::read_dir(base) {
-            let mut names: Vec<String> = children
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|child| base.join(child).join("partition").exists())
-                .collect();
-            names.sort();
-            for child in names {
-                note(&base.join(child));
+            names.extend(
+                children
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|child| base.join(child).join("partition").exists()),
+            );
+        }
+        let mut found: Vec<String> = Vec::new();
+        for (devices, point) in held {
+            if devices.iter().any(|device| names.contains(device)) && !found.contains(point) {
+                found.push(point.clone());
             }
         }
         found
@@ -885,9 +1079,13 @@ mod linux {
     /// capacity, sector size and mounts belong to a device that is no longer there.
     ///
     /// The exclusive open is what ties a plan to this device. It is held from
-    /// before the plan is made until after the write, so the device cannot be
-    /// swapped in that time. That guarantee starts at the open, and this check is
-    /// the step before it.
+    /// before the plan is made until after the write, so nothing else can open the
+    /// device in that time. It does not hold the medium in a reader: a card can be
+    /// pulled and another pushed in under the same node. So the open compares the
+    /// device it holds once more ([`still_the_same_once_held`]), and each write
+    /// compares the medium's length with the length at the open. Whether the
+    /// kernel lets a write through to a card swapped under a held descriptor is
+    /// unmeasured. **\[UNVERIFIED\]**
     fn still_the_same_device(picked: &BlockDevice) -> Result<BlockDevice> {
         let listed = list()?;
         let Some(found) = listed.into_iter().find(|disk| disk.node == picked.node) else {
@@ -991,7 +1189,7 @@ mod linux {
         }
 
         let block = device.logical_block.max(1) as usize;
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             // Read-only media cannot be opened `O_RDWR` at all, so the write
             // permission is asked for only when a write is what is intended.
@@ -999,17 +1197,76 @@ mod linux {
             .custom_flags(O_EXCL | O_DIRECT)
             .open(&device.node)
             .map_err(|e| open_error(device, e))?;
+        let length = still_the_same_once_held(device, &mut file)?;
 
         let mut agent = BlockAgent {
             file,
             bounce: AlignedBuf::new(DEFAULT_WINDOW, block),
-            device: device.clone(),
+            device: Box::new(device.clone()),
             desynchronized: false,
             access,
             uf2_drive: false,
+            length_at_open: Some(length),
         };
-        agent.uf2_drive = access.writes() && is_uf2_drive(&mut agent)?;
+        // A drive whose first sectors cannot be read is not a UF2 bootloader's: a
+        // UF2 drive is built in memory as it is read, and never fails a read. A
+        // failed probe therefore leaves the open standing, so a card with a bad
+        // sector 0 can still be dumped and overwritten. The failed read is the
+        // probe's own, and the agent is put back in step.
+        agent.uf2_drive = access.writes() && is_uf2_drive(&mut agent).unwrap_or(false);
+        agent.desynchronized = false;
         Ok(agent)
+    }
+
+    /// Check the device just opened against the description the caller agreed to,
+    /// now that the descriptor holds it, and answer its length.
+    ///
+    /// [`still_the_same_device`] compares the listing before the open. Between the
+    /// two, the node can name another device. So the descriptor's own device number
+    /// is compared with the one sysfs gives the name, and its length with the
+    /// description's.
+    fn still_the_same_once_held(device: &BlockDevice, file: &mut std::fs::File) -> Result<u64> {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::MetadataExt;
+
+        let changed = |what: String| {
+            Error::InvalidRequest(format!(
+                "`{}` changed between the listing and the open: {what}. List the devices again, \
+                 and choose it again",
+                device.node
+            ))
+        };
+        let rdev = file
+            .metadata()
+            .map_err(|e| Error::Io(format!("reading `{}`'s metadata: {e}", device.node)))?
+            .rdev();
+        let held = device_number(rdev);
+        if let Some(listed) = attr(&class_block(&device.name), "dev")
+            && listed != held
+        {
+            return Err(changed(format!(
+                "the node opened is device {held}, and `{}` is {listed}",
+                device.name
+            )));
+        }
+        let length = file
+            .seek(SeekFrom::End(0))
+            .map_err(|e| Error::Io(format!("measuring `{}`: {e}", device.node)))?;
+        if length != device.bytes {
+            return Err(changed(format!(
+                "it holds {length} bytes, and the description says {}",
+                device.bytes
+            )));
+        }
+        Ok(length)
+    }
+
+    /// A device number as sysfs writes it, `major:minor`, from the kernel's
+    /// encoding of a `dev_t`.
+    fn device_number(rdev: u64) -> String {
+        let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
+        let minor = (rdev & 0xff) | ((rdev >> 12) & !0xff);
+        format!("{major}:{minor}")
     }
 
     /// The most root-directory sectors [`is_uf2_drive`] reads: 1024 entries.
@@ -1115,20 +1372,23 @@ mod linux {
             serial: None,
             mounts: Vec::new(),
             carries_running_system: false,
+            system_disks_unknown: false,
         };
         let mut agent = BlockAgent {
             file,
             bounce: AlignedBuf::new(DEFAULT_WINDOW, logical_block.max(1) as usize),
-            device,
+            device: Box::new(device),
             desynchronized: false,
             access,
             uf2_drive: false,
+            length_at_open: None,
         };
         agent.uf2_drive = access.writes() && is_uf2_drive(&mut agent)?;
         Ok(agent)
     }
 
-    /// Say which of the three things went wrong, in the kernel's own terms.
+    /// Say what went wrong at the open, in the kernel's own terms: the device is
+    /// held, access is denied, it cannot be opened uncached, or anything else.
     fn open_error(device: &BlockDevice, e: std::io::Error) -> Error {
         let name = &device.name;
         match e.raw_os_error() {
@@ -1226,6 +1486,56 @@ mod linux {
 
             let disk = sys.block("loop0", "devices/virtual/block/loop0");
             assert_eq!(serial_of(&disk), None);
+        }
+
+        /// A descriptor's device number is decoded as sysfs writes it. `/dev/null`
+        /// is character device 1:3 on every Linux, and a number whose major or
+        /// minor needs the wide encoding comes apart as the kernel packs it.
+        #[test]
+        fn a_device_number_reads_as_sysfs_writes_it() {
+            use std::os::unix::fs::MetadataExt;
+            let null = std::fs::metadata("/dev/null").expect("/dev/null").rdev();
+            assert_eq!(device_number(null), "1:3");
+            // major 259 (NVMe partitions), minor 300
+            let wide = ((259u64 & 0xfff) << 8) | (300 & 0xff) | ((300 & !0xff) << 12);
+            assert_eq!(device_number(wide), "259:300");
+        }
+
+        /// The open's flags are the kernel's for this architecture. A regular file
+        /// opened with them either opens with `O_DIRECT` among its flags, as the
+        /// kernel reports them in `/proc/self/fdinfo`, or is refused with `EINVAL`
+        /// by a filesystem that serves no uncached reads. A wrong value opens a
+        /// file as a directory (`ENOTDIR`), or opens it cached.
+        #[test]
+        fn the_open_flags_are_this_architectures() {
+            use std::os::fd::AsRawFd;
+
+            let path = std::env::temp_dir()
+                .join(format!("pyrographer-o-direct-{}.bin", std::process::id()));
+            std::fs::write(&path, vec![0u8; 4096]).expect("a scratch file");
+            let opened = OpenOptions::new()
+                .read(true)
+                .custom_flags(O_DIRECT)
+                .open(&path);
+            match opened {
+                Ok(file) => {
+                    let info =
+                        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
+                            .expect("the kernel's account of the descriptor");
+                    let flags = info
+                        .lines()
+                        .find_map(|line| line.strip_prefix("flags:"))
+                        .and_then(|octal| i32::from_str_radix(octal.trim(), 8).ok())
+                        .expect("a flags line");
+                    assert_ne!(flags & O_DIRECT, 0, "the kernel kept O_DIRECT: {info}");
+                }
+                Err(error) => assert_eq!(
+                    error.raw_os_error(),
+                    Some(22),
+                    "only EINVAL, from a filesystem without uncached reads: {error}"
+                ),
+            }
+            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -1428,6 +1738,7 @@ mod tests {
             serial: None,
             mounts: Vec::new(),
             carries_running_system: false,
+            system_disks_unknown: false,
         }
     }
 

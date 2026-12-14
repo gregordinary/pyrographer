@@ -384,6 +384,10 @@ pub fn parse_mtdparts_growing_to(
 /// readers expect. Both count 512-byte sectors, not bytes. A `-` for the size means
 /// the partition takes whatever is left of the part. **\[DOC\]**
 fn parse_spec(spec: &str, base_lba: u64, flash_sectors: u64, grow_end: u64) -> Result<Partition> {
+    // The name is shown to a person, and so is the entry in an error. A control
+    // character in either reaches a terminal as a command, so neither carries one
+    // ([`printable`](super::printable)). One in the size or offset fails the parse.
+    let spec = &super::printable(spec);
     let malformed = || {
         corrupt(format!(
             "'{spec}' is not a partition: an mtdparts entry is <size>@<offset>(<name>), the size \
@@ -472,7 +476,7 @@ fn hex_sectors(field: &str, spec: &str) -> Result<u64> {
         .or_else(|| field.strip_prefix("0X"))
         .unwrap_or(field);
 
-    u64::from_str_radix(digits, 16).map_err(|_| {
+    super::hex_u64(digits).ok_or_else(|| {
         corrupt(format!(
             "'{field}' in '{spec}' is not a hexadecimal number of sectors"
         ))

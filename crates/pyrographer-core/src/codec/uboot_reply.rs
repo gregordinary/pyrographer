@@ -67,9 +67,9 @@ pub fn crc32(printed: &[u8]) -> Option<Crc32> {
         let (range, value) = rest.split_once(" ==> ")?;
         let (first, last) = range.split_once(" ... ")?;
         Some(Crc32 {
-            first: u64::from_str_radix(first.trim(), 16).ok()?,
-            last: u64::from_str_radix(last.trim(), 16).ok()?,
-            value: u32::from_str_radix(value.trim(), 16).ok()?,
+            first: super::hex_u64(first.trim())?,
+            last: super::hex_u64(last.trim())?,
+            value: u32::try_from(super::hex_u64(value.trim())?).ok()?,
         })
     })
 }
@@ -172,8 +172,12 @@ pub fn bytes_transferred(printed: &[u8]) -> Option<u64> {
     text(printed).lines().find_map(|line| {
         let rest = line.trim().strip_prefix("Bytes transferred = ")?;
         let (decimal, hex) = rest.split_once(" (")?;
-        let decimal: u64 = decimal.trim().parse().ok()?;
-        let hex = u64::from_str_radix(hex.strip_suffix(" hex)")?.trim(), 16).ok()?;
+        let decimal = decimal.trim();
+        if !super::is_decimal(decimal) {
+            return None;
+        }
+        let decimal: u64 = decimal.parse().ok()?;
+        let hex = super::hex_u64(hex.strip_suffix(" hex)")?.trim())?;
         (decimal == hex).then_some(decimal)
     })
 }
@@ -183,7 +187,7 @@ pub fn load_address(printed: &[u8]) -> Option<u64> {
     text(printed).lines().find_map(|line| {
         let rest = line.trim().strip_prefix("Load address: ")?;
         let hex = rest.trim().strip_prefix("0x")?;
-        u64::from_str_radix(hex, 16).ok()
+        super::hex_u64(hex)
     })
 }
 
@@ -222,8 +226,8 @@ pub fn total_size(printed: &[u8]) -> Option<u64> {
         let mut values = rest.split('=').map(str::trim).skip(1);
         let hex = values.next()?.strip_prefix("0x")?;
         let decimal = values.next()?.strip_suffix("Bytes")?.trim();
-        let hex = u64::from_str_radix(hex, 16).ok()?;
-        (decimal.parse::<u64>().ok()? == hex).then_some(hex)
+        let hex = super::hex_u64(hex)?;
+        (super::is_decimal(decimal) && decimal.parse::<u64>().ok()? == hex).then_some(hex)
     })
 }
 

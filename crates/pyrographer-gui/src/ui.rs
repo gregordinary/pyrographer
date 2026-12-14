@@ -1666,7 +1666,12 @@ fn disk_rows(app: &mut App, ui: &mut egui::Ui) -> Vec<DiskRefusal> {
 /// It is the note [`disk_label`] draws beside a chosen disk, without the size and
 /// bus the row's own columns already show.
 fn disk_label_note(disk: &BlockDevice, ui: &mut egui::Ui) {
-    if disk.carries_running_system {
+    if disk.system_disks_unknown {
+        ui.weak("system disks unknown").explain(
+            "pyrographer could not determine which disks the running system rests on, so it \
+             refuses every disk. The root filesystem names no block device it can follow.",
+        );
+    } else if disk.carries_running_system {
         // **A fact, drawn as one.** This says what the disk *is*; the `refused`
         // chip in the next column says what follows from it, and that one keeps
         // the destructive color. Both were red, which put eight red items on a
@@ -1903,7 +1908,17 @@ fn disk_label(disk: &BlockDevice, ui: &mut egui::Ui) {
 /// Drawn, not hovered. There is no override for the running system, and a person
 /// is owed the reason where they cannot miss it.
 fn disk_guards(disk: &BlockDevice, column: Column, ui: &mut egui::Ui) {
-    if disk.carries_running_system {
+    if disk.system_disks_unknown {
+        column.under(ui, |ui| {
+            guard(
+                ui,
+                "pyrographer could not determine which disks the running system rests on, so \
+                 this disk cannot be shown to be apart from it. It cannot be opened, and there is \
+                 no override. The root filesystem names no block device pyrographer can follow, \
+                 as on ZFS, an overlay or a network root.",
+            );
+        });
+    } else if disk.carries_running_system {
         column.under(ui, |ui| {
             guard(
                 ui,
@@ -9004,6 +9019,7 @@ mod tests {
             serial: Some("000000001532".to_string()),
             mounts: Vec::new(),
             carries_running_system: false,
+            system_disks_unknown: false,
         }
     }
 
@@ -10797,6 +10813,7 @@ mod tests {
             a_disk("/dev/sdb", 32 << 30),
             BlockDevice {
                 carries_running_system: true,
+                system_disks_unknown: false,
                 ..a_disk("/dev/nvme0n1", 1000 << 30)
             },
         ];

@@ -941,6 +941,13 @@ fn cmd_list(mut args: pico_args::Arguments) -> Run {
          `[refused: running system]` cannot be opened at all, and has no override.\n\
          `[read-only: no write]` and `[no write]` still dump, verify and list partitions."
     );
+    if blocks.iter().any(|device| device.system_disks_unknown) {
+        println!(
+            "`[refused: system disks unknown]`: the disks the system runs from could not be \
+             determined, so every disk is refused. The root filesystem names no block device \
+             pyrographer can follow, as on ZFS, an overlay or a network root."
+        );
+    }
     Ok(())
 }
 
@@ -951,7 +958,7 @@ fn cmd_info(mut args: pico_args::Arguments) -> Run {
     print!("{}", device.describe());
 
     let info = pollster::block_on(async {
-        let mut agent = device.open().await?;
+        let mut agent = device.open_to_read().await?;
         verbs::info(&mut agent).await
     })?;
 
@@ -987,7 +994,7 @@ fn cmd_partitions(mut args: pico_args::Arguments) -> Run {
     print!("{}", device.describe());
 
     let (table, sector_size) = pollster::block_on(async {
-        let mut agent = device.open().await?;
+        let mut agent = device.open_to_read().await?;
         let table = verbs::partitions(&mut agent).await?;
         Ok::<_, Error>((table, agent.sector_size()))
     })?;
@@ -1340,7 +1347,7 @@ fn cmd_dump(mut args: pico_args::Arguments) -> Run {
     let cancel = Cancel::new();
 
     let fill = pollster::block_on(async {
-        let mut agent = device.open().await?;
+        let mut agent = device.open_to_read().await?;
 
         let (lba, sectors) = match &target {
             DumpTarget::Range { lba, sectors } => {
@@ -2381,7 +2388,7 @@ fn cmd_clone(mut args: pico_args::Arguments) -> Run {
     let cancel = Cancel::new();
 
     pollster::block_on(async {
-        let mut src = source.open().await?;
+        let mut src = source.open_to_read().await?;
         let mut dst = destination.open().await?;
 
         // A clone spans a whole device by raw LBA on both sides, so a board that
@@ -3680,7 +3687,7 @@ fn cmd_verify(mut args: pico_args::Arguments) -> Run {
     let cancel = Cancel::new();
 
     let fill = pollster::block_on(async {
-        let mut agent = device.open().await?;
+        let mut agent = device.open_to_read().await?;
 
         let lba = match &target {
             Target::Lba(lba) => {
@@ -3998,6 +4005,9 @@ fn parse_u32_hex(s: &str) -> std::result::Result<u32, String> {
         .strip_prefix("0x")
         .or_else(|| s.strip_prefix("0X"))
         .unwrap_or(s);
+    if !pyrographer_core::codec::is_hex(digits) {
+        return Err(format!("'{s}' is not a 32-bit hex address"));
+    }
     u32::from_str_radix(digits, 16).map_err(|e| format!("'{s}' is not a 32-bit hex address: {e}"))
 }
 
@@ -5865,6 +5875,18 @@ impl Chosen {
         }
     }
 
+    /// Open the device for a verb that only reads: `info`, `partitions`, `dump`,
+    /// `verify`, and a clone's source.
+    ///
+    /// A disk is opened for reading alone. A board's loader has no such mode, so
+    /// it opens as [`open`](Self::open) does.
+    async fn open_to_read(&self) -> Result<FlashAgent<UsbTransport>> {
+        match self {
+            Chosen::Block(device) => Ok(FlashAgent::Block(blockcli::open_to_read(device)?)),
+            _ => self.open().await,
+        }
+    }
+
     /// The USB board this names, for the commands that can only mean one.
     ///
     /// These commands speak a vendor protocol to a board:
@@ -5931,6 +5953,14 @@ mod blockcli {
         pyrographer_core::block::open(device)
     }
 
+    /// Open for reading alone. A read verb holds no write permission, so closing
+    /// it raises no change event that a desktop answers by probing the card again
+    /// and mounting it.
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    pub fn open_to_read(device: &BlockDevice) -> Result<pyrographer_core::block::BlockAgent> {
+        pyrographer_core::block::open_for(device, pyrographer_core::block::Access::Read)
+    }
+
     /// The refusal both halves give where there is no backend.
     ///
     /// An empty list would say *this machine has no disks*, which is false. It
@@ -5952,6 +5982,11 @@ mod blockcli {
 
     #[cfg(not(all(target_os = "linux", not(target_arch = "wasm32"))))]
     pub fn open(_device: &BlockDevice) -> Result<pyrographer_core::block::BlockAgent> {
+        unbuilt()
+    }
+
+    #[cfg(not(all(target_os = "linux", not(target_arch = "wasm32"))))]
+    pub fn open_to_read(_device: &BlockDevice) -> Result<pyrographer_core::block::BlockAgent> {
         unbuilt()
     }
 }
@@ -6008,6 +6043,7 @@ fn block_lines(devices: &[BlockDevice]) -> String {
             // "[refused]" beside it would send somebody looking for a fault in
             // the one thing that is working.
             let refusal = match block::write_refusal(device) {
+                Some(_) if device.system_disks_unknown => "  [refused: system disks unknown]",
                 Some(_) if device.carries_running_system => "  [refused: running system]",
                 Some(_) if device.read_only => "  [read-only: no write]",
                 Some(_) => "  [no write]",
@@ -7940,6 +7976,7 @@ mod tests {
             serial: Some("000000001532".to_string()),
             mounts: Vec::new(),
             carries_running_system: false,
+            system_disks_unknown: false,
         }
     }
 

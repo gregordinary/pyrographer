@@ -453,10 +453,11 @@ pub fn identify(first: &[u8]) -> Option<Container> {
 }
 
 /// A NUL-padded text field, up to its first NUL. A byte that is not UTF-8 becomes
-/// the replacement character, because these are labels for a person.
+/// the replacement character, and so does a control character, because these are
+/// labels for a person ([`printable`](super::printable)).
 fn text(field: &[u8]) -> String {
     let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    String::from_utf8_lossy(&field[..end]).into_owned()
+    super::printable(&String::from_utf8_lossy(&field[..end]))
 }
 
 /// A little-endian `u32` at `offset`. Every caller reads inside a slice whose
