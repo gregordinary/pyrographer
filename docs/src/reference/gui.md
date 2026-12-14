@@ -412,7 +412,7 @@ The plan names:
 The last of these is the line to check:
 
 ```text
-  touches      uboot            the whole of it (8192 sectors), now holds a devicetree blob, such as a DTB or a FIT image
+  touches      uboot            the whole of it (8192 sectors), now holds a FIT image holding 3 images
                trust            100 of its 8192 sectors, now reads as 0xff throughout its first 68 KiB
 ```
 

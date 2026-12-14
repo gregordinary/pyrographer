@@ -567,7 +567,9 @@ impl Keys {
 ///
 /// The keyboard thread watches for them itself, so a person can leave while the
 /// session is busy: waiting for a receiver, sending a file, or waiting for a lost
-/// port. It reads the escape key the way [`Keys`] does.
+/// port. It reads the escape key the way [`Keys`] does. A Windows terminal sends
+/// whole lines, so nothing watches for a key there.
+#[cfg(any(unix, test))]
 fn leaves(escaped: &mut bool, byte: u8) -> bool {
     if *escaped {
         *escaped = false;

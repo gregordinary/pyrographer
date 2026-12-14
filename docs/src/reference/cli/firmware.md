@@ -70,14 +70,15 @@ that large has been read whole yet `[UNVERIFIED]`.
 
 ## Writing a firmware package
 
-`flash-firmware` writes a whole package as one plan:
+`flash-firmware` writes a whole package as one plan. Here the target is an SD card in a reader,
+for an RK3576 board that boots from one:
 
 ```sh
-pyrographer flash-firmware --soc rk3576 update.img
+pyrographer flash-firmware --device /dev/sdb update.img
 ```
 
 ```text
-This will write the firmware package update.img to 2207:350e:
+This will write the firmware package update.img to /dev/sdb:
 RK3576 by rockchip, version 1.0.0.
 
   writing      partition 'uboot' from Image/uboot.img
@@ -89,7 +90,7 @@ RK3576 by rockchip, version 1.0.0.
                partition 'rootfs' from Image/rootfs.img
                LBA 434176 through 446463 (12288 sectors), 6.00 MiB
                the backup GPT in the device's last sectors
-               LBA 122142687 through 122142719 (33 sectors), 16.50 KiB
+               LBA 62333919 through 62333951 (33 sectors), 16.50 KiB
                the primary GPT (protective MBR, header, and entry array from sector 0)
                LBA 0 through 33 (34 sectors), 17.00 KiB
                the ID block, 3 images laid out by its RKNS header
@@ -102,19 +103,22 @@ RK3576 by rockchip, version 1.0.0.
                misc             8192 sectors
                boot             131072 sectors
                recovery         262144 sectors
-               rootfs           121708511 sectors
+               rootfs           61899743 sectors
   not written  package-file: the entry is the packing tool's own list of files
   loader file  36 37 35 33 "6753" (rk3576)
-  capability   NEW_IDB set: the loader writes an RKNS ID block
-  flash        58.24 GiB (122142720 sectors of 512 bytes)
-  medium       eMMC, the medium the loader is addressing
-  loader says  36 37 35 33 00 00 00 00 00 00 00 00 00 00 00 00  "6753............"
-  named SoC    rk3576: the loader's answer matches
+  device       29.72 GiB (62333952 sectors of 512 bytes)
+  held         exclusively by this command. The kernel granted `sdb` with nothing else
+               holding it. No disk the running system rests on can be opened.
 
 The package's partition table replaces the device's. Each window is read back and compared before the next one is written. A mismatch stops the write at that window.
 Nothing here can be undone.
 Proceed? [y/N]
 ```
+
+Through a board's loader, the command is `flash-firmware --soc rk3588 update.img`. The plan then
+adds the loader's answers: its capability reply, its storage medium, and the SoC it runs on. An
+RK3576 loader is refused, as [What it refuses](#what-it-refuses) says. A card in a reader, or the
+board's own flash through U-Boot's mass-storage gadget, is the way to write an RK3576 package.
 
 `flash-firmware` reads and checks the whole package before it chooses a device. It then plans
 the write, and writes the runs in the order the plan lists them:

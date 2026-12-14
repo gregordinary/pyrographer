@@ -4,6 +4,9 @@
 # The GUI crate sits outside the workspace's default-members, so neither a bare
 # `cargo clippy` nor a bare `cargo test` sees it. Both are named explicitly
 # below, or it bit-rots invisibly.
+#
+# Every cargo step takes `--locked`. The book says the lockfile holds the versions
+# every gate ran against, and a step free to change it would make that untrue.
 
 name: CI
 
@@ -43,6 +46,12 @@ jobs:
           rustup component add rustfmt clippy
           rustup target add wasm32-unknown-unknown
 
+      # A build cache from another compiler holds nothing this one can use, and it
+      # grows with each release that lands on top of it.
+      - name: Name the compiler
+        id: rustc
+        run: echo "version=$(rustc --version | tr ' ()' '-')" >> "$GITHUB_OUTPUT"
+
       - name: Cache the build
         uses: actions/cache@v6
         with:
@@ -51,17 +60,17 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          key: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-${{ steps.rustc.outputs.version }}-
 
       - name: Format
         run: cargo fmt --all --check
 
       - name: Clippy (core and CLI)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Clippy (GUI)
-        run: cargo clippy -p pyrographer-gui --all-targets -- -D warnings
+        run: cargo clippy --locked -p pyrographer-gui --all-targets -- -D warnings
 
       # The design says core compiles to wasm32, where nusb does not exist and
       # the bus cannot be scanned. This is what keeps that claim honest. The lib
@@ -73,7 +82,7 @@ jobs:
       # `navigator.usb` from Rust. So this step compiles the WebUSB transport,
       # rather than skipping over it behind a cfg nobody turns on.
       - name: Clippy (core on wasm32)
-        run: cargo clippy --target wasm32-unknown-unknown -p pyrographer-core -- -D warnings
+        run: cargo clippy --locked --target wasm32-unknown-unknown -p pyrographer-core -- -D warnings
 
       # And the web flasher itself. The GUI is one crate for a window and a tab,
       # and this is what stops the tab half from quietly bit-rotting: the WebUSB
@@ -82,12 +91,13 @@ jobs:
       # binary, and the crate's `main` exists solely so a wasm32 build of it has
       # one to compile.
       - name: Clippy (GUI on wasm32)
-        run: cargo clippy --target wasm32-unknown-unknown -p pyrographer-gui --lib -- -D warnings
+        run: cargo clippy --locked --target wasm32-unknown-unknown -p pyrographer-gui --lib -- -D warnings
 
       # The codecs are sans-I/O and the backends run against a scripted
-      # transport, so the whole suite passes with no hardware attached.
+      # transport, so the whole suite passes with no hardware attached. Six tests
+      # read vendor files kept beside the repository, and are reported as ignored.
       - name: Test
-        run: cargo test
+        run: cargo test --locked
 
       # Named explicitly for the same reason the clippy step above is: the GUI is
       # outside default-members, so a bare `cargo test` never runs its tests. Its
@@ -95,12 +105,12 @@ jobs:
       # is drawn headless -- egui lays out real text with no window behind it -- so
       # this needs no display and no hardware.
       - name: Test (GUI)
-        run: cargo test -p pyrographer-gui
+        run: cargo test --locked -p pyrographer-gui
 
       # -D warnings makes a broken intra-doc link fail the build, alongside the
       # deny(missing_docs) core already sets.
       - name: Docs
-        run: cargo doc --no-deps
+        run: cargo doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -109,7 +119,7 @@ jobs:
       # it. Without this its intra-doc links and deny(missing_docs) go ungated, and
       # a broken one rots unseen.
       - name: Docs (GUI)
-        run: cargo doc --no-deps -p pyrographer-gui
+        run: cargo doc --locked --no-deps -p pyrographer-gui
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -133,6 +143,106 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: docs/book
+
+  # What the gates above never compile: the declared minimum compiler, and the two
+  # systems core's `cfg`s fork on that are not Linux. Nothing is run here, and nothing
+  # needs a machine of its own: both systems check from Linux with no extra toolchain.
+  elsewhere:
+    name: Minimum compiler, Windows and macOS
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # The floor is the manifest's own number, so raising it there moves this too.
+      - name: Install the toolchains
+        id: toolchains
+        run: |
+          floor=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          echo "floor=$floor" >> "$GITHUB_OUTPUT"
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin
+          rustup toolchain install "$floor" --profile minimal --no-self-update
+          echo "version=$(rustc --version | tr ' ()' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-elsewhere-${{ steps.toolchains.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-elsewhere-${{ steps.toolchains.outputs.version }}-
+
+      - name: Check on the minimum compiler
+        run: cargo +${{ steps.toolchains.outputs.floor }} check --locked --workspace --all-targets
+
+      - name: Clippy (Windows)
+        run: cargo clippy --locked --workspace --all-targets --target x86_64-pc-windows-gnu -- -D warnings
+
+      - name: Clippy (macOS)
+        run: cargo clippy --locked --workspace --all-targets --target aarch64-apple-darwin -- -D warnings
+
+  # The page itself: `index.html` through Trunk and wasm-bindgen. Clippy compiles the
+  # crate and stops before any of that.
+  web:
+    name: Web flasher
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the toolchain
+        id: toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add wasm32-unknown-unknown
+          echo "version=$(rustc --version | tr ' ()' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-web-${{ steps.toolchain.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-web-${{ steps.toolchain.outputs.version }}-
+
+      # Pinned and asked its version first, for the reasons the Book step gives.
+      - name: Build the page
+        run: |
+          trunk --version 2>/dev/null | grep -qx 'trunk 0.21.14' \
+            || cargo install trunk --locked --version 0.21.14 --force
+          cd crates/pyrographer-gui
+          trunk build --locked
+
+  # What RustSec has published against the lockfile, and any release since yanked.
+  # `deny.toml` holds what is accepted, and why. It is a job of its own because it can
+  # fail with no change here, and it does not hold the book back.
+  advisories:
+    name: Advisories
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache cargo-deny
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-deny
+          key: ${{ runner.os }}-cargo-deny-0.20.2
+
+      - name: Check the lockfile
+        run: |
+          cargo deny --version 2>/dev/null | grep -qx 'cargo-deny 0.20.2' \
+            || cargo install cargo-deny --locked --version 0.20.2 --force
+          cargo deny --locked check advisories
 
   pages:
     name: Publish the book

@@ -22,8 +22,11 @@ Run the bench with one command:
 
 The script prompts for a password once. It creates a scratch file in `/tmp`, binds a loop device
 to it through udisks, and runs four passes. It tees the transcript to
-`bench/reports/block-<timestamp>.log`. On exit, it deletes the loop device and the scratch file,
-whether or not the passes succeeded.
+`bench/reports/block-<timestamp>.log`, with your name left out of the mount points. On exit, it
+deletes the loop device and the scratch file, whether or not the passes succeeded.
+
+`SUDO= ./bench/run-block-bench.sh` runs it without root. The inventory is then measured, and each
+later pass is refused and recorded as a failure.
 
 | Pass | Privilege | What it proves |
 | --- | --- | --- |
@@ -74,16 +77,20 @@ Run the bench with one command:
 
     ./bench/run-uboot-bench.sh
 
-The script fetches U-Boot v2026.10 into a cache directory, builds two images, and runs fourteen
-passes. It tees the transcript to `bench/reports/uboot-<timestamp>.log`, and it needs no
+The script fetches U-Boot v2026.10 into a cache directory, builds three images, and runs
+seventeen passes. It tees the transcript to `bench/reports/uboot-<timestamp>.log`, and it needs no
 privilege. The cache is `~/.cache/pyrographer-bench`, or `$PYROGRAPHER_BENCH_CACHE`. A first run
 takes a minute or two, and a later run reuses the build.
 
 U-Boot is licensed GPL-2.0, so this repository holds neither its source nor an image built from
-it. The two fragments in `bench/uboot/` are applied to U-Boot's own `qemu_arm64_defconfig`, and
-the script checks that each line survives. `base.config` adds TFTP in all three directions, and the addresses OpenWrt's BPI-R3 U-Boot uses.
-`bootmenu.config` adds a boot menu in the shape OpenWrt's BPI-R3 U-Boot has, and its two entries
-only print markers.
+it. The three fragments in `bench/uboot/` are applied to U-Boot's own `qemu_arm64_defconfig`, and
+the script checks that each line survives:
+
+- `base.config` adds TFTP in all three directions, and the addresses OpenWrt's BPI-R3 U-Boot
+  uses. The other two go on top of it.
+- `bootmenu.config` adds a boot menu in the shape OpenWrt's BPI-R3 U-Boot has. Its two entries
+  only print markers.
+- `keyed.config` stops the countdown only for a string of its own, as some vendor loaders do.
 
 | Pass | Image | What it proves |
 | --- | --- | --- |
@@ -92,13 +99,16 @@ only print markers.
 | 2b. the countdown, at a waiting prompt | base | that `uboot --interrupt-at countdown` asks a silent line once with Ctrl-C, and the prompt answers |
 | 3. the port is claimed | base | that a second pyrographer and another program's lock are both refused while one holds the port, and that the port is free afterward |
 | 3b. the countdown, during the boot | base | that `uboot --interrupt-at countdown` waits for the countdown, stops it, and runs a command |
-| 4. a carriage return at a boot menu | boot menu | that the keystroke the interrupt no longer sends runs the menu's default entry at once |
+| 3c. a keyed autoboot | keyed | that `uboot --interrupt ctrl-c,z,h` stops a countdown that does not stop for Ctrl-C alone, and clears the line once the prompt appears |
+| 4. a carriage return at a boot menu | boot menu | that a carriage return, which the interrupt never sends, runs the menu's default entry at once |
 | 5. Ctrl-C at a boot menu | boot menu | that `uboot` closes the menu and reaches the prompt with no entry run |
 | 6. a person at the boot menu, with `term` | boot menu | that Ctrl-C typed in `term` closes the menu to the prompt, that a file `term` sends to `loady` arrives whole by U-Boot's own `crc32`, and that Ctrl-] then `q` leaves with the terminal's settings restored |
 | 7. a push through U-Boot's prompt | base, on a network | that `tftp push --port` types `tftpsrv`, sends the file and checks it with U-Boot's `crc32`, and that the board's own `crc32` of what it loaded is the file's |
 | 8. a push with no console | base, on a network | that `tftp push --to` is answered by a `tftpsrv` another run typed, in 512-byte lock-step, and that U-Boot took every byte, by its `crc32` |
 | 9. a pull | base, on a network | that `tftp serve` reports and refuses a name it does not serve, which U-Boot does not ask for again, then serves its own name in the 16-block window `tftpboot` asks for, by U-Boot's `crc32` |
 | 9b. a capture over the console | base, on a network | that `uboot --capture` reads the file pass 9 loaded back out of RAM with `md.b`, every chunk closed by U-Boot's own `crc32`, and that it is the file byte for byte |
+| 9c. a pull through U-Boot's prompt | base, on a network | that `tftp serve --port` types `tftpboot`, serves the file it asks for, and checks the load with U-Boot's `crc32` |
+| 9d. a name the board makes up | base, on a network | that `tftp serve --any-name` serves a name it was not told, and that `--linger` then refuses every request and reports it |
 | 10. an upload | base, on a network | that `tftp receive` takes `tftpput`'s upload byte for byte, reports the file's CRC-32, and leaves no partial file |
 | 10b. an upload past the wrap | base, on a network | that `tftp receive` takes a 96 MiB `tftpput`, whose block number wraps from 65535 to 0, and that the file agrees with the `crc32` U-Boot printed, which `--crc32` named |
 

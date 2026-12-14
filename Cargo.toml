@@ -24,6 +24,8 @@ version = "0.0.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
+# Installed from a clone, as the book's Installing page says, and published nowhere.
+publish = false
 
 [workspace.dependencies]
 pyrographer-core = { path = "crates/pyrographer-core" }

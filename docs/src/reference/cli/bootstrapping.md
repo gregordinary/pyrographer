@@ -133,8 +133,8 @@ pyrographer usbboot --stage1 spl.bin --stage1-addr 0x80001000 \
     --stage2 u-boot.bin --stage2-addr 0x80100000
 ```
 
-Supply the two stages and their load addresses for your board. `usbboot` has no default
-addresses. Thingino's own tool loads stage 1 at `0x80001000` and U-Boot at `0x80100000` on every
+Supply the stages and their load addresses for your board. `usbboot` has no default addresses. It
+also takes stage 1 alone, which brings up DRAM and stops there, for a loader under test. Thingino's own tool loads stage 1 at `0x80001000` and U-Boot at `0x80100000` on every
 XBurst part. `[COMMUNITY]`
 
 A stage 1 built to boot from flash starts with a 2 KiB boot header, and its code starts after

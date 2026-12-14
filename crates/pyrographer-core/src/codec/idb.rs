@@ -662,17 +662,15 @@ mod tests {
     /// The real RK3576 container builds the ID block its own header describes:
     /// three images, `FlashBoost` among them, 704 sectors in all. The digest of
     /// the whole block is pinned against an independent build of the same layout.
-    /// The file is not committed with the crate, so a checkout without it skips.
+    /// The file is not committed with the crate, so the test is ignored.
     #[test]
+    #[ignore = "reads ../reference, which is not part of the repository"]
     fn the_real_rk3576_loader_builds_the_block_its_header_describes() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../reference/rk3576_spl_loader_v1.12.108.bin"
         );
-        let Ok(bytes) = std::fs::read(path) else {
-            eprintln!("skipping: reference loader not present at {path}");
-            return;
-        };
+        let bytes = std::fs::read(path).expect("the reference loader");
         let loader = super::super::rkboot::parse(&bytes).expect("the loader parses");
         let idb = build(&loader).expect("the RK3576 ID block builds");
 

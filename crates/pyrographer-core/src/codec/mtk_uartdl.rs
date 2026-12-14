@@ -347,18 +347,16 @@ mod tests {
     }
 
     /// The FIP a public MT7986 log ran is a FIP, and is the length BL2 said it
-    /// received, where the file is at hand. It is a community build, kept beside the
-    /// repository and never in it.
+    /// received. It is a community build, kept beside the repository and never in it,
+    /// so the test is ignored.
     #[test]
+    #[ignore = "reads ../reference, which is not part of the repository"]
     fn the_fip_a_public_mt7986_log_ran_is_the_length_bl2_reported() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../reference/bpi-r3-uartboot-log/bpi-r3_ram_fip.bin"
         );
-        let Ok(fip) = std::fs::read(path) else {
-            eprintln!("skipped: {path} is not present");
-            return;
-        };
+        let fip = std::fs::read(path).expect("the FIP");
         assert!(is_fip(&fip));
         let logged = parse_received(b"NOTICE: Received FIP 0x433b1 @ 0x40400000...").unwrap();
         assert_eq!(fip.len() as u64, logged.len);

@@ -171,7 +171,7 @@ Booting U-Boot in RAM on a StarFive JH7110 board over /dev/ttyUSB0. Nothing is w
   U-Boot       1.24 MiB, sent to the SPL by YMODEM
 
 U-Boot is running in RAM, stopped at its prompt. Nothing was written to the board.
-Run `pyrographer uboot --port /dev/ttyUSB0 --gadget ums` to hand its eMMC to this machine as a disk.
+Run `pyrographer uboot --port /dev/ttyUSB0 --gadget ums` to hand its eMMC to this machine as a disk, or `pyrographer term --port /dev/ttyUSB0` to type at the prompt yourself.
 ```
 
 The SPL must be a mainline U-Boot SPL built with `CONFIG_SPL_YMODEM_SUPPORT`, which mainline's

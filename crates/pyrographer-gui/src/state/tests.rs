@@ -4431,8 +4431,10 @@ fn a_write_copies_what_it_overwrites_before_it_starts() {
 }
 
 /// A writer that fails, for a copy that cannot be written out.
+#[cfg(target_os = "linux")]
 struct Refusing;
 
+#[cfg(target_os = "linux")]
 impl pyrographer_core::image::ImageWriter for Refusing {
     fn write_all<'a>(
         &'a mut self,

@@ -411,18 +411,16 @@ mod tests {
     }
 
     /// The checksum agrees with a public MT7986 log, recomputed from the BL2 that
-    /// log ran, where the file is at hand. It is a community build, kept beside the
-    /// repository and never in it.
+    /// log ran. It is a community build, kept beside the repository and never in it,
+    /// so the test is ignored.
     #[test]
+    #[ignore = "reads ../reference, which is not part of the repository"]
     fn the_checksum_agrees_with_a_public_mt7986_log() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../reference/bpi-r3-uartboot-log/bpi-r3_ram_bl2.bin"
         );
-        let Ok(bl2) = std::fs::read(path) else {
-            eprintln!("skipped: {path} is not present");
-            return;
-        };
+        let bl2 = std::fs::read(path).expect("the BL2");
         assert_eq!(bl2.len(), 189_696);
         assert_eq!(checksum(&bl2), 0xaf88);
         assert_eq!(boot_header(&bl2), None, "a RAM BL2 is raw code");

@@ -18,8 +18,9 @@ RAM-booted U-Boot reads past this read wall and returns the data the sectors hol
 The board behavior in this guide is measured on that one board, running U-Boot v2026.04, on
 2026-07-18. [Rockchip RK3576](../boards/rk3576.md) lists everything else measured on it. On
 another SoC, the procedure is `[UNVERIFIED]`, and the load-address check takes that SoC's DRAM
-base. pyrographer's `uboot` command, which drives the console in these steps, is
-`[UNVERIFIED]` against hardware. You can type the same lines by hand in a terminal program.
+base. pyrographer's `uboot` command drives the console in these steps. It has driven one board's
+prompt, as [Hardware support](../getting-started/hardware-support.md) records, and starting a
+gadget with it is `[UNVERIFIED]`. You can type the same lines by hand in a terminal program.
 
 ## Requirements
 

@@ -110,7 +110,7 @@ This will overwrite 4.01 MiB of flash on 2207:350e.
   LBA range    16384 through 24589 (8206 sectors)
   byte range   8388608 through 12590079
   touches      uboot            the whole of it (8192 sectors)
-                                now holds a devicetree blob, such as a DTB or a FIT image
+                                now holds a FIT image holding 3 images
                trust            14 of its 8192 sectors
                                 now holds data in no format pyrographer recognizes
   flash        58.24 GiB (122142720 sectors of 512 bytes)
@@ -512,32 +512,36 @@ destination. It works as `dump` and `flash` in one pass, a window at a time, wit
 intermediate file. A 64 GiB part clones in a megabyte of memory.
 
 ```sh
-pyrographer clone --soc rk3576 --from 003:12 --to 003:14
+pyrographer clone --soc rk3588 --from 003:12 --to 003:14
 ```
 
 ```text
 
-This will overwrite the whole of 2207:350e on bus 003 address 14.
+This will overwrite the whole of 2207:350b on bus 003 address 14.
 
-  source       2207:350e on bus 003 address 12
+  source       2207:350b on bus 003 address 12
                --from 003:12
-               58.24 GiB (122142720 sectors of 512 bytes)
-  destination  2207:350e on bus 003 address 14
+               28.91 GiB (60620800 sectors of 512 bytes)
+               eMMC, the medium the loader is addressing
+  destination  2207:350b on bus 003 address 14
                --to 003:14
-               58.24 GiB (122142720 sectors of 512 bytes)
-  LBA range    0 through 122142719 (122142720 sectors)
-  touches      uboot            the whole of it (8192 sectors)
-                                now holds a devicetree blob, such as a DTB or a FIT image
+               28.91 GiB (60620800 sectors of 512 bytes)
+               eMMC, the medium the loader is addressing
+  LBA range    0 through 60620799 (60620800 sectors)
+  touches      sectors 0-16383 lie outside every partition, and hold a Rockchip ID block (RKNS) from sector 64
+               sectors 60620767-60620799 lie outside every partition
+               uboot            the whole of it (8192 sectors)
+                                now holds a FIT image holding 3 images
                trust            the whole of it (8192 sectors)
                                 now holds data in no format pyrographer recognizes
                misc             the whole of it (8192 sectors)
                                 now reads as 0x00 throughout its first 68 KiB
                boot             the whole of it (229376 sectors)
-                                now holds a devicetree blob, such as a DTB or a FIT image
-               rootfs           the whole of it (121872384 sectors)
+                                now holds a FIT image holding 2 images
+               rootfs           the whole of it (60350431 sectors)
                                 now holds an ext4 filesystem
-  loader says  36 37 35 33 00 00 00 00 00 00 00 00 00 00 00 00  "6753............"
-  named SoC    rk3576: the loader's answer matches
+  loader says  38 38 35 33 ff ff ff ff ff ff ff ff ff ff ff ff  "8853............"
+  named SoC    rk3588: the loader's answer matches
 
 The source is only read. Each window is read back and compared before the next one is written. A mismatch stops the write at that window.
 Nothing here can be undone.
@@ -545,7 +549,8 @@ Type the destination (003:14) to confirm, or anything else to stop:
 ```
 
 The `touches` list names every partition on the destination in full, and what each holds now,
-because a clone overwrites all of it.
+because a clone overwrites all of it. The line under each board's size is the storage medium its
+loader says it is addressing. A clone copies whichever medium that is.
 
 Name both boards with `--from` and `--to`. `clone` infers neither, even with exactly two boards
 connected, because that choice decides which board is overwritten. `--dry-run` and `--yes` work
@@ -577,7 +582,7 @@ board just written:
 
 ```text
 Cloned, and read every window of it back.
-Warning: 84.00 MiB from sector 65536 (32.00 MiB in) read back as constant 0xcc.
+Warning: 84.00 MiB from sector 1048576 (512.00 MiB in) read back as constant 0xcc.
          Constant fill reported as a successful read can be a silent read failure rather than data. If this region holds data, read it again another way, such as through mass storage or the board's console, before you trust the image.
 ```
 

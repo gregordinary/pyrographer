@@ -566,8 +566,8 @@ mod tests {
     ///
     /// They are not committed: they are StarFive's and Milk-V's, not ours to
     /// publish. The test reads them from the `reference/` directory beside the
-    /// repository, and skips when they are absent, as the Rockchip codecs do with
-    /// the RK3576 loader.
+    /// repository, so it is ignored, as the Rockchip codecs' tests over the RK3576
+    /// loader are.
     ///
     /// Each one passes [`check`] and is kept by [`prepare`] byte for byte. Each
     /// carries `vers` `0x0101_0001` and `bofs` `0x20_0000`. [`build`] over the same
@@ -575,6 +575,7 @@ mod tests {
     /// differs from `spl_tool`: `vers`, and the two words at `0x2D4` (a copy of
     /// `fsiz`) and `0x2D8` (`1`).
     #[test]
+    #[ignore = "reads ../reference, which is not part of the repository"]
     fn the_vendor_binaries_check_and_differ_from_build_only_where_their_tool_does() {
         let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../reference/mars-files");
         let files = [
@@ -586,10 +587,7 @@ mod tests {
         ];
         for name in files {
             let path = format!("{base}/{name}");
-            let Ok(file) = std::fs::read(&path) else {
-                eprintln!("skipping: vendor binary not present at {path}");
-                continue;
-            };
+            let file = std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
 
             let header = check(&file).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(header.vers, 0x0101_0001, "{name}");

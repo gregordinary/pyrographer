@@ -229,7 +229,9 @@ mod tests {
         );
     }
 
-    /// The port a closed socket held, which nothing listens on afterward.
+    /// The port a closed socket held, which nothing listens on afterward. What a
+    /// socket says about one is pinned on Linux alone.
+    #[cfg(target_os = "linux")]
     fn closed_port() -> SocketAddr {
         bound().local_addr().unwrap()
     }

@@ -25,6 +25,10 @@ pyrographer supports four SoC families, Android devices, and block devices on Li
 - **Android devices**, over USB, through fastboot and recovery's sideload.
 - **Block devices**, on Linux, such as an SD card in a reader or a board that presents its
   storage as USB mass storage.
+- **The vendor flash of a Gemtek W1700K**, over serial, through its stock loader's own commands.
+
+The serial console also drives a bootloader prompt on other boards, such as a
+[Realtek RTL9300](boards/rtl9300.md) switch.
 
 The architecture leaves room for a Broadcom (CM4) backend, which is not yet built.
 [Hardware support](getting-started/hardware-support.md) lists what has run on real hardware.
@@ -40,7 +44,7 @@ pyrographer provides four core operations:
 
 They run on Rockchip boards and on block devices. An Ingenic device in DFU supports `dump`,
 `verify` and `partitions`, aimed by partition name. Its write is built, and refused until an
-Ingenic SoC is pinned against real hardware.
+Ingenic SoC is pinned against real hardware. A vendor flash supports all but `clone`.
 
 A write permanently replaces the existing data on its target. Before each write, pyrographer
 presents a plan of the changes and proceeds only on explicit confirmation. The plan names the

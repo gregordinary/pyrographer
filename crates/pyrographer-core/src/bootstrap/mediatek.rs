@@ -2229,20 +2229,17 @@ mod tests {
     }
 
     /// The files a public MT7986 log ran pass the plan, with the checksum the
-    /// BootROM answered in that log, where they are at hand.
+    /// BootROM answered in that log. They are kept beside the repository and never in
+    /// it, so the test is ignored.
     #[test]
+    #[ignore = "reads ../reference, which is not part of the repository"]
     fn the_files_a_public_mt7986_log_ran_pass_the_plan() {
         let base = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../reference/bpi-r3-uartboot-log"
         );
-        let (Ok(bl2), Ok(fip)) = (
-            std::fs::read(format!("{base}/bpi-r3_ram_bl2.bin")),
-            std::fs::read(format!("{base}/bpi-r3_ram_fip.bin")),
-        ) else {
-            eprintln!("skipped: {base} is not present");
-            return;
-        };
+        let bl2 = std::fs::read(format!("{base}/bpi-r3_ram_bl2.bin")).expect("the BL2");
+        let fip = std::fs::read(format!("{base}/bpi-r3_ram_fip.bin")).expect("the FIP");
         let plan = plan_uart_boot(&UartBootRequest {
             chip: mt7986(),
             bl2: &bl2,

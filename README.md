@@ -43,6 +43,11 @@ pyrographer supports four SoC families, Android devices, and block devices on Li
 - **Block devices**, on Linux, such as an SD card in a reader or a board that presents its
   storage as USB mass storage. pyrographer takes exclusive use of the disk. It refuses every
   disk the running system depends on, with no override.
+- **The vendor flash of a Gemtek W1700K**, over serial, through its stock loader's own commands.
+  Every block is read back and compared on the board. It is `[UNVERIFIED]`.
+
+The serial console also drives a bootloader prompt on other boards. Reading flash out through one
+is verified on a Realtek RTL9300 switch.
 
 The architecture leaves room for a Broadcom (CM4) backend, which is not yet built. The book's
 [Hardware support](https://gregordinary.github.io/pyrographer/getting-started/hardware-support.html)
@@ -51,12 +56,12 @@ page lists what has run on which board.
 ## Commands
 
 The four core operations run on Rockchip boards and on block devices. An Ingenic device in DFU
-supports `dump` and `verify`. `list`, `info` and `partitions` find a device and describe it.
+supports `dump` and `verify`, and a vendor flash supports all but `clone`. `list`, `info` and `partitions` find a device and describe it.
 `--partition <name>` aims `dump`, `flash` and `verify` at a partition by name, and refuses an
 image too large for it.
 
-`--device` selects a board by `<bus>:<address>`, or a disk by its node path, such as
-`/dev/sdb`. pyrographer never selects a disk by default, and `list` shows disks only with
+`--device` selects a board by `<bus>:<address>`, a disk by its node path, such as `/dev/sdb`, or a
+vendor flash by its serial port, as `ecnt@/dev/ttyUSB0`. pyrographer never selects a disk by default, and `list` shows disks only with
 `--blocks`.
 
 Four commands maintain partition tables, in both the GPT and Rockchip's `parameter` format.

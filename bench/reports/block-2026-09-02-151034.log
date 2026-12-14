@@ -205,7 +205,7 @@ FAIL  the pass ran to the end: flash: invalid request: a write must name the SoC
 15 checks, 2 failed
 
 ############ pass 4: the mounted case, where O_EXCL must refuse ############
-Mounted /dev/loop0 at /media/gregordinary/152df474-7239-471f-bb5c-11ffd874c997
+Mounted /dev/loop0 at /media/you/152df474-7239-471f-bb5c-11ffd874c997
 
 == 2. target ==
   name         loop0
@@ -216,18 +216,18 @@ Mounted /dev/loop0 at /media/gregordinary/152df474-7239-471f-bb5c-11ffd874c997
   model        -
   removable    false
   read-only    false
-  mounts       /media/gregordinary/152df474-7239-471f-bb5c-11ffd874c997
+  mounts       /media/you/152df474-7239-471f-bb5c-11ffd874c997
   backing file /tmp/pyrographer-blockbench.img
   [ok] the target is named twice and is not the running system's: loop0 (268435456 bytes)
 
 == 3. open ==
-  [ok] block::open is refused on a device the kernel holds: invalid request: `loop0` is in use: the kernel refused an exclusive open. Something holds it -- a mounted filesystem, a volume stacked on it, or swap. Unmount or deactivate it first (mounted at /media/gregordinary/152df474-7239-471f-bb5c-11ffd874c997)
+  [ok] block::open is refused on a device the kernel holds: invalid request: `loop0` is in use: the kernel refused an exclusive open. Something holds it -- a mounted filesystem, a volume stacked on it, or swap. Unmount or deactivate it first (mounted at /media/you/152df474-7239-471f-bb5c-11ffd874c997)
 
 the open was refused as expected; there is nothing further to run.
 
 == summary ==
 ok    the target is named twice and is not the running system's: loop0 (268435456 bytes)
-ok    block::open is refused on a device the kernel holds: invalid request: `loop0` is in use: the kernel refused an exclusive open. Something holds it -- a mounted filesystem, a volume stacked on it, or swap. Unmount or deactivate it first (mounted at /media/gregordinary/152df474-7239-471f-bb5c-11ffd874c997)
+ok    block::open is refused on a device the kernel holds: invalid request: `loop0` is in use: the kernel refused an exclusive open. Something holds it -- a mounted filesystem, a volume stacked on it, or swap. Unmount or deactivate it first (mounted at /media/you/152df474-7239-471f-bb5c-11ffd874c997)
 
 2 checks, 0 failed
 Unmounted /dev/loop0.

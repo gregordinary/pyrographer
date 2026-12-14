@@ -44,6 +44,7 @@ pyrographer dump --device /dev/sdb 0 2048 head.img
 Reading 1.00 MiB...
 Read 1.00 MiB in 0.1s.
 Wrote head.img
+SHA-256:      <the image's SHA-256>
 ```
 
 On a board in a bootstrap mode, pyrographer is the only program addressing the device, and a
@@ -112,13 +113,19 @@ write is refused with the reason:
 
 ```sh
 pyrographer dump --device /dev/sdc 0 2048 head.img
-pyrographer flash --device /dev/sdc 0 debian.img
 ```
 
 ```text
 Reading 1.00 MiB...
 Read 1.00 MiB in 0.1s.
 Wrote head.img
+SHA-256:      <the image's SHA-256>
+```
+
+A `flash` to that card prints its plan, as it does for any target, then this in place of the
+question:
+
+```text
 error: invalid request: `sdc` is marked read-only by the kernel, so it cannot be written
 ```
 

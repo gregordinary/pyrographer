@@ -822,19 +822,17 @@ mod tests {
     }
 
     /// The real reference loader parses as expected. The file is not committed
-    /// with the crate, so a checkout without it skips this test instead of
-    /// failing. Where the file exists (the developer's tree), it catches container
-    /// quirks the constructed fixtures cannot anticipate.
+    /// with the crate, so the test is ignored, and `cargo test -- --ignored` runs it
+    /// where the file is. It catches container quirks the constructed fixtures cannot
+    /// anticipate.
     #[test]
+    #[ignore = "reads ../reference, which is not part of the repository"]
     fn the_real_rk3576_loader_parses_as_expected() {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../reference/rk3576_spl_loader_v1.12.108.bin"
         );
-        let Ok(bytes) = std::fs::read(path) else {
-            eprintln!("skipping: reference loader not present at {path}");
-            return;
-        };
+        let bytes = std::fs::read(path).expect("the reference loader");
         let loader = parse(&bytes).expect("the real RK3576 loader parses");
         assert_eq!(loader.code_471.len(), 2, "471 sections");
         assert_eq!(loader.code_472.len(), 1, "472 sections");

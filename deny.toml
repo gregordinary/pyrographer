@@ -1,0 +1,18 @@
+# What `cargo deny check advisories` accepts, and why. Everything else fails it.
+#
+# Each entry is an unmaintained crate deep in the window's tree, with no vulnerability
+# reported and no maintained release to move to. The CLI and core carry none of them.
+# Remove an entry when `cargo tree -i <crate>` finds nothing.
+
+[advisories]
+ignore = [
+    # winit draws a Wayland title bar with it, where the desktop draws none. The only
+    # font it parses is the system's.
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser, under winit's sctk-adwaita" },
+    # D-Bus types under AccessKit's Linux adapter. They carry the window's accessibility
+    # tree to a screen reader on the same machine.
+    { id = "RUSTSEC-2026-0370", reason = "zbus_names, under accesskit_unix" },
+    { id = "RUSTSEC-2026-0371", reason = "zvariant, under accesskit_unix" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, under accesskit_unix" },
+]
+yanked = "deny"

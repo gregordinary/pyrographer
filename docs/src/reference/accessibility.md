@@ -152,8 +152,9 @@ The web flasher is **best-effort, and not conformant for anything a screen reade
 The limitation is architectural. egui draws to a `<canvas>`, which has no DOM, so there are no
 elements to expose and no accessibility tree to populate.
 
-The visual requirements carry over in full: contrast, color never used alone, focus visibility,
-target size and zoom. Each is a property of the rendered pixels, which a canvas delivers.
+The visual requirements carry over: contrast, color never used alone, focus visibility, target size
+and zoom. Each is a property of the rendered pixels, which a canvas delivers. The page leaves the
+browser's own zoom alone, pinch zoom included. How that looks on a phone is `[UNVERIFIED]`.
 
 **If you need a screen reader, use the native application or the command-line tool.** The CLI
 exposes every verb the window does, as ordinary terminal output.

@@ -216,7 +216,7 @@ copy_from_slice: source slice length (9) does not match destination slice length
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 ############ pass 4: the mounted case, where O_EXCL must refuse ############
-Mounted /dev/loop0 at /media/gregordinary/df673c1c-5b24-473d-95b5-a57b153cd474
+Mounted /dev/loop0 at /media/you/df673c1c-5b24-473d-95b5-a57b153cd474
 == 1. inventory (unprivileged) ==
   device                  bytes   lblk   pblk bus      rm    ro    mounts
   dm-0            1990716382720    512    512 virtual  false false -
@@ -225,7 +225,7 @@ Mounted /dev/loop0 at /media/gregordinary/df673c1c-5b24-473d-95b5-a57b153cd474
                refused: `dm-1` carries the running system. Writing it destroys the machine this is running on, and the damage is not reported at the time -- there is no override for this
   dm-2               4294442496    512    512 virtual  false false -
                refused: `dm-2` carries the running system. Writing it destroys the machine this is running on, and the damage is not reported at the time -- there is no override for this
-  loop0               268435456    512    512 virtual  false false /media/gregordinary/df673c1c-5b24-473d-95b5-a57b153cd474
+  loop0               268435456    512    512 virtual  false false /media/you/df673c1c-5b24-473d-95b5-a57b153cd474
                refused: `loop0` carries the running system. Writing it destroys the machine this is running on, and the damage is not reported at the time -- there is no override for this
   loop1                       0    512    512 virtual  false false -
   loop2                       0    512    512 virtual  false false -
@@ -247,7 +247,7 @@ Mounted /dev/loop0 at /media/gregordinary/df673c1c-5b24-473d-95b5-a57b153cd474
   model        -
   removable    false
   read-only    false
-  mounts       /media/gregordinary/df673c1c-5b24-473d-95b5-a57b153cd474
+  mounts       /media/you/df673c1c-5b24-473d-95b5-a57b153cd474
   backing file /tmp/pyrographer-blockbench.img
 
 stopped: the backend refuses this device: `loop0` carries the running system. Writing it destroys the machine this is running on, and the damage is not reported at the time -- there is no override for this

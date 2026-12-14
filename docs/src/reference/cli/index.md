@@ -4,6 +4,9 @@ The pages in this part cover the command-line tool, one group of commands to a p
 section gives what to type, what it prints, and what it refuses. This page covers finding a
 device and naming one.
 
+`pyrographer --help` prints every command and option, and `pyrographer --version` prints the
+version. `-h` and `-V` are their short forms.
+
 ## Listing devices
 
 Connect a board in its boot or recovery mode, then list the detected devices:

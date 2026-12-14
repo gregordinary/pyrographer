@@ -104,7 +104,7 @@ sector. If the primary is damaged and the backup is intact, `partitions` prints 
 lists the backup's partitions:
 
 ```text
-Device:       2207:350e (loader)
+Device:       2207:350b (loader)
 
 Warning: The primary GPT is damaged (the header's CRC is 0x2ab4f019, and the header says 0x00000000). These partitions come from the backup GPT in the device's last sector, which can be older than the table the primary held.
 
@@ -131,8 +131,13 @@ board again:
 ```text
 error: the GPT partition table on this device is damaged: the primary GPT is damaged
 (the header's CRC is 0x2ab4f019, and the header says 0x00000000), and the backup GPT header
-expected in the last sector (LBA 122142719) is absent
+expected in the last sector (LBA 60620799) is absent
 ```
+
+An RK3576 loader does not read a disk's last sector on anything larger than 32 MiB, as
+[The 32 MiB read wall](../../boards/rk3576.md#the-32-mib-read-wall) describes. A backup there is
+reported as unknown rather than absent, and a repair or a fresh GPT is refused. Write the table
+through U-Boot's mass-storage gadget instead.
 
 Commands that take a raw LBA still work on such a board. With no intact copy to repair from,
 [author a fresh table](#authoring-a-partition-table).
@@ -154,12 +159,12 @@ overwrites the damaged copy, and cannot be undone. The loader must match the SoC
 This repair rebuilds a damaged primary from the backup:
 
 ```sh
-pyrographer repair-table --soc rk3576
+pyrographer repair-table --soc rk3588
 ```
 
 ```text
 
-This will repair the GPT table on 2207:350e,
+This will repair the GPT table on 2207:350b,
 from the backup GPT in the device's last sector.
 
   rewriting    the primary GPT (sector 1 onward)
@@ -168,11 +173,11 @@ from the backup GPT in the device's last sector.
                trust            8192 sectors
                misc             8192 sectors
                boot             229376 sectors
-               rootfs           121872384 sectors
-  flash        58.24 GiB (122142720 sectors of 512 bytes)
+               rootfs           60350431 sectors
+  flash        28.91 GiB (60620800 sectors of 512 bytes)
   medium       eMMC, the medium the loader is addressing
-  loader says  36 37 35 33 00 00 00 00 00 00 00 00 00 00 00 00  "6753............"
-  named SoC    rk3576: the loader's answer matches
+  loader says  38 38 35 33 ff ff ff ff ff ff ff ff ff ff ff ff  "8853............"
+  named SoC    rk3588: the loader's answer matches
 
 The intact copy is not touched. Each window is read back and compared before the next one is written. A mismatch stops the write at that window.
 Nothing here can be undone.
@@ -207,7 +212,7 @@ If both copies are intact and agree, or the device has no GPT, there is nothing 
 MBR disk has no GPT. `repair-table` says so and writes nothing:
 
 ```sh
-pyrographer repair-table --soc rk3576
+pyrographer repair-table --soc rk3588
 ```
 
 ```text
@@ -278,7 +283,7 @@ partition, `author-param` writes the flag back behind its name, and the plan lis
 `mtdparts=` line whose names carry a flag other than `grow` and `bootable` is refused by name,
 because the authored table would drop it.
 
-A layout file, `rk3576.layout`:
+A layout file, `board.layout`:
 
 ```text
 # name    first_lba  sectors  type
@@ -289,7 +294,7 @@ rootfs    0x40000    -        linux
 ```
 
 ```sh
-pyrographer author-gpt --soc rk3576 --layout rk3576.layout
+pyrographer author-gpt --soc rk3588 --layout board.layout
 ```
 
 `author-gpt` writes the backup GPT in the device's last sectors first, then a protective MBR
@@ -379,6 +384,7 @@ Reading 112.00 MiB...
   100.0%  112.00 MiB of 112.00 MiB  4.18 MiB/s
 Read 112.00 MiB in 26.8s.
 Wrote boot.img
+SHA-256:      <the image's SHA-256>
 ```
 
 With `--partition`, `dump` takes no sector count, because the table records each partition's

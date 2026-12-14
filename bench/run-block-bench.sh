@@ -24,19 +24,25 @@ set -u -o pipefail
 
 SIZE="${1:-256M}"
 # How the privileged passes are run. Overridable so the script's own plumbing can
-# be exercised without root: `SUDO=: ./bench/run-block-bench.sh` runs everything
-# that needs no privilege and lets the rest refuse.
-SUDO="${SUDO:-sudo}"
+# be exercised without root: `SUDO= ./bench/run-block-bench.sh` runs every command as
+# you. The first pass is then measured, and each of the rest is refused and recorded
+# as a failure. An empty value is kept rather than replaced, which is what `-` does
+# and `:-` does not.
+SUDO="${SUDO-sudo}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
-IMG="/tmp/pyrographer-blockbench.img"
+# A name of its own each time, so two runs do not share a file and a name somebody
+# else left in /tmp is not followed.
+IMG="$(mktemp --tmpdir pyrographer-blockbench.XXXXXX.img)" || exit 1
 STAMP="$(date +%Y-%m-%d-%H%M%S)"
 LOG="$HERE/bench/reports/block-$STAMP.log"
 BIN="$HERE/target/release/examples/blockbench"
 
+# The file goes whatever happened, and the loop device where there was one.
 cleanup() {
-    [ -n "${DEV:-}" ] || return 0
-    udisksctl unmount -b "$DEV" >/dev/null 2>&1
-    udisksctl loop-delete -b "$DEV" >/dev/null 2>&1
+    if [ -n "${DEV:-}" ]; then
+        udisksctl unmount -b "$DEV" >/dev/null 2>&1
+        udisksctl loop-delete -b "$DEV" >/dev/null 2>&1
+    fi
     rm -f "$IMG"
 }
 trap cleanup EXIT
@@ -45,7 +51,6 @@ echo "building the harness"
 ( cd "$HERE" && cargo build --release --example blockbench ) || exit 1
 
 echo "making a $SIZE scratch file at $IMG"
-rm -f "$IMG"
 truncate -s "$SIZE" "$IMG" || exit 1
 
 DEV="$(udisksctl loop-setup -f "$IMG" | grep -o '/dev/loop[0-9]*')"
@@ -109,7 +114,8 @@ PARTS
         echo "############ done: A PASS FAILED -- read the transcript above ############"
     fi
     exit "$rc"
-} 2>&1 | tee "$LOG"
+    # udisks mounts under /media/<your name>, and the transcript is committed.
+} 2>&1 | sed -u "s#/media/$(id -un)/#/media/you/#g" | tee "$LOG"
 STATUS=$?
 
 echo

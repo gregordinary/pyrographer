@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 
 # The crate is a library with a thin binary on top, because the web build is not
 # a binary at all: wasm-bindgen links against a cdylib and the browser calls the

@@ -5,9 +5,11 @@ section on this page names one part of the library and what it owns.
 
 ## Transport
 
-`Transport` moves bytes between the host and a device over USB or serial. It is async, so the
-code that consumes it runs unchanged over native transports (nusb, serial2) and browser ones
-(WebUSB, Web Serial).
+`Transport` moves bytes between the host and a device over USB. It is async, so the code that
+consumes it runs unchanged over the native implementation (nusb) and the browser's (WebUSB).
+
+`Serial` is the seam for a serial line. A line has no endpoints and no control transfers, so it is
+a seam of its own. serial2 implements it natively, and Web Serial in a browser.
 
 `Datagram` is the network seam, for TFTP. It binds sockets as well as using them, because a TFTP
 server answers each request from a socket of its own. Natively it is std's `UdpSocket`, and a
@@ -31,16 +33,23 @@ is reachable. It is the one per-vendor part, and it is small.
 ## FlashAgent
 
 `FlashAgent` is the uniform block interface every backend provides: read, write, erase and
-info. The verbs consume `FlashAgent` rather than `Transport`, because one backend has no
-transport. A **raw block device the host operating system owns** is a file, and its agent reads
-and writes that file directly.
+info. The verbs consume `FlashAgent` rather than `Transport`, because two backends have none:
+
+- A **raw block device the host operating system owns** is a file, and its agent reads and writes
+  that file directly.
+- A **vendor flash behind a bootloader's prompt** is on a serial line. Its agent types the
+  loader's own commands, and can have the board fetch each block over the network.
 
 ## Read-back
 
 Each backend decides the point at which a write is proved to have landed, and the write plan
 names it. The rockusb backend reads back each window before it sends the next. A DFU board holds
 every block until the session ends, so its region is streamed, committed and then read back
-whole. In both cases the read-back is mandatory, and its memory use stays bounded.
+whole. The vendor-flash agent has the board read each block back into its RAM and compare it there.
+Its line is too slow to carry the bytes twice. In each case the read-back is mandatory, and
+its memory use stays bounded.
+
+A device that cannot be read back at all gives that as its answer, and the write is refused.
 
 ## Partitions
 
@@ -70,16 +79,20 @@ The verbs are written once against `FlashAgent` and cannot tell the backends apa
 
 ## Serial drivers
 
-Two drivers consume the `Serial` seam directly, and have no `FlashAgent`. One is StarFive's UART
-recovery, a write-only XMODEM sender. The other is the **serial console**, which drives a
-bootloader prompt.
+These drivers consume the `Serial` seam directly, and have no `FlashAgent`:
 
-Neither addresses sectors or carries a partition table, so neither offers the uniform verbs.
+- **StarFive's UART recovery**, a write-only XMODEM sender.
+- **The RAM boots** of a StarFive JH7110 and a MediaTek MT7986, which load U-Boot through the
+  BootROM and write nothing.
+- **The serial console**, which watches a boot log, or drives U-Boot at its prompt.
+- **The terminal**, which hands the line to a person.
+
+None of them addresses sectors or carries a partition table, so none offers the uniform verbs.
 Each has a verb of its own, rather than the uniform set with every verb disabled.
 
 The console connects the USB and serial halves. A bootstrap loads U-Boot into DRAM: the Rockchip
-maskrom bootstrap over USB, or the StarFive one over the serial line. The console then instructs
-that U-Boot, at its own prompt, to answer on the bus.
+maskrom bootstrap over USB, or a RAM boot over the serial line. The console then instructs that
+U-Boot, at its own prompt, to answer on the bus.
 
 ## Android drivers
 

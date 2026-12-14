@@ -652,8 +652,8 @@ USBBOOT OPTIONS (Ingenic XBurst boot ROM -> DFU; flash takes them too):
     --dram-settle-ms <n>          Wait after stage1 for DRAM to come up
                                   (default 2000)
 
-    Supply both stages and both load addresses for your board. usbboot has no
-    default addresses. The boot ROM is asked which chip it is before anything
+    Supply the stages and their load addresses for your board. usbboot has no
+    default addresses. stage1 alone brings up DRAM and stops. The boot ROM is asked which chip it is before anything
     is uploaded, and the answer is printed. On success the board re-enumerates
     as a DFU device, and usbboot watches the board's USB port for it.
 
@@ -671,11 +671,13 @@ as for recover. uboot completes the RAM-boot that db or uartboot starts. db load
 a U-Boot into DRAM over USB, and uartboot over the serial port. Either way the
 board then answers on its serial port rather than on the bus.
 
-Every device-bound command except db, usbboot and fastboot needs a device in
-loader mode. db needs one in maskrom, and usbboot one in an Ingenic boot ROM. Each
-of the two brings a board to a usable mode. chipver also asks an Ingenic boot ROM,
-and flash given --stage1 bootstraps one first. fastboot needs an Android device in
-fastboot.
+On a board over USB, every device-bound command except db and usbboot needs a
+board in loader mode, or in DFU for an Ingenic one. db needs one in maskrom, and
+usbboot one in an Ingenic boot ROM. Each of the two brings a board to a usable
+mode. chipver also asks an Ingenic boot ROM, and flash given --stage1 bootstraps
+one first. fastboot needs an Android device in fastboot, and sideload one in its
+recovery's sideload. A disk (--device /dev/sdb) and a vendor flash (--device
+ecnt@<port>) are in no mode, and need none.
 
 clone needs both boards named, even when only two are connected. That choice
 decides which board is overwritten, so clone does not infer it.

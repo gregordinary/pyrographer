@@ -1,5 +1,7 @@
-//! Exercise the Block backend's guards against whatever this machine has.
-fn main() {
+//! What the Block backend's guards say about this machine's disks.
+
+/// Run it, as `main` does on Linux.
+pub fn main() {
     let devices = pyrographer_core::block::list().expect("list");
     for d in &devices {
         let refusal = pyrographer_core::block::write_refusal(d);
