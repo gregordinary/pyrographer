@@ -102,6 +102,11 @@ pub const ECNT_PROMPT: &str = "ECNT> ";
 /// about two minutes.
 pub const POWER_ON_READS: u32 = 120;
 
+/// How many quiet reads in all one command at the prompt can take, two minutes,
+/// before the agent gives up on its prompt. Every command the agent types answers
+/// in seconds, or prints without a pause as `md.b` does. **\[WEAK\]**
+const QUIET_IN_ALL: u32 = 120;
+
 /// How many times a block is sent to RAM before the write stops, while the board's
 /// `crc32` of it disagrees with the file's.
 pub const LOAD_ATTEMPTS: u32 = 3;
@@ -308,7 +313,7 @@ impl Route {
     pub fn describe(&self) -> String {
         match self {
             Route::Console => "Each block goes to the board's RAM by loady, over the console, \
-                 in about 25 seconds a block at 115200 baud."
+                 at about 10 KiB a second at 115200 baud."
                 .to_string(),
             Route::Pull { board, server } => format!(
                 "Each block goes to the board's RAM by its own tftpboot, from {server}, to the \
@@ -561,8 +566,10 @@ impl<S: Serial, N: Datagram> UBootAgent<S, N> {
                 .await?;
             uboot.interrupt_autoboot(&mut tee, cancel).await?;
         }
+        // The agent's commands take no cancel, so a board that resets under one into
+        // something that keeps printing must not hold its wait for hours.
         let mut prompt = Prompt {
-            uboot,
+            uboot: uboot.with_quiet_in_all(QUIET_IN_ALL),
             desynchronized: false,
         };
 
@@ -857,18 +864,21 @@ impl<S: Serial, N: Datagram> UBootAgent<S, N> {
         Ok(self.flash.identity().into_bytes())
     }
 
-    /// Where `bytes` from block `lba` lie on the flash, checked against the logical
-    /// end.
+    /// Where the block `lba` lies on the flash, for a transfer of `bytes`, checked
+    /// against the logical end.
+    ///
+    /// A transfer is one block: the agent's two buffers in the board's RAM each
+    /// hold one, and a longer one would run past them.
     fn span(&self, lba: u64, bytes: usize) -> Result<(u64, u64)> {
         let block = u64::from(self.flash.part.block);
         let bytes = bytes as u64;
-        if bytes == 0 || !bytes.is_multiple_of(block) {
+        if bytes != block {
             return Err(Error::InvalidRequest(format!(
-                "the vendor flash moves whole blocks of {block} bytes, and {bytes} bytes is not \
-                 a whole number of them"
+                "the vendor flash moves one block of {block} bytes at a time, and {bytes} bytes \
+                 is not one"
             )));
         }
-        let end = lba.saturating_add(bytes / block);
+        let end = lba.saturating_add(1);
         let past_last = u64::from(self.flash.logical_blocks());
         if end > past_last {
             return Err(Error::InvalidRequest(format!(

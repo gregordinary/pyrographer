@@ -240,6 +240,7 @@ pub const BOOT_TARGETS: &str = "boot_targets";
 const GADGET_SETTLE: Patience = Patience {
     silent_reads: 3,
     max_bytes: 64 * 1024,
+    total_silent_reads: None,
 };
 
 /// How long to wait for a console to echo what was typed.
@@ -250,6 +251,7 @@ const GADGET_SETTLE: Patience = Patience {
 const ECHO: Patience = Patience {
     silent_reads: 3,
     max_bytes: 64 * 1024,
+    total_silent_reads: None,
 };
 
 /// How many quiet reads [`InterruptAt::Countdown`] waits, from the start, before it
@@ -282,6 +284,9 @@ const SWITCH_BANNER: &[u8] = b"## Switch baudrate to";
 /// **\[DOC\]**
 const SETTLE_READ: Duration = Duration::from_millis(200);
 
+/// How many short reads wait for the count that follows a countdown banner.
+const COUNT_READS: u32 = 3;
+
 /// How many reads that bring bytes the settling wait allows, before it switches
 /// anyway.
 const SETTLE_READS: u32 = 32;
@@ -294,6 +299,7 @@ pub const SWITCH_ATTEMPTS: u32 = 3;
 const SWITCH_WAIT: Patience = Patience {
     silent_reads: 3,
     max_bytes: 64 * 1024,
+    total_silent_reads: None,
 };
 
 /// How a [`UBoot::capture`] checked each chunk.
@@ -793,6 +799,9 @@ pub struct UBoot<S: Serial> {
     console: Console,
     prompt: String,
     reads: u32,
+    /// How long, in quiet reads in all, a command can go without its prompt, or
+    /// `None` for no such bound. See [`with_quiet_in_all`](Self::with_quiet_in_all).
+    quiet_in_all: Option<u32>,
     interrupt_at: InterruptAt,
     interrupt_keys: InterruptKeys,
     /// Whether [`reboot_linux`](Self::reboot_linux) reset the board, so a silent line
@@ -813,6 +822,7 @@ impl<S: Serial> UBoot<S> {
             console: Console::new(),
             prompt: DEFAULT_PROMPT.to_string(),
             reads: DEFAULT_READS,
+            quiet_in_all: None,
             interrupt_at: InterruptAt::Start,
             interrupt_keys: InterruptKeys::default(),
             after_reboot: false,
@@ -822,6 +832,18 @@ impl<S: Serial> UBoot<S> {
     /// Drive a board whose prompt is not `=> `.
     pub fn with_prompt(mut self, prompt: &str) -> Self {
         self.prompt = prompt.to_string();
+        self
+    }
+
+    /// Give up on a command's answer after `reads` quiet reads in all, as well as
+    /// after the quiet in a row every wait allows.
+    ///
+    /// A board that resets partway through a command boots on, and a booting or
+    /// running system prints a line every few seconds. Each line starts the quiet
+    /// in a row over, so a wait for the prompt would last as long as it prints. A
+    /// driver whose commands cannot be canceled sets this, so such a wait ends.
+    pub fn with_quiet_in_all(mut self, reads: u32) -> Self {
+        self.quiet_in_all = Some(reads);
         self
     }
 
@@ -897,6 +919,7 @@ impl<S: Serial> UBoot<S> {
                 let probe = Patience {
                     silent_reads: PROBE_AFTER.min(self.reads),
                     max_bytes: MAX_BYTES,
+                    total_silent_reads: None,
                 };
                 let found = console::look_for_patiently(
                     &mut self.serial,
@@ -922,6 +945,7 @@ impl<S: Serial> UBoot<S> {
             let patience = Patience {
                 silent_reads: self.reads,
                 max_bytes: MAX_BYTES.saturating_sub(received),
+                total_silent_reads: None,
             };
             let found = console::look_for_patiently(
                 &mut self.serial,
@@ -957,12 +981,18 @@ impl<S: Serial> UBoot<S> {
                         shown.menu = true;
                     }
                     if !shown.answered {
-                        shown.answered = true;
                         if shown.menu {
+                            shown.answered = true;
                             self.serial.write_all(INTERRUPT).await?;
-                        } else {
+                        } else if self.interrupt_keys.is_ctrl_c() || !self.counted_out(sink).await?
+                        {
+                            shown.answered = true;
                             self.send_interrupt_keys(&mut shown).await?;
                         }
+                        // A banner that already says 0 comes after the board has
+                        // decided. A named key sent now reaches whatever comes
+                        // next, such as a menu that runs the entry a letter labels.
+                        // So nothing goes out, as no tick at 0 is answered.
                     }
                 }
                 // A notice of the board's own: only keys a person named answer it.
@@ -974,11 +1004,38 @@ impl<S: Serial> UBoot<S> {
                     }
                 }
                 // The board is booting. The wait goes on, because what boots can be
-                // a second U-Boot with a countdown of its own. Nothing is sent: a
-                // key now reaches whatever is starting.
-                Seen::Booted => shown.booted = true,
+                // a second U-Boot with a countdown of its own, and that countdown is
+                // answered as the first was. Nothing is sent now: a key reaches
+                // whatever is starting.
+                Seen::Booted => {
+                    shown.booted = true;
+                    shown.answered = false;
+                }
             }
         }
+    }
+
+    /// Whether the countdown banner just matched already counts 0.
+    ///
+    /// The count follows the banner, usually in the same read. A few short reads
+    /// wait for it when it has not come. A banner with no count at all is not
+    /// counted out.
+    async fn counted_out(&mut self, sink: ConsoleSink<'_>) -> Result<bool> {
+        let mut buf = [0u8; 64];
+        for _ in 0..COUNT_READS {
+            if let Some(count) = banner_count(self.console.unread()) {
+                return Ok(count == 0);
+            }
+            match self.serial.read_within(&mut buf, SETTLE_READ).await {
+                Ok(0) | Err(Error::Timeout { .. }) => {}
+                Ok(n) => {
+                    sink(&buf[..n]);
+                    self.console.push(&buf[..n]);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+        Ok(banner_count(self.console.unread()) == Some(0))
     }
 
     /// Send the interrupt keys to a countdown, and note when they are other than
@@ -1026,7 +1083,7 @@ impl<S: Serial> UBoot<S> {
             &mut self.serial,
             &mut self.console,
             &[Pattern::line_start(self.prompt.as_bytes())],
-            Patience::quiet_for(self.reads),
+            answer_patience(self.reads, self.quiet_in_all),
             sink,
             cancel,
         )
@@ -1145,13 +1202,8 @@ impl<S: Serial> UBoot<S> {
                 text(&printed)
             )));
         };
-        if !sum.covers(address, resume.held) {
-            return Err(Error::Protocol(format!(
-                "`{command}` answered for {:#x} to {:#x}, not the range it was asked for",
-                sum.first, sum.last
-            )));
-        }
-        if sum.value != resume.crc32 {
+        let board = covered(&command, sum, address, resume.held)?;
+        if board != resume.crc32 {
             return Err(Error::ResumeMismatch {
                 address,
                 bytes: resume.held,
@@ -1294,13 +1346,8 @@ impl<S: Serial> UBoot<S> {
             let command = format!("crc32 {at:#x} {n:#x}");
             let printed = self.run(&command, sink, cancel).await?;
             if let Some(sum) = uboot_reply::crc32(&printed) {
-                if !sum.covers(at, n) {
-                    return Err(Error::Protocol(format!(
-                        "`{command}` answered for {:#x} to {:#x}, not the range it was asked for",
-                        sum.first, sum.last
-                    )));
-                }
-                return Ok((sum.value == crc32(bytes), CaptureCheck::BoardCrc32));
+                let board = covered(&command, sum, at, n)?;
+                return Ok((board == crc32(bytes), CaptureCheck::BoardCrc32));
             }
             if check.is_some() || !uboot_reply::unknown_command(&printed) {
                 return Err(Error::Protocol(format!(
@@ -1426,7 +1473,7 @@ impl<S: Serial> UBoot<S> {
                 Pattern::line_start(self.prompt.as_bytes()),
                 Pattern::anywhere(ready),
             ],
-            Patience::quiet_for(self.reads),
+            answer_patience(self.reads, self.quiet_in_all),
             sink,
             cancel,
         )
@@ -1466,7 +1513,7 @@ impl<S: Serial> UBoot<S> {
             &mut self.serial,
             &mut self.console,
             &[Pattern::line_start(self.prompt.as_bytes())],
-            Patience::quiet_for(self.reads),
+            answer_patience(self.reads, self.quiet_in_all),
             sink,
             cancel,
         )
@@ -1556,7 +1603,7 @@ impl<S: Serial> UBoot<S> {
                 Pattern::line_start(self.prompt.as_bytes()),
                 Pattern::anywhere(&dotted),
             ],
-            Patience::quiet_for(self.reads),
+            answer_patience(self.reads, self.quiet_in_all),
             sink,
             cancel,
         )
@@ -1591,11 +1638,7 @@ impl<S: Serial> UBoot<S> {
         let command = format!("crc32 {address:#x} {len:#x}");
         let printed = self.run(&command, sink, cancel).await?;
         match uboot_reply::crc32(&printed) {
-            Some(sum) if sum.covers(address, len) => Ok(sum.value),
-            Some(sum) => Err(Error::Protocol(format!(
-                "`{command}` answered for {:#x} to {:#x}, not the range it was asked for",
-                sum.first, sum.last
-            ))),
+            Some(sum) => covered(&command, sum, address, len),
             None => Err(Error::Protocol(format!(
                 "`{command}` printed something pyrographer does not read as a checksum: {}",
                 text(&printed)
@@ -1644,7 +1687,7 @@ impl<S: Serial> UBoot<S> {
                 Pattern::line_start(b"C"),
                 Pattern::line_start(self.prompt.as_bytes()),
             ],
-            Patience::quiet_for(self.reads),
+            answer_patience(self.reads, self.quiet_in_all),
             sink,
             cancel,
         )
@@ -1692,7 +1735,7 @@ impl<S: Serial> UBoot<S> {
             &mut self.serial,
             &mut self.console,
             &[Pattern::line_start(self.prompt.as_bytes())],
-            Patience::quiet_for(self.reads),
+            answer_patience(self.reads, self.quiet_in_all),
             sink,
             cancel,
         )
@@ -1722,7 +1765,7 @@ impl<S: Serial> UBoot<S> {
             &mut self.serial,
             &mut self.console,
             &[Pattern::line_start(self.prompt.as_bytes())],
-            Patience::quiet_for(self.reads),
+            answer_patience(self.reads, self.quiet_in_all),
             sink,
             &Cancel::new(),
         )
@@ -1802,7 +1845,7 @@ impl<S: Serial> UBoot<S> {
             &mut self.serial,
             &mut self.console,
             &[Pattern::line_start(self.prompt.as_bytes())],
-            Patience::quiet_for(self.reads),
+            answer_patience(self.reads, self.quiet_in_all),
             sink,
             &Cancel::new(),
         )
@@ -1840,14 +1883,60 @@ impl<S: Serial> UBoot<S> {
     /// printed, and the line keeps its rate. A board that switches and is not heard
     /// at the new rate is [`Error::Protocol`] too. Its rate is unknown then, and a
     /// power cycle brings it back.
+    ///
+    /// **This end is tried at the new rate before the board is asked to move.** An
+    /// adapter that cannot run at it is found while the board is still at the old
+    /// rate, and the board is left alone. Once the command is entered the board is
+    /// moving, so `cancel` is not asked again until the prompt is found. A failure
+    /// there names the rate the board is at.
     pub async fn switch_baud(
         &mut self,
         baud: u32,
         sink: ConsoleSink<'_>,
         cancel: &Cancel,
     ) -> Result<()> {
+        if cancel.is_canceled() {
+            return Err(Error::Canceled);
+        }
+        // Not in a tab: changing a rate there closes the port and opens it again, and
+        // a browser refuses a rate at the open itself.
+        if cfg!(not(target_arch = "wasm32"))
+            && let Some(old) = self.serial.baud()
+            && old != baud
+        {
+            let tried = self.serial.set_baud(baud).await;
+            self.serial.set_baud(old).await?;
+            if let Err(error) = tried {
+                return Err(Error::InvalidRequest(format!(
+                    "this end of the line cannot run at {baud} baud ({error}), so the board was \
+                     not asked to switch"
+                )));
+            }
+        }
+
         let command = format!("setenv baudrate {baud}");
         self.send(&command, sink, cancel).await?;
+        self.follow_to(baud, &command, sink)
+            .await
+            .map_err(|error| match error {
+                // The board is at a rate this error already names, or said why it
+                // stayed at its own.
+                Error::Protocol(_) => error,
+                error => Error::Protocol(format!(
+                    "U-Boot was told to switch to {baud} baud, and this end lost it there: \
+                     {error}. Open the port at {baud} baud to reach the board, or power-cycle it \
+                     to bring it back at its stored rate"
+                )),
+            })
+    }
+
+    /// Wait for U-Boot's answer to an entered `setenv baudrate`, move this end to the
+    /// new rate, and find the prompt there.
+    ///
+    /// It takes no [`Cancel`]. The board moves whatever this end does, and stopping
+    /// partway would leave the two at different rates. Every wait is counted.
+    async fn follow_to(&mut self, baud: u32, command: &str, sink: ConsoleSink<'_>) -> Result<()> {
+        let cancel = &Cancel::new();
         let found = console::look_for_patiently(
             &mut self.serial,
             &mut self.console,
@@ -1855,7 +1944,7 @@ impl<S: Serial> UBoot<S> {
                 Pattern::anywhere(SWITCH_BANNER),
                 Pattern::line_start(self.prompt.as_bytes()),
             ],
-            Patience::quiet_for(self.reads),
+            answer_patience(self.reads, self.quiet_in_all),
             sink,
             cancel,
         )
@@ -1993,7 +2082,8 @@ impl<S: Serial> UBoot<S> {
             sink,
             cancel,
         )
-        .await?;
+        .await;
+        let found = self.discard_on_error(found).await?;
         match found {
             Some(found) => self.console.consume(&found),
             None => {
@@ -2020,7 +2110,7 @@ impl<S: Serial> UBoot<S> {
             &mut self.serial,
             &mut self.console,
             &[Pattern::line_start(self.prompt.as_bytes())],
-            Patience::quiet_for(self.reads),
+            answer_patience(self.reads, self.quiet_in_all),
             sink,
             cancel,
         )
@@ -2035,6 +2125,17 @@ impl<S: Serial> UBoot<S> {
         };
         self.console.consume(&found);
         Ok(())
+    }
+
+    /// Pass `result` on, and on an error, a cancel included, send Ctrl-C first.
+    ///
+    /// The far end holds a typed line that was never entered. Left there, it would
+    /// be the start of whatever a person types next.
+    async fn discard_on_error<T>(&mut self, result: Result<T>) -> Result<T> {
+        if result.is_err() {
+            let _ = self.serial.write_all(INTERRUPT).await;
+        }
+        result
     }
 
     /// Type `command` one byte at a time, each byte waiting for its own echo.
@@ -2058,7 +2159,8 @@ impl<S: Serial> UBoot<S> {
                 sink,
                 cancel,
             )
-            .await?;
+            .await;
+            let found = self.discard_on_error(found).await?;
             match found {
                 Some(found) if found.start == self.console.cursor() => self.console.consume(&found),
                 _ => {
@@ -2176,6 +2278,44 @@ struct Shown {
     keys_sent: bool,
     /// Whether U-Boot announced it was handing control to an operating system.
     booted: bool,
+}
+
+/// The count a countdown banner shows, read from what follows the banner: `:  2 `
+/// is 2. `None` when no count has arrived, or what follows is not one.
+fn banner_count(after: &[u8]) -> Option<u32> {
+    let rest = after.strip_prefix(b":").unwrap_or(after);
+    let digits: Vec<u8> = rest
+        .iter()
+        .copied()
+        .skip_while(|&b| b == b' ')
+        .take_while(u8::is_ascii_digit)
+        .collect();
+    std::str::from_utf8(&digits).ok()?.parse().ok()
+}
+
+/// The checksum `sum` gives, if it covers the `len` bytes from `at` that `command`
+/// asked about.
+///
+/// A board that answers for another range has computed something else, and its
+/// value says nothing about the bytes asked for.
+fn covered(command: &str, sum: uboot_reply::Crc32, at: u64, len: u64) -> Result<u32> {
+    if sum.covers(at, len) {
+        Ok(sum.value)
+    } else {
+        Err(Error::Protocol(format!(
+            "`{command}` answered for {:#x} to {:#x}, not the range it was asked for",
+            sum.first, sum.last
+        )))
+    }
+}
+
+/// How long a command's answer is waited for: `reads` quiet reads in a row, and
+/// `quiet_in_all` in all where one is set.
+fn answer_patience(reads: u32, quiet_in_all: Option<u32>) -> Patience {
+    Patience {
+        total_silent_reads: quiet_in_all,
+        ..Patience::quiet_for(reads)
+    }
 }
 
 /// Check a boot order, and return the tidied form that will be set.
@@ -2761,6 +2901,34 @@ mod tests {
         pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
             .expect("the keys answered the first tick");
         uboot.into_serial().assert_drained();
+    }
+
+    /// A banner that already counts 0 arrives after the board has decided to boot,
+    /// so the named keys stay home: the next thing to read them can be a boot menu,
+    /// which runs the entry a letter labels. The wait goes on past the boot, and a
+    /// second U-Boot's countdown is answered as the first would have been.
+    #[test]
+    fn named_keys_are_not_sent_at_a_count_of_zero_and_a_second_countdown_is_answered() {
+        let steps = vec![
+            SerialStep::Rx(b"Hit any key to stop autoboot:  0 \r\n".to_vec()),
+            SerialStep::Rx(b"Starting kernel ...\r\n".to_vec()),
+            SerialStep::Rx(b"U-Boot 2026.10\r\nHit any key to stop autoboot:  3 ".to_vec()),
+            SerialStep::ExpectTx(vec![b'z', b'h']),
+            SerialStep::Rx(b"\r\n=> ".to_vec()),
+            SerialStep::ExpectTx(INTERRUPT.to_vec()),
+            SerialStep::Rx(b"<INTERRUPT>\r\n=> ".to_vec()),
+        ];
+        let mut uboot = UBoot::new(ScriptedSerial::new(steps))
+            .with_interrupt_at(InterruptAt::Countdown)
+            .with_interrupt_keys(InterruptKeys::parse("z,h").unwrap());
+        pollster::block_on(uboot.interrupt_autoboot(&mut |_| {}, &Cancel::new()))
+            .expect("the second countdown was answered");
+        uboot.into_serial().assert_drained();
+
+        assert_eq!(banner_count(b":  0 \r\n"), Some(0));
+        assert_eq!(banner_count(b": 10 "), Some(10));
+        assert_eq!(banner_count(b""), None);
+        assert_eq!(banner_count(b":  "), None);
     }
 
     /// Waiting for the countdown, nothing goes out during the boot log, and the keys
@@ -3517,6 +3685,114 @@ mod tests {
         async fn send_break(&mut self, _hold: std::time::Duration) -> Result<()> {
             Ok(())
         }
+    }
+
+    /// A line whose adapter knows its rate and refuses some, over a board that
+    /// answers `setenv baudrate` as U-Boot does.
+    struct RatedLine {
+        rate: u32,
+        refuses: u32,
+        /// How many moves to `refuses` succeed before it is refused.
+        allowed: u32,
+        sent: Vec<u8>,
+        answers: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl Serial for RatedLine {
+        async fn read_within(
+            &mut self,
+            buf: &mut [u8],
+            deadline: std::time::Duration,
+        ) -> Result<usize> {
+            let Some(chunk) = self.answers.pop_front() else {
+                return Err(Error::Timeout {
+                    what: "serial read",
+                    waited: deadline,
+                });
+            };
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            if n < chunk.len() {
+                self.answers.push_front(chunk[n..].to_vec());
+            }
+            Ok(n)
+        }
+
+        async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+            self.sent.extend_from_slice(data);
+            let typed = String::from_utf8_lossy(data).into_owned();
+            if typed.starts_with("setenv baudrate") {
+                self.answers.push_back(data.to_vec());
+            } else if typed == "\r" && self.sent.windows(15).any(|w| w == b"setenv baudrate") {
+                self.answers.push_back(
+                    b"\r\n## Switch baudrate to 921600 bps and press ENTER ...\r\n".to_vec(),
+                );
+            }
+            Ok(())
+        }
+
+        async fn set_baud(&mut self, baud: u32) -> Result<()> {
+            if baud == self.refuses {
+                if self.allowed == 0 {
+                    return Err(Error::Transport(format!("{baud} is not a rate it has")));
+                }
+                self.allowed -= 1;
+            }
+            self.rate = baud;
+            Ok(())
+        }
+
+        async fn set_signal(
+            &mut self,
+            _signal: crate::transport::Signal,
+            _asserted: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn send_break(&mut self, _hold: std::time::Duration) -> Result<()> {
+            Ok(())
+        }
+
+        fn baud(&self) -> Option<u32> {
+            Some(self.rate)
+        }
+    }
+
+    /// An adapter that cannot run at the new rate is found before the board is
+    /// asked to switch, and nothing is typed. One that fails only once the board
+    /// has moved is reported with the rate to open the port at.
+    #[test]
+    fn a_rate_this_end_cannot_run_at_never_strands_the_board() {
+        let line = RatedLine {
+            rate: 38_400,
+            refuses: 921_600,
+            allowed: 0,
+            sent: Vec::new(),
+            answers: std::collections::VecDeque::new(),
+        };
+        let mut uboot = UBoot::new(line);
+        let error = pollster::block_on(uboot.switch_baud(921_600, &mut |_| {}, &Cancel::new()))
+            .expect_err("the adapter refuses it");
+        assert!(matches!(error, Error::InvalidRequest(_)), "{error}");
+        assert!(error.to_string().contains("not asked to switch"), "{error}");
+        let line = uboot.into_serial();
+        assert!(line.sent.is_empty(), "nothing was typed");
+        assert_eq!(line.rate, 38_400, "and this end is back at its rate");
+
+        // The trial passes, and the adapter fails once the board has moved.
+        let line = RatedLine {
+            rate: 38_400,
+            refuses: 921_600,
+            allowed: 1,
+            sent: Vec::new(),
+            answers: std::collections::VecDeque::new(),
+        };
+        let mut uboot = UBoot::new(line);
+        let error = pollster::block_on(uboot.switch_baud(921_600, &mut |_| {}, &Cancel::new()))
+            .expect_err("the adapter fails after the board moved");
+        assert!(error.to_string().contains("at 921600 baud"), "{error}");
+        assert!(error.to_string().contains("power-cycle"), "{error}");
     }
 
     /// **Until the prompt appears, nothing but Ctrl-C goes out.** No carriage

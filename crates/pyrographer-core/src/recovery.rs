@@ -162,26 +162,31 @@ pub(crate) const FIT_MAGIC: [u8; 4] = [0xd0, 0x0d, 0xfe, 0xed];
 const ROM_START: Patience = Patience {
     silent_reads: 60,
     max_bytes: 4096,
+    total_silent_reads: None,
 };
 /// How long to wait for the agent to bring up DRAM and print its menu.
 const AGENT_START: Patience = Patience {
     silent_reads: 30,
     max_bytes: 64 * 1024,
+    total_silent_reads: None,
 };
 /// How long to wait for the agent to answer a line at its menu.
 const MENU: Patience = Patience {
     silent_reads: 10,
     max_bytes: 16 * 1024,
+    total_silent_reads: None,
 };
 /// How long to wait for the agent's receiver to start asking for the file.
 const RECEIVER_START: Patience = Patience {
     silent_reads: 10,
     max_bytes: 4096,
+    total_silent_reads: None,
 };
 /// How long to wait for the agent to halt.
 const HALT: Patience = Patience {
     silent_reads: 5,
     max_bytes: 4096,
+    total_silent_reads: None,
 };
 
 /// How long to wait for the agent's verdict on a file of `image_bytes`.
@@ -196,6 +201,7 @@ fn verdict_patience(image_bytes: u64) -> Patience {
     Patience {
         silent_reads: 30 + 2 * u32::try_from(blocks).unwrap_or(u32::MAX / 4),
         max_bytes: image_bytes / 64 + 64 * 1024,
+        total_silent_reads: None,
     }
 }
 

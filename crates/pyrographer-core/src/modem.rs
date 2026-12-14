@@ -583,7 +583,7 @@ pub async fn send_xmodem<S: Serial>(
     sender
         .blocks(data, BlockSize::Small, progress, cancel)
         .await?;
-    sink(unread(sender.console));
+    sink(sender.console.unread());
     Ok(())
 }
 
@@ -636,16 +636,8 @@ pub async fn send_ymodem<S: Serial>(
             cancel,
         )
         .await?;
-    sink(unread(sender.console));
+    sink(sender.console.unread());
     Ok(())
-}
-
-/// The bytes in `console` after its cursor: what the receiver printed after its
-/// last answer.
-fn unread(console: &Console) -> &[u8] {
-    let transcript = console.transcript();
-    let unread = (console.stream_len() - console.cursor()) as usize;
-    &transcript[transcript.len() - unread.min(transcript.len())..]
 }
 
 /// The error for a receiver that answered with text: it is reading a line, not a

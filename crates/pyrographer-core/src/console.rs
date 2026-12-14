@@ -232,6 +232,15 @@ pub struct Patience {
     pub silent_reads: u32,
     /// How many bytes the far end can send before the wait ends anyway.
     pub max_bytes: u64,
+    /// How many empty reads the wait can take in all, whether or not bytes came
+    /// between them, or `None` for no such bound.
+    ///
+    /// Silence in a row starts over with every byte. A far end that prints a line
+    /// every few seconds therefore keeps such a wait alive for as long as it prints.
+    /// Watching a board boot wants that. A command that has an answer to give does
+    /// not. A board that reset into something else prints without answering, and
+    /// this bound ends the wait for it.
+    pub total_silent_reads: Option<u32>,
 }
 
 impl Patience {
@@ -241,6 +250,7 @@ impl Patience {
         Self {
             silent_reads,
             max_bytes: MAX_BYTES,
+            total_silent_reads: None,
         }
     }
 
@@ -251,6 +261,11 @@ impl Patience {
     pub fn why_it_ended(&self, received: u64) -> String {
         if received >= self.max_bytes {
             format!("in {received} bytes of output")
+        } else if let Some(total) = self.total_silent_reads {
+            format!(
+                "before the line fell quiet for {} reads in a row, or for {total} reads in all",
+                self.silent_reads
+            )
         } else {
             format!(
                 "before the line fell quiet for {} reads in a row",
@@ -310,6 +325,7 @@ pub async fn look_for_patiently<S: Serial>(
 ) -> Result<Option<Match>> {
     let mut buf = [0u8; READ_CHUNK];
     let mut silent = 0;
+    let mut all_silent: u32 = 0;
     let mut received: u64 = 0;
     let mut from = console.cursor();
 
@@ -318,7 +334,12 @@ pub async fn look_for_patiently<S: Serial>(
             return Ok(Some(found));
         }
         from = searched_to(console, patterns);
-        if silent >= patience.silent_reads || received >= patience.max_bytes {
+        if silent >= patience.silent_reads
+            || received >= patience.max_bytes
+            || patience
+                .total_silent_reads
+                .is_some_and(|total| all_silent >= total)
+        {
             return Ok(None);
         }
         if cancel.is_canceled() {
@@ -327,7 +348,10 @@ pub async fn look_for_patiently<S: Serial>(
         match serial.read(&mut buf).await {
             // A read is meant to report silence as a timeout. One that returns no
             // bytes is silence all the same, and counts as such.
-            Ok(0) | Err(Error::Timeout { .. }) => silent += 1,
+            Ok(0) | Err(Error::Timeout { .. }) => {
+                silent += 1;
+                all_silent = all_silent.saturating_add(1);
+            }
             Ok(n) => {
                 silent = 0;
                 received += n as u64;
@@ -455,6 +479,34 @@ mod tests {
             &Cancel::new(),
         ));
         (result, seen)
+    }
+
+    /// A far end that prints a line now and then keeps a wait alive by silence in a
+    /// row, and a bound on silence in all ends it.
+    #[test]
+    fn a_bound_on_silence_in_all_ends_a_wait_that_printing_would_extend() {
+        let mut steps = Vec::new();
+        for _ in 0..4 {
+            steps.push(SerialStep::Rx(b"still here\r\n".to_vec()));
+            steps.extend([SerialStep::Timeout, SerialStep::Timeout]);
+        }
+        let wait = |total| {
+            let mut serial = ScriptedSerial::new(steps.clone());
+            let mut console = Console::new();
+            pollster::block_on(look_for_patiently(
+                &mut serial,
+                &mut console,
+                &[Pattern::anywhere(b"=> ")],
+                Patience {
+                    total_silent_reads: total,
+                    ..Patience::quiet_for(3)
+                },
+                &mut |_| {},
+                &Cancel::new(),
+            ))
+            .expect("a wait that ends is an answer")
+        };
+        assert_eq!(wait(Some(5)), None, "five silent reads in all end it");
     }
 
     /// A complete watch: a board boots and prints its verdict, and the host reads
@@ -630,6 +682,7 @@ mod tests {
         let patience = Patience {
             silent_reads: 2,
             max_bytes: 4096,
+            total_silent_reads: None,
         };
         let found = run_patiently(steps, patience).expect("no failure");
         assert!(
@@ -651,6 +704,7 @@ mod tests {
         let patience = Patience {
             silent_reads: 3,
             max_bytes: 4096,
+            total_silent_reads: None,
         };
         assert_eq!(run_patiently(steps, patience).expect("no failure"), None);
     }
@@ -666,6 +720,7 @@ mod tests {
         let patience = Patience {
             silent_reads: 2,
             max_bytes: 128,
+            total_silent_reads: None,
         };
         assert_eq!(run_patiently(steps, patience).expect("no failure"), None);
     }

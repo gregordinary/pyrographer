@@ -57,6 +57,10 @@ pub const MAX_COLUMNS: usize = 1024;
 /// line feed on the last row scrolls the screen, as a terminal's does.
 const MAX_ROWS: usize = 64;
 
+/// The most bytes of an operating-system command the screen swallows while it
+/// waits for the command's end.
+const OSC_MAX: u32 = 1024;
+
 /// How many parameters one control sequence keeps. The ones after are dropped.
 const MAX_PARAMS: usize = 16;
 
@@ -143,8 +147,9 @@ enum Parse {
         /// marks a sequence this screen does not act on.
         ignored: bool,
     },
-    /// Inside an operating-system command, after `ESC ]`, until `BEL` or `ESC \`.
-    Osc,
+    /// Inside an operating-system command, after `ESC ]`, until `BEL` or `ESC \`,
+    /// with how many bytes of it have gone by.
+    Osc(u32),
     /// One byte to drop, after an `ESC` that selects a character set.
     Skip,
 }
@@ -276,10 +281,14 @@ impl Screen {
                 current,
                 ignored,
             } => self.csi(byte, params, current, ignored),
-            Parse::Osc => match byte {
+            // An operating system command names a window title, which is short. One
+            // whose end never arrives, as when a break eats it, stops swallowing
+            // the board's text after `OSC_MAX` bytes.
+            Parse::Osc(len) => match byte {
                 0x07 => {}
                 0x1b => self.parse = Parse::Escape,
-                _ => self.parse = Parse::Osc,
+                _ if len < OSC_MAX => self.parse = Parse::Osc(len + 1),
+                _ => {}
             },
             Parse::Skip => {}
         }
@@ -352,7 +361,7 @@ impl Screen {
                     ignored: false,
                 };
             }
-            b']' => self.parse = Parse::Osc,
+            b']' => self.parse = Parse::Osc(0),
             b'(' | b')' | b'*' | b'+' | b'#' | b'%' => self.parse = Parse::Skip,
             b'7' => self.save(),
             b'8' => self.restore(),
@@ -631,6 +640,25 @@ mod tests {
 
     fn texts(screen: &Screen) -> Vec<String> {
         screen.lines().map(Line::text).collect()
+    }
+
+    /// An operating-system command whose end never comes does not swallow the
+    /// board's text for good. One that ends is swallowed whole.
+    #[test]
+    fn an_osc_with_no_end_gives_the_text_back() {
+        let mut screen = Screen::new();
+        screen.push(b"\x1b]0;a title\x07shown\r\n", None);
+        screen.push(b"\x1b]", None);
+        screen.push(&vec![b'x'; OSC_MAX as usize + 1], None);
+        screen.push(b"after", None);
+        let text: String = screen
+            .lines()
+            .map(|line| line.text())
+            .collect::<Vec<_>>()
+            .join("|");
+        assert!(text.contains("shown"), "{text}");
+        assert!(!text.contains("title"), "{text}");
+        assert!(text.contains("after"), "{text}");
     }
 
     /// Lines end at a line feed, whether a carriage return comes before it or not.

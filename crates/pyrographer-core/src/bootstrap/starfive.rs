@@ -68,17 +68,20 @@ const GAVE_UP: [&[u8]; 2] = [
 const SPL_START: Patience = Patience {
     silent_reads: 30,
     max_bytes: 64 * 1024,
+    total_silent_reads: None,
 };
 /// How long to wait for the rest of a line the SPL is printing.
 const LINE: Patience = Patience {
     silent_reads: 5,
     max_bytes: 256,
+    total_silent_reads: None,
 };
 /// How long to wait for the SPL's YMODEM receiver to ask for the file. It asks at
 /// once, and again every few seconds.
 const RECEIVER_START: Patience = Patience {
     silent_reads: 10,
     max_bytes: 4096,
+    total_silent_reads: None,
 };
 /// The file name the YMODEM header carries. U-Boot's receiver reads the length from
 /// the header and skips the name.
@@ -88,6 +91,7 @@ const YMODEM_NAME: &str = "u-boot.itb";
 const UBOOT_START: Patience = Patience {
     silent_reads: 30,
     max_bytes: 256 * 1024,
+    total_silent_reads: None,
 };
 
 /// The two files a RAM boot sends, borrowed for the length of the call.

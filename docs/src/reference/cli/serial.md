@@ -651,7 +651,7 @@ read` into a second buffer for `crc32` again.
 
 | Route | How | A 256 KiB block |
 |---|---|---|
-| `console`, the default | `loady`, over the serial line | about 25 seconds at 115200 baud |
+| `console`, the default | `loady`, over the serial line | about 25 seconds for 256 KiB at 115200 baud |
 | `pull` | the board's own `tftpboot`, from this machine | well under a second |
 
 ```sh

@@ -147,7 +147,7 @@ board's boot log appears in the slot as it arrives, and *Stop waiting* ends the 
 sends nothing while the board boots, and stops its countdown with one Ctrl-C.
 
 In the native window, *Route* chooses how each block of a write reaches the board's RAM. Unchecked,
-each block goes by `loady` over the serial line, about 25 seconds a block. Checked, the board fetches
+each block goes by `loady` over the serial line, at about 10 KiB a second. Checked, the board fetches
 each block from this machine by its own `tftpboot`, in well under a second.
 
 The network route needs a cable to the board's network port, an address on its subnet, and port 69,

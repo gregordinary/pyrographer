@@ -72,6 +72,7 @@ pub const SYSRQ_GAP: Duration = Duration::from_millis(200);
 const ANSWER: Patience = Patience {
     silent_reads: 3,
     max_bytes: 256 * 1024,
+    total_silent_reads: None,
 };
 
 /// How many reads the driver spends looking for the `Resetting` line.

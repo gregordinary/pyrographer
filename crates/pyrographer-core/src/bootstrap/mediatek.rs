@@ -537,12 +537,14 @@ const BL2_HANDSHAKES: u32 = 10;
 const BL2_START: Patience = Patience {
     silent_reads: 30,
     max_bytes: 64 * 1024,
+    total_silent_reads: None,
 };
 
 /// How long to wait for the rest of a line BL2 is printing.
 const LINE: Patience = Patience {
     silent_reads: 5,
     max_bytes: 256,
+    total_silent_reads: None,
 };
 
 /// How long to wait for U-Boot to come up after the FIP. BL31 and U-Boot both print
@@ -550,6 +552,7 @@ const LINE: Patience = Patience {
 const UBOOT_START: Patience = Patience {
     silent_reads: 30,
     max_bytes: 256 * 1024,
+    total_silent_reads: None,
 };
 
 /// What TF-A prints when it stops on an error.

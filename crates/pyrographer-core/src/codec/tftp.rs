@@ -468,13 +468,17 @@ pub struct Limits {
     pub block_size: u16,
     /// The largest window the server agrees to.
     pub window_size: u16,
+    /// The longest timeout the server agrees to, in seconds.
+    pub timeout: u8,
 }
 
 /// What a server agrees to from a request's options, and the `OACK` that says so.
 ///
 /// A block size or a window larger than `limits` is agreed at the limit, as RFC
-/// 2348 and RFC 7440 let a server do. A timeout is agreed as asked, because RFC
-/// 2349 gives a server no other value to answer. `transfer_size` is the file's
+/// 2348 and RFC 7440 let a server do. A timeout is agreed as asked or not at all,
+/// because RFC 2349 gives a server no other value to answer. One longer than the
+/// limit is left out of the answer, and the server keeps its own. A client
+/// cannot then make each of the server's waits minutes long. `transfer_size` is the file's
 /// length for a read request, which a client asks for with a `tsize` of 0. For a
 /// write request it is `None`, and the client's own `tsize` is agreed as stated.
 ///
@@ -493,7 +497,7 @@ pub fn answer(asked: &Options, limits: Limits, transfer_size: Option<u64>) -> (A
         agreed.window_size = blocks;
         oack.window_size = Some(blocks);
     }
-    if let Some(seconds) = asked.timeout {
+    if let Some(seconds) = asked.timeout.filter(|&seconds| seconds <= limits.timeout) {
         agreed.timeout = Some(seconds);
         oack.timeout = Some(seconds);
     }
@@ -948,6 +952,7 @@ mod tests {
         let limits = Limits {
             block_size: 1468,
             window_size: 64,
+            timeout: 10,
         };
         let (agreed, oack) = answer(&request.options, limits, Some(3_150_049));
         assert_eq!(agreed.block_size, 1468);
@@ -969,6 +974,15 @@ mod tests {
         assert_eq!((agreed.block_size, agreed.window_size), (1468, 64));
         assert_eq!(oack.block_size, Some(1468));
 
+        // A timeout past the limit is left out, and the server keeps its own.
+        let patient = Options {
+            timeout: Some(255),
+            ..Options::default()
+        };
+        let (agreed, oack) = answer(&patient, limits, None);
+        assert_eq!(agreed.timeout, None);
+        assert_eq!(oack.timeout, None);
+
         // Asked for nothing, it answers as RFC 1350 does.
         let (agreed, oack) = answer(&Options::default(), limits, Some(10));
         assert_eq!(agreed, Agreed::PLAIN);
@@ -985,6 +999,7 @@ mod tests {
         let limits = Limits {
             block_size: 1468,
             window_size: 1,
+            timeout: 10,
         };
         let (agreed, oack) = answer(&asked, limits, None);
         assert_eq!(agreed.transfer_size, Some(4096));

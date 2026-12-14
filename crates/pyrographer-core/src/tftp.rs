@@ -72,9 +72,13 @@ use crate::{Error, Result};
 /// 1468 bytes is the largest block whose datagram fits an Ethernet frame without
 /// fragmentation. It is also the size U-Boot's `tftpboot` asks for. **\[DOC\]** The window
 /// bounds what one silence costs. **\[WEAK\]**
+///
+/// The timeout bounds it too. A client asks for one, and the server then waits
+/// that long. U-Boot asks for 5 seconds.
 pub const LIMITS: Limits = Limits {
     block_size: 1468,
     window_size: 64,
+    timeout: 10,
 };
 
 /// The block size a push asks for. `tftpsrv` answers with 512 whatever it is
@@ -629,13 +633,17 @@ pub async fn push_through_uboot<S: Serial, N: Datagram>(
     };
     let started = uboot.begin(&command, b"Loading: ", console, cancel).await?;
     let said = || crate::codec::console::text(&started);
+    // tftpsrv holds the console from here, so a reply this cannot read stops it
+    // before the error goes back.
     let Some(listening) = uboot_reply::listening_on(&started) else {
+        let _ = uboot.stop(console).await;
         return Err(Error::Protocol(format!(
             "`{command}` did not say which address it listens on. It said: {}",
             said()
         )));
     };
     let Some(address) = uboot_reply::load_address(&started) else {
+        let _ = uboot.stop(console).await;
         return Err(Error::Protocol(format!(
             "`{command}` did not say where it loads to. It said: {}",
             said()
@@ -675,38 +683,16 @@ pub async fn push_through_uboot<S: Serial, N: Datagram>(
         }
     };
 
-    let ended = uboot.conclude(console, cancel).await?;
-    let Some(transferred) = uboot_reply::bytes_transferred(&ended) else {
-        return Err(Error::Protocol(format!(
-            "`{command}` returned without saying how many bytes it took. It said: {}",
-            crate::codec::console::text(&ended)
-        )));
-    };
-    if transferred != request.bytes {
-        return Err(Error::Protocol(format!(
-            "U-Boot took {transferred} bytes, and the file is {} bytes",
-            request.bytes
-        )));
-    }
-
-    let check = format!("crc32 {address:x} {:x}", request.bytes);
-    let printed = uboot.run(&check, console, cancel).await?;
-    let Some(sum) = uboot_reply::crc32(&printed).filter(|sum| sum.covers(address, request.bytes))
-    else {
-        return Err(Error::Protocol(format!(
-            "`{check}` did not print the checksum of that range. It said: {}",
-            crate::codec::console::text(&printed)
-        )));
-    };
-    if sum.value != transfer.crc32 {
-        return Err(Error::LoadMismatch {
-            address,
-            bytes: request.bytes,
-            board: sum.value,
-            file: transfer.crc32,
-        });
-    }
-    Ok(Loaded { address, transfer })
+    finish_load(
+        uboot,
+        &command,
+        address,
+        request.bytes,
+        transfer,
+        console,
+        cancel,
+    )
+    .await
 }
 
 /// A pull through a U-Boot prompt: where U-Boot puts the file, and how long it is.
@@ -863,16 +849,42 @@ pub async fn pull_through_uboot<S: Serial, N: Datagram>(
         events,
         cancel,
     };
-    let transfer = match serve_pull(net, listener, request.bytes, file, &mut watch).await {
+    let transfer = match serve_pull(net, listener, board, request.bytes, file, &mut watch).await {
         Ok(transfer) => transfer,
         Err(err) => {
             // tftpboot is still asking, and Ctrl-C ends it. The pull's own failure
-            // is the one reported once the prompt is back.
-            uboot.stop(console).await?;
+            // is the one reported, whether or not the prompt comes back.
+            let _ = uboot.stop(console).await;
             return Err(err);
         }
     };
 
+    finish_load(
+        uboot,
+        &command,
+        address,
+        request.bytes,
+        transfer,
+        console,
+        cancel,
+    )
+    .await
+}
+
+/// Read U-Boot's account of a load that has ended, and check the bytes in its RAM
+/// with its own `crc32`.
+///
+/// `command` is the load still holding the console. The size it reports must be the
+/// file's, and the checksum must cover the range and match, or the load is refused.
+async fn finish_load<S: Serial>(
+    uboot: &mut UBoot<S>,
+    command: &str,
+    address: u64,
+    bytes: u64,
+    transfer: Transferred,
+    console: ConsoleSink<'_>,
+    cancel: &Cancel,
+) -> Result<Loaded> {
     let ended = uboot.conclude(console, cancel).await?;
     let Some(transferred) = uboot_reply::bytes_transferred(&ended) else {
         return Err(Error::Protocol(format!(
@@ -880,17 +892,16 @@ pub async fn pull_through_uboot<S: Serial, N: Datagram>(
             crate::codec::console::text(&ended)
         )));
     };
-    if transferred != request.bytes {
+    if transferred != bytes {
         return Err(Error::Protocol(format!(
             "U-Boot took {transferred} bytes, and the file is {} bytes",
-            request.bytes
+            bytes
         )));
     }
 
-    let check = format!("crc32 {address:x} {:x}", request.bytes);
+    let check = format!("crc32 {address:x} {:x}", bytes);
     let printed = uboot.run(&check, console, cancel).await?;
-    let Some(sum) = uboot_reply::crc32(&printed).filter(|sum| sum.covers(address, request.bytes))
-    else {
+    let Some(sum) = uboot_reply::crc32(&printed).filter(|sum| sum.covers(address, bytes)) else {
         return Err(Error::Protocol(format!(
             "`{check}` did not print the checksum of that range. It said: {}",
             crate::codec::console::text(&printed)
@@ -899,7 +910,7 @@ pub async fn pull_through_uboot<S: Serial, N: Datagram>(
     if sum.value != transfer.crc32 {
         return Err(Error::LoadMismatch {
             address,
-            bytes: request.bytes,
+            bytes,
             board: sum.value,
             file: transfer.crc32,
         });
@@ -925,11 +936,13 @@ async fn set_for_session<S: Serial>(
     Ok(())
 }
 
-/// Serve the listener's name to the board that asks for it, within the patience
-/// of a pull through U-Boot.
+/// Serve the listener's name to `board` when it asks for it, within the patience of
+/// a pull through U-Boot. Another host that asks is refused: it is not the board
+/// whose console started the load, and serving it would leave the board unserved.
 async fn serve_pull<N: Datagram>(
     net: &mut N,
     listener: &mut Listener<N::Socket>,
+    board: IpAddr,
     bytes: u64,
     file: &mut dyn ReadAt,
     watch: &mut Watch<'_, '_>,
@@ -953,9 +966,24 @@ async fn serve_pull<N: Datagram>(
             quiet += 1;
             continue;
         };
+        if from.ip() != board {
+            let why = format!("this server serves one load, for the board at {board}");
+            refuse(
+                net,
+                local.ip(),
+                from,
+                ErrorCode::AccessViolation,
+                &why,
+                &request,
+                watch,
+            )
+            .await;
+            // Not the board, so the wait for the board goes on where it was.
+            continue;
+        }
         quiet = 0;
         if let Some((code, why)) = read_refusal(&request, Some(&listener.name)) {
-            refuse(net, local.ip(), from, code, &why, &request, watch).await?;
+            refuse(net, local.ip(), from, code, &why, &request, watch).await;
             continue;
         }
         match serve_one(net, local.ip(), from, &request, bytes, file, watch).await {
@@ -1198,14 +1226,22 @@ pub async fn serve<N: Datagram>(
         };
         let named = (!any_name).then_some(name.as_str());
         if let Some((code, why)) = read_refusal(&request, named) {
-            refuse(net, local.ip(), from, code, &why, &request, &mut watch).await?;
+            refuse(net, local.ip(), from, code, &why, &request, &mut watch).await;
             continue;
         }
 
         match serve_one(net, local.ip(), from, &request, bytes, file, &mut watch).await {
             Ok(transfer) => {
-                if linger > 0 {
-                    linger_on(net, &mut listening, local, &mut buf, linger, &mut watch).await?;
+                // The client has the whole file, so nothing the linger meets can take
+                // that back: a listener that fails ends the linger, and is reported.
+                if linger > 0
+                    && let Err(err) =
+                        linger_on(net, &mut listening, local, &mut buf, linger, &mut watch).await
+                {
+                    (watch.events)(Event::Ignored {
+                        from: local,
+                        why: format!("the listener failed after the transfer: {err}"),
+                    });
                 }
                 return Ok(transfer);
             }
@@ -1224,8 +1260,9 @@ pub async fn serve<N: Datagram>(
 ///
 /// A read of any name is answered with [`ErrorCode::FileNotFound`], and a write of
 /// another name with [`ErrorCode::AccessViolation`], and every request is reported
-/// as [`Event::Requested`]. The first write of the right name is received, and its
-/// outcome is this call's: `out` is written forward and cannot start again.
+/// as [`Event::Requested`]. The first write of the right name that sends a block is
+/// received, and its outcome is this call's. `out` is written forward and cannot
+/// start again. A write that sends none is [`Event::Failed`], and the wait goes on.
 ///
 /// Once the last block is in, it waits one more timeout before it returns. If the
 /// sender sends the last block again in that time, it is acknowledged again. A
@@ -1278,10 +1315,31 @@ pub async fn receive<N: Datagram>(
             None
         };
         if let Some((code, why)) = refusal {
-            refuse(net, local.ip(), from, code, &why, &request, &mut watch).await?;
+            refuse(net, local.ip(), from, code, &why, &request, &mut watch).await;
             continue;
         }
-        return receive_one(net, local.ip(), from, &request, out, &mut watch).await;
+        // Until a block is written out, `out` is as it was, so a sender that asked
+        // and sent nothing leaves the next one free to.
+        let mut written = false;
+        match receive_one(
+            net,
+            local.ip(),
+            from,
+            &request,
+            out,
+            &mut written,
+            &mut watch,
+        )
+        .await
+        {
+            Err(err) if !written && ends_one_transfer(&err) => {
+                (watch.events)(Event::Failed {
+                    with: from,
+                    why: err.to_string(),
+                });
+            }
+            outcome => return outcome,
+        }
     }
 }
 
@@ -1311,8 +1369,10 @@ struct Heard {
 }
 
 impl Heard {
+    /// The name as text safe to show, cut to [`MESSAGE_TEXT`] bytes. The name a
+    /// request is matched by is the bytes themselves.
     fn name_text(&self) -> String {
-        String::from_utf8_lossy(&self.name).into_owned()
+        datagram_text(&self.name)
     }
 }
 
@@ -1446,6 +1506,13 @@ async fn listen_once<S: DatagramSocket>(
         Err(Error::Timeout { .. } | Error::NotListening(_)) => return Ok(Listened::Quiet),
         Err(err) => return Err(err),
     };
+    if from.port() == 0 {
+        (watch.events)(Event::Ignored {
+            from,
+            why: "a datagram from port 0, where no answer can go".to_string(),
+        });
+        return Ok(Listened::Other);
+    }
     let heard = match tftp::parse(&buf[..n]) {
         Ok(Packet::Read(request)) => (false, request),
         Ok(Packet::Write(request)) => (true, request),
@@ -1535,13 +1602,17 @@ async fn linger_on<N: Datagram>(
                     "this server has served its file once, and serves nothing more".to_string(),
                 )
             };
-            refuse(net, local.ip(), from, code, &why, &request, watch).await?;
+            refuse(net, local.ip(), from, code, &why, &request, watch).await;
         }
     }
     Ok(())
 }
 
 /// Answer a request with an `ERROR`, from a socket bound for the answer.
+///
+/// An answer that cannot be sent is reported and goes no further. The address a
+/// request claims to come from is the sender's word, so one that takes no answer
+/// must not end a server.
 async fn refuse<N: Datagram>(
     net: &mut N,
     ip: IpAddr,
@@ -1550,23 +1621,26 @@ async fn refuse<N: Datagram>(
     why: &str,
     request: &Heard,
     watch: &mut Watch<'_, '_>,
-) -> Result<()> {
-    let mut socket = net.bind(SocketAddr::new(ip, 0)).await?;
-    match socket.send_to(&tftp::error(code, why), to).await {
-        // A client that has gone already is refused all the same.
-        Ok(()) | Err(Error::NotListening(_)) => {}
-        Err(err) => return Err(err),
+) {
+    let answered = async {
+        let mut socket = net.bind(SocketAddr::new(ip, 0)).await?;
+        socket.send_to(&tftp::error(code, why), to).await
     }
+    .await;
     (watch.events)(Event::Refused {
         from: to,
         name: request.name_text(),
-        why: why.to_string(),
+        why: match answered {
+            // A client that has gone already is refused all the same.
+            Ok(()) | Err(Error::NotListening(_)) => why.to_string(),
+            Err(err) => format!("{why}. The answer could not be sent: {err}"),
+        },
     });
-    Ok(())
 }
 
 /// Whether an error ends one transfer a server started, and leaves the server to
-/// listen on. A file that cannot be read, a socket that cannot be bound, and a
+/// listen on. A socket that cannot reach the address a request came from is one:
+/// that address is the sender's word. A file that cannot be read and a
 /// cancellation end the server.
 fn ends_one_transfer(err: &Error) -> bool {
     matches!(
@@ -1576,6 +1650,7 @@ fn ends_one_transfer(err: &Error) -> bool {
             | Error::NoRoute(_)
             | Error::DeviceRefused { .. }
             | Error::Protocol(_)
+            | Error::Transport(_)
     )
 }
 
@@ -1586,8 +1661,10 @@ fn timeout_of(agreed: &Agreed) -> Duration {
         .map_or(TIMEOUT, |seconds| Duration::from_secs(u64::from(seconds)))
 }
 
-/// The error a peer's `ERROR` packet ends a transfer with.
+/// The error a peer's `ERROR` packet ends a transfer with. Its message is whatever
+/// the peer sent, so it is shown as [`datagram_text`] shows any datagram.
 fn refused_by_peer(name: &str, code: ErrorCode, message: &str) -> Error {
+    let message = datagram_text(message.as_bytes());
     Error::DeviceRefused {
         command: format!("TFTP transfer of {name}"),
         reason: if message.is_empty() {
@@ -1718,25 +1795,40 @@ async fn serve_one<N: Datagram>(
         let timeout = timeout_of(&agreed);
         let mut buf = vec![0u8; MAX_DATAGRAM];
         let mut silences = 0;
+        let mut idle = 0;
         socket.send(&offer).await?;
         loop {
-            match hear(
+            if watch.cancel.is_canceled() {
+                return Err(Error::Canceled);
+            }
+            let heard = hear(
                 &mut socket,
                 Source::Exactly(peer),
                 &mut buf,
                 timeout,
                 &mut watch.events,
             )
-            .await?
-            {
+            .await?;
+            match heard {
                 Some((Reply::Ack(0), _)) => break,
                 Some((Reply::Error { code, message }, _)) => {
                     return Err(refused_by_peer(name, code, &message));
                 }
-                Some((other, from)) => (watch.events)(Event::Ignored {
-                    from,
-                    why: format!("{} where the answer to the options belongs", other.what()),
-                }),
+                // A peer that answers with nothing useful is silent, as far as the
+                // offer is concerned.
+                Some((other, from)) => {
+                    (watch.events)(Event::Ignored {
+                        from,
+                        why: format!("{} where the answer to the options belongs", other.what()),
+                    });
+                    idle += 1;
+                    if idle >= NOISE {
+                        return Err(Error::Unanswered {
+                            peer,
+                            waited: timeout,
+                        });
+                    }
+                }
                 None => {
                     (watch.events)(Event::Silence { waited: timeout });
                     silences += 1;
@@ -1894,6 +1986,7 @@ async fn receive_one<N: Datagram>(
     peer: SocketAddr,
     request: &Heard,
     out: &mut dyn ImageWriter,
+    written: &mut bool,
     watch: &mut Watch<'_, '_>,
 ) -> Result<Transferred> {
     let mut socket = net.bind(SocketAddr::new(ip, 0)).await?;
@@ -1917,6 +2010,8 @@ async fn receive_one<N: Datagram>(
     let mut buf = vec![0u8; MAX_DATAGRAM];
     let mut crc = 0u32;
     let mut silences = 0;
+    let mut idle = 0;
+    let mut done = 0u64;
     let mut resent = 0u64;
 
     (watch.progress)(Progress::Started {
@@ -1949,10 +2044,24 @@ async fn receive_one<N: Datagram>(
                     waited: timeout * (RETRIES + 1),
                 });
             }
+            // The last block received in order, which can be past the last one the
+            // window had reached an acknowledgment for. The sender goes on from it.
+            if receiver.blocks() > 0 {
+                answer = tftp::ack(receiver.ack());
+            }
             socket.send(&answer).await?;
             resent += 1;
             continue;
         };
+        // Only a block that moves the transfer on starts the patience over. A peer
+        // that sends nothing else for long enough has stopped.
+        idle += 1;
+        if idle > NOISE * RETRIES {
+            return Err(Error::Unanswered {
+                peer,
+                waited: timeout,
+            });
+        }
         match reply {
             Reply::Data { block, at } => {
                 let taken = match receiver.on_data(block, &buf[at]) {
@@ -1967,7 +2076,28 @@ async fn receive_one<N: Datagram>(
                 match taken {
                     Received::Next { data, ack, .. } => {
                         silences = 0;
-                        out.write_all(data).await?;
+                        idle = 0;
+                        // A sender that goes on past the length it stated is not
+                        // sending that file, and would fill the disk with it.
+                        done += data.len() as u64;
+                        if let Some(stated) = stated
+                            && done > stated
+                        {
+                            let why =
+                                format!("sent more than the {stated} bytes it said the file holds");
+                            let _ = socket.send(&tftp::error(ErrorCode::DiskFull, &why)).await;
+                            return Err(Error::Protocol(format!("{peer} {why}")));
+                        }
+                        *written = true;
+                        if let Err(err) = out.write_all(data).await {
+                            let _ = socket
+                                .send(&tftp::error(
+                                    ErrorCode::DiskFull,
+                                    "the file could not be written",
+                                ))
+                                .await;
+                            return Err(err);
+                        }
                         crc = crc32_update(crc, data);
                         (watch.events)(Event::Received {
                             block: receiver.blocks(),
@@ -2986,6 +3116,88 @@ mod tests {
         net.assert_drained();
     }
 
+    /// A sender that goes on past the size it stated is stopped with an `ERROR`,
+    /// before the excess is written out.
+    #[test]
+    fn a_sender_past_its_stated_size_is_stopped() {
+        let file = payload(1024);
+        let client = at(BOARD, 1904);
+        let stated = Options {
+            transfer_size: Some(512),
+            ..Options::default()
+        };
+        let mut steps = listening();
+        steps.push(arrive(0, client, tftp::write_request("up.bin", &stated)));
+        steps.extend(transfer_socket(1, client));
+        steps.push(send(1, client, tftp::option_ack(&stated)));
+        steps.push(arrive(1, client, tftp::data(1, &file[..512])));
+        steps.push(send(1, client, tftp::ack(1)));
+        steps.push(arrive(1, client, tftp::data(2, &file[512..])));
+        steps.push(send(
+            1,
+            client,
+            tftp::error(
+                ErrorCode::DiskFull,
+                "sent more than the 512 bytes it said the file holds",
+            ),
+        ));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, got) = run_receive(&mut net, "up.bin");
+        let error = result.expect_err("the sender overran its size");
+        assert!(error.to_string().contains("sent more than"), "{error}");
+        assert_eq!(got, &file[..512], "the excess was not written");
+        net.assert_drained();
+    }
+
+    /// A datagram claiming port 0, and a write whose source takes no answer, end
+    /// nothing: no block came, so the next sender is received.
+    #[test]
+    fn a_forged_source_does_not_end_a_receive() {
+        let file = payload(10);
+        let forged = at([192, 168, 1, 200], 0);
+        let gone = at([192, 168, 1, 201], 2000);
+        let client = at(BOARD, 1905);
+        let write = tftp::write_request("up.bin", &Options::default());
+        let mut steps = listening();
+        steps.push(arrive(0, forged, write.clone()));
+        steps.push(arrive(0, gone, write.clone()));
+        steps.extend(transfer_socket(1, gone));
+        steps.push(NetStep::Refused { socket: 1 });
+        steps.push(arrive(0, client, write));
+        steps.extend(transfer_socket(2, client));
+        steps.push(send(2, client, tftp::ack(0)));
+        steps.push(arrive(2, client, tftp::data(1, &file)));
+        steps.push(send(2, client, tftp::ack(1)));
+        steps.push(NetStep::Silence { socket: 2 });
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, got) = run_receive(&mut net, "up.bin");
+        result.expect("the real sender is received");
+        assert_eq!(got, file);
+        net.assert_drained();
+    }
+
+    /// A peer's own words are shown with their control bytes escaped, wherever they
+    /// reach a person.
+    #[test]
+    fn a_peers_words_reach_no_terminal_raw() {
+        let error = refused_by_peer("fw.bin", ErrorCode::Undefined, "no\x1b[2J\x07");
+        let text = error.to_string();
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{7}'),
+            "{text:?}"
+        );
+        assert!(text.contains("\\x1b[2J"), "{text}");
+        let heard = Heard {
+            write: false,
+            name: b"a\x1b]0;x\x07".to_vec(),
+            octet: true,
+            options: Options::default(),
+        };
+        assert_eq!(heard.name_text(), "a\\x1b]0;x\\x07");
+    }
+
     /// A receiver serves nothing, and takes a write of its own name alone.
     #[test]
     fn a_receiver_refuses_reads_and_other_names() {
@@ -3355,6 +3567,64 @@ mod tests {
         ] {
             typable_name(name).expect(name);
         }
+    }
+
+    /// Another host on the network that asks first is refused, and the board's own
+    /// request is served.
+    #[test]
+    fn a_pull_through_uboot_serves_its_board_and_no_other_host() {
+        let file = payload(100);
+        let sum = crc32(&file);
+        let mut serial = answered("printenv ipaddr", "ipaddr=192.168.1.1\r\n");
+        serial.extend(answered("printenv serverip", "serverip=192.168.1.254\r\n"));
+        serial.extend(typed_line("tftpboot 0x40400000 payload.bin"));
+        serial.push(tftpboot_started("payload.bin"));
+        serial.push(SerialStep::Rx(
+            format!("#\r\ndone\r\nBytes transferred = 100 (64 hex)\r\n{DEFAULT_PROMPT}")
+                .into_bytes(),
+        ));
+        serial.extend(answered(
+            "crc32 40400000 64",
+            &format!("crc32 for 40400000 ... 40400063 ==> {sum:08x}\r\n"),
+        ));
+
+        let stranger = at([192, 168, 1, 77], 5000);
+        let client = at(BOARD, 1600);
+        let mut steps = listening();
+        steps.extend(probe(1, at(BOARD, 69)));
+        steps.push(arrive(0, stranger, uboot_read("payload.bin", None)));
+        steps.push(bind(at([0, 0, 0, 0], 0), at([0, 0, 0, 0], 52_001)));
+        steps.push(send(
+            2,
+            stranger,
+            tftp::error(
+                ErrorCode::AccessViolation,
+                "this server serves one load, for the board at 192.168.1.1",
+            ),
+        ));
+        steps.push(arrive(0, client, uboot_read("payload.bin", None)));
+        steps.extend(transfer_socket(3, client));
+        let oack = Options {
+            block_size: Some(1468),
+            timeout: Some(5),
+            transfer_size: Some(100),
+            window_size: None,
+        };
+        steps.push(send(3, client, tftp::option_ack(&oack)));
+        steps.push(arrive(3, client, tftp::ack(0)));
+        steps.extend(lock_step(3, client, &file, 1468));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, _, line) = run_uboot_pull(
+            ScriptedSerial::new(serial),
+            &mut net,
+            at([0, 0, 0, 0], 69),
+            &file,
+        );
+        let loaded = result.expect("the board's own request is served");
+        assert_eq!(loaded.transfer.peer, client);
+        line.assert_drained();
+        net.assert_drained();
     }
 
     /// A request for another name is refused from a socket bound for the answer, and

@@ -234,8 +234,9 @@ WRITE OPTIONS (flash, clone, repair-table, repair-param, author-param, author-gp
 
 VENDOR FLASH OPTIONS (flash --device ecnt@<port>):
     --via <route>                 How each block reaches the board's RAM:
-                                  console  By loady over the serial line, about
-                                           25 seconds a block. The default.
+                                  console  By loady over the serial line, at about
+                                           10 KiB a second at 115200 baud. The
+                                           default.
                                   pull     By the board's own tftpboot from this
                                            machine, well under a second a block.
                                            It needs a cable to the board's

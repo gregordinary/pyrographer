@@ -316,6 +316,12 @@ impl Console {
         self.cursor
     }
 
+    /// What has been read and not yet consumed: the bytes after the cursor.
+    pub fn unread(&self) -> &[u8] {
+        let unread = (self.stream_len() - self.cursor()) as usize;
+        &self.buf[self.buf.len() - unread.min(self.buf.len())..]
+    }
+
     /// How many bytes have ever been pushed.
     pub fn stream_len(&self) -> u64 {
         self.base + self.buf.len() as u64
@@ -360,7 +366,8 @@ fn find_sub(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// [`Pattern::line_start`] defines it.
 ///
 /// The retained transcript running out counts as a line start. At the start of the
-/// stream that is exact. After compaction, [`LOOKBEHIND`] bytes of nothing but
+/// stream that is a guess: a port opened while the far end prints begins partway
+/// through a line. After compaction, [`LOOKBEHIND`] bytes of nothing but
 /// control sequences would have to precede the match for the cut to be reached.
 fn begins_line(mut before: &[u8]) -> bool {
     while let Some(&last) = before.last() {
