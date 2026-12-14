@@ -100,8 +100,8 @@ fn dark() -> Palette {
         line_strong: Color32::from_rgb(0x67, 0x71, 0x7f),
         text_hi: Color32::from_rgb(0xe7, 0xe9, 0xec),
         text_mid: Color32::from_rgb(0xc4, 0xca, 0xd2),
-        accent: Color32::from_rgb(0x4c, 0xc2, 0xd4),
-        accent_hover: Color32::from_rgb(0x6f, 0xd0, 0xe0),
+        accent: Color32::from_rgb(0x6f, 0xd0, 0xe0),
+        accent_hover: Color32::from_rgb(0x8f, 0xde, 0xea),
         warn: Color32::from_rgb(0xec, 0xb3, 0x5d),
         danger: Color32::from_rgb(0xff, 0x9d, 0x94),
         extreme: Color32::from_rgb(0x0d, 0x0f, 0x12),
@@ -120,8 +120,8 @@ fn light() -> Palette {
         line_strong: Color32::from_rgb(0x7f, 0x8d, 0x9d),
         text_hi: Color32::from_rgb(0x19, 0x1c, 0x21),
         text_mid: Color32::from_rgb(0x56, 0x5e, 0x6a),
-        accent: Color32::from_rgb(0x0e, 0x7c, 0x8b),
-        accent_hover: Color32::from_rgb(0x0b, 0x6b, 0x78),
+        accent: Color32::from_rgb(0x0b, 0x6b, 0x78),
+        accent_hover: Color32::from_rgb(0x09, 0x58, 0x63),
         warn: Color32::from_rgb(0x8a, 0x5a, 0x12),
         danger: Color32::from_rgb(0xbf, 0x2f, 0x2a),
         extreme: Color32::from_rgb(0xff, 0xff, 0xff),
@@ -155,10 +155,12 @@ fn visuals(p: &Palette, base: Visuals) -> Visuals {
     v.window_corner_radius = R_FRAME;
     v.menu_corner_radius = R_FRAME;
 
-    // Text selection, and a focused field's ring, both in the accent.
+    // Text selection, in the accent's tint. What is selected keeps the text color:
+    // the accent on its own tint is under every bar, and a popup draws the chosen
+    // row of a list this way.
     v.selection.bg_fill =
-        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 90);
-    v.selection.stroke = Stroke::new(1.0, p.accent);
+        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 72);
+    v.selection.stroke = Stroke::new(1.0, p.text_hi);
 
     // Plain text and separators.
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_hi);
@@ -496,6 +498,20 @@ mod tests {
     /// grounds and fail on another.
     #[test]
     fn every_text_pairing_clears_both_bars() {
+        // The selection's fill as it is seen: the accent's tint over the canvas.
+        fn selected(p: &Palette) -> Color32 {
+            let fill = visuals(p, Visuals::dark()).selection.bg_fill;
+            let over = |top: u8, under: u8| {
+                (f32::from(top) + f32::from(under) * (1.0 - f32::from(fill.a()) / 255.0)).round()
+                    as u8
+            };
+            // `fill` is premultiplied, so its channels are already scaled by alpha.
+            Color32::from_rgb(
+                over(fill.r(), p.canvas.r()),
+                over(fill.g(), p.canvas.g()),
+                over(fill.b(), p.canvas.b()),
+            )
+        }
         for (name, p) in themes() {
             let pairings: &[(&str, Color32, Color32, f64)] = &[
                 ("body on canvas", p.text_hi, p.canvas, 90.0),
@@ -507,6 +523,11 @@ mod tests {
                 ("destruction on canvas", p.danger, p.canvas, 60.0),
                 ("caution on control", p.warn, p.btn_rest, 60.0),
                 ("destruction on control", p.danger, p.btn_rest, 60.0),
+                // A section's toggle and the current tab are drawn in the accent, and
+                // keep it under the pointer and the keyboard.
+                ("accent on a hovered control", p.accent, p.btn_hover, 60.0),
+                ("accent on a focused control", p.accent, p.btn_active, 60.0),
+                ("a selected row", p.text_hi, selected(&p), 70.0),
             ];
             for (what, fg, bg, want_lc) in pairings {
                 let (got_lc, got_ratio) = (lc(*fg, *bg), ratio(*fg, *bg));

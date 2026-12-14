@@ -396,6 +396,8 @@ pub enum Report {
         bytes: u64,
         /// Where they went.
         name: String,
+        /// The SHA-256 of the bytes read, as the CLI's `dump` prints.
+        sha256: [u8; sha256::DIGEST_LEN],
         /// Any region that read back as constant fill, which can be a silent
         /// read failure reported with a success status. Empty on a healthy read.
         fill: FillReport,
@@ -523,11 +525,39 @@ pub enum Report {
 /// What a job ended as.
 pub type Outcome = Result<Report, Error>;
 
+/// The progress one job publishes, and when the transfer it counts began.
+///
+/// The job has no clock, so the frame loop's is read: a transfer begins at the
+/// first frame that sees it. The job wakes the frame loop for every event, so that
+/// is the next frame.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Gauge {
+    /// The most recent event, in bytes and never percentages.
+    pub(super) event: Option<Progress>,
+    /// When the transfer that event counts was first seen.
+    began: Option<f64>,
+}
+
+impl Gauge {
+    /// Keep `event`. One that starts a transfer starts its time over.
+    pub(super) fn publish(&mut self, event: Progress) {
+        if matches!(event, Progress::Started { .. }) {
+            self.began = None;
+        }
+        self.event = Some(event);
+    }
+
+    /// How long ago, at `now`, the transfer was first seen.
+    pub(super) fn elapsed(&mut self, now: f64) -> f64 {
+        (now - *self.began.get_or_insert(now)).max(0.0)
+    }
+}
+
 /// What a running job publishes and the frame loop reads.
 pub struct Published<T: Transport> {
     /// The most recent progress event, in bytes and never percentages. Only the
     /// caller has a clock, and the caller is the frame loop.
-    progress: Option<Progress>,
+    progress: Gauge,
     /// Set exactly once, when the job ends, however it ends.
     ended: Option<Ended<T>>,
 }
@@ -535,7 +565,7 @@ pub struct Published<T: Transport> {
 impl<T: Transport> Default for Published<T> {
     fn default() -> Self {
         Self {
-            progress: None,
+            progress: Gauge::default(),
             ended: None,
         }
     }
@@ -579,13 +609,12 @@ pub enum Ended<T: Transport> {
 
 /// Stopping a job, written once for every kind of job.
 ///
-/// Four kinds of job carry different things back, so four slots hold a job. Three
-/// carry an agent, a [`BootRomIdentity`] and a transcript, and the fourth carries
-/// nothing.
-/// None of them collapses into the others. What they share is the flag.
+/// The kinds of job carry different things back, so each has a slot of its own: an
+/// agent, a [`BootRomIdentity`], a transcript, what a phone said, or nothing. None
+/// of them collapses into the others. What they share is the flag.
 /// [`Cancel`] is a shared bool that core checks at every window, block and read
 /// boundary. Stopping is therefore one field and two methods, written here once
-/// rather than in four copies.
+/// rather than once for each.
 pub trait Stoppable {
     /// The flag the running work checks.
     fn cancel_flag(&self) -> &Cancel;
@@ -621,8 +650,11 @@ pub trait Measured: Stoppable {
     /// The most recent progress event, if the work reports any.
     fn progress(&self) -> Option<Progress>;
 
-    /// When it began, on the caller's frame clock.
-    fn started_at(&self) -> f64;
+    /// How long the transfer now running has been running, against the frame clock.
+    ///
+    /// A job can make several: a write makes its backup first, and a recovery sends
+    /// a file for each stage. Each counts its own bytes, so each is timed on its own.
+    fn elapsed(&self, now: f64) -> f64;
 
     /// How far along, between zero and one, if there is a total to measure by.
     ///
@@ -661,11 +693,6 @@ pub trait Measured: Stoppable {
             }
             Progress::Finished { done_bytes } => Some(done_bytes),
         }
-    }
-
-    /// How long it has been running, against the frame clock.
-    fn elapsed(&self, now: f64) -> f64 {
-        (now - self.started_at()).max(0.0)
     }
 
     /// How fast it is going, in bytes a second, against the frame clock.
@@ -718,11 +745,11 @@ impl<T: Transport> Stoppable for Job<T> {
 
 impl<T: Transport> Measured for Job<T> {
     fn progress(&self) -> Option<Progress> {
-        lock(&self.shared).progress
+        lock(&self.shared).progress.event
     }
 
-    fn started_at(&self) -> f64 {
-        self.started_at
+    fn elapsed(&self, now: f64) -> f64 {
+        lock(&self.shared).progress.elapsed(now)
     }
 }
 
@@ -814,7 +841,7 @@ impl<T: Transport> Work<T> {
 
         let outcome = {
             let mut publish = |event| {
-                lock(&shared).progress = Some(event);
+                lock(&shared).progress.publish(event);
                 guard.wake();
             };
             execute(&mut target, source.as_mut(), task, &mut publish, &cancel).await
@@ -864,10 +891,9 @@ type Fallback<S> = Box<dyn FnOnce(&mut S)>;
 /// A published slot whose ending is a plain `Result`, and which can therefore be
 /// failed with a sentence.
 ///
-/// Three of the four job kinds hand back a bare outcome: a bootstrap, a recovery
-/// and a console session. Their drop obligation is the same two lines with a
+/// Every job kind but one hands back a bare outcome. Their drop obligation is the same two lines with a
 /// different sentence in each. This trait lets [`EndOnDrop::armed`] write those
-/// two lines once. The fourth kind, [`Published`], carries agents back and fails
+/// two lines once. [`Published`] carries agents back and fails
 /// as [`Ended::Died`] instead. That is a different shape, and it keeps its own
 /// fallback.
 pub(super) trait Failable {
@@ -979,8 +1005,11 @@ async fn execute<T: Transport>(
             mut sink,
             name,
         } => {
-            let fill = verbs::dump(target, lba, sectors, &mut *sink, progress, cancel).await?;
+            verbs::check_read_range(target, lba, sectors).await?;
+            let mut out = Hashing::continuing(&mut *sink, Sha256::new());
+            let fill = verbs::dump(target, lba, sectors, &mut out, progress, cancel).await?;
             Ok(Report::Dumped {
+                sha256: out.finish(),
                 // Saturating: the dump has already run, so this multiplication
                 // fits -- `dump` refuses a sector count whose byte count does
                 // not. Only the report could be made to overflow, and a report
@@ -996,6 +1025,8 @@ async fn execute<T: Transport>(
             mut image,
             image_bytes,
         } => {
+            let sectors = image_bytes.div_ceil(u64::from(target.sector_size().max(1)));
+            verbs::check_read_range(target, lba, sectors).await?;
             let fill =
                 verbs::verify(target, lba, &mut *image, image_bytes, progress, cancel).await?;
             Ok(Report::Verified {
@@ -1232,7 +1263,7 @@ fn no_source() -> Error {
 /// common Rockchip case spelled [`BootstrapPublished`] with no parameter.
 struct BootstrapPublished<P = ()> {
     /// The most recent progress event.
-    progress: Option<Progress>,
+    progress: Gauge,
     /// Set exactly once, when the upload ends, however it ends.
     ended: Option<Result<P, Error>>,
 }
@@ -1243,7 +1274,7 @@ struct BootstrapPublished<P = ()> {
 impl<P> Default for BootstrapPublished<P> {
     fn default() -> Self {
         Self {
-            progress: None,
+            progress: Gauge::default(),
             ended: None,
         }
     }
@@ -1300,11 +1331,11 @@ impl<P> Stoppable for BootstrapJob<P> {
 
 impl<P> Measured for BootstrapJob<P> {
     fn progress(&self) -> Option<Progress> {
-        lock(&self.shared).progress
+        lock(&self.shared).progress.event
     }
 
-    fn started_at(&self) -> f64 {
-        self.started_at
+    fn elapsed(&self, now: f64) -> f64 {
+        lock(&self.shared).progress.elapsed(now)
     }
 }
 
@@ -1395,7 +1426,7 @@ impl<T: Transport> BootstrapWork<T> {
 
         let outcome = {
             let mut publish = |event| {
-                lock(&shared).progress = Some(event);
+                lock(&shared).progress.publish(event);
                 guard.wake();
             };
             verbs::download_boot(&mut transport, &loader, soc, &mut publish, &cancel).await
@@ -1490,7 +1521,7 @@ impl<T: Transport> IngenicBootstrapWork<T> {
 
         let outcome = {
             let mut publish = |event| {
-                lock(&shared).progress = Some(event);
+                lock(&shared).progress.publish(event);
                 guard.wake();
             };
             verbs::ingenic_download_boot(&mut transport, &loader, &mut publish, &cancel).await
@@ -1632,7 +1663,7 @@ impl RomTask {
 #[derive(Default)]
 struct RecoveryPublished {
     /// The most recent progress event.
-    progress: Option<Progress>,
+    progress: Gauge,
     /// The end of the transcript so far.
     transcript: Vec<u8>,
     /// How many bytes have come off the line in all. See [`ConsolePublished`].
@@ -1705,11 +1736,11 @@ impl Stoppable for RecoveryJob {
 
 impl Measured for RecoveryJob {
     fn progress(&self) -> Option<Progress> {
-        lock(&self.shared).progress
+        lock(&self.shared).progress.event
     }
 
-    fn started_at(&self) -> f64 {
-        self.started_at
+    fn elapsed(&self, now: f64) -> f64 {
+        lock(&self.shared).progress.elapsed(now)
     }
 }
 
@@ -1816,7 +1847,7 @@ impl<S: Serial> RecoveryWork<S> {
 
         let outcome = {
             let mut progress = |event| {
-                lock(&shared).progress = Some(event);
+                lock(&shared).progress.publish(event);
                 guard.wake();
             };
             let mut transcript = |bytes: &[u8]| {

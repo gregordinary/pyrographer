@@ -214,6 +214,8 @@ struct Published {
     dtr: Option<bool>,
     rts: Option<bool>,
     baud: u32,
+    /// The rate the terminal opened at, which a reopened port is back at.
+    opened_at: u32,
     ended: Option<Result<(), Error>>,
 }
 
@@ -231,6 +233,7 @@ impl Published {
             dtr: None,
             rts: None,
             baud,
+            opened_at: baud,
             ended: None,
         }
     }
@@ -252,6 +255,24 @@ impl Published {
     }
 
     /// Take one of the session's events.
+    /// Take what the session knew of the old line back to what a fresh open gives.
+    ///
+    /// The port was opened again at the rate the terminal opened at, with both
+    /// control lines raised. A file that was going out went with the old line, and
+    /// its receiver will ask again only for a new one.
+    fn reopened(&mut self) {
+        self.lost = None;
+        self.baud = self.opened_at;
+        self.dtr = None;
+        self.rts = None;
+        if let Some(transfer) = self.transfer.take() {
+            self.note(format!(
+                "{} did not finish: the port was lost while it was sent.",
+                transfer.name
+            ));
+        }
+    }
+
     fn event(&mut self, event: Event<'_>, at: Duration) {
         match event {
             Event::Received(bytes) => {
@@ -606,7 +627,7 @@ impl<S: Serial> TerminalWork<S> {
                     match back {
                         Ok(back) => {
                             let mut published = lock(&shared);
-                            published.lost = None;
+                            published.reopened();
                             published.note("The port is back.");
                             drop(published);
                             guard.wake();

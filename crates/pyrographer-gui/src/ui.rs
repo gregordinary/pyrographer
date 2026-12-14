@@ -107,7 +107,7 @@ enum Tone {
 /// Draw a screen's header the same way on every screen: a title, a subtitle, and
 /// the theme toggle pinned to the right.
 ///
-/// The main screen and the two gates all draw their title bar through this
+/// The main screen and every gate all draw their title bar through this
 /// function, so a header is decided in one place.
 fn screen_header(ui: &mut egui::Ui, title: &str, subtitle: &str, tone: Tone) {
     ui.horizontal(|ui| {
@@ -276,8 +276,30 @@ impl Explain for egui::Response {
     }
 
     fn named(self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        // The name a widget gave itself is its visible text, so each headless test
+        // that reads the tree holds this name to it.
+        #[cfg(test)]
+        self.ctx.accesskit_node_builder(self.id, |node| {
+            if let Some(visible) = node.label()
+                && !name.to_lowercase().contains(&visible.to_lowercase())
+            {
+                NAME_FAULTS.with(|faults| {
+                    faults
+                        .borrow_mut()
+                        .push(format!("{visible:?} is named {name:?}"));
+                });
+            }
+        });
         self.accessible_name(name)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Controls whose accessible name leaves out their visible label, as the frames
+    /// this test drew found them.
+    static NAME_FAULTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Attach a description to a response's accessibility node.
@@ -550,12 +572,12 @@ enum Gate {
     Write,
     /// The serial flow's gate: a StarFive recovery.
     Recovery,
-    /// The Android gate: an unlock.
+    /// The Android gate: an unlock, a sideload or a flash.
     Android,
 }
 
 impl Gate {
-    /// Both gates, so the main screen clears every flag instead of only the one it
+    /// Every gate, so the main screen clears every flag instead of only the one it
     /// remembers.
     const ALL: [Gate; 3] = [Gate::Write, Gate::Recovery, Gate::Android];
 
@@ -604,8 +626,7 @@ fn place_gate_focus(ui: &mut egui::Ui, gate: Gate, field: &egui::Response) {
 /// **The current tab is marked by a shape, not by a shade**, a choice that follows
 /// from measurement. egui paints a selected button in `selection.bg_fill` behind
 /// `selection.stroke` text. Against this palette's canvas, that fill measures
-/// 2.11:1 in dark and 1.61:1 in light, under the 3:1 a sole indicator needs. The
-/// light theme's selected text measures 2.84:1, which fails 4.5:1.
+/// 1.90:1 in dark and 1.53:1 in light, under the 3:1 a sole indicator needs.
 ///
 /// The resting control boundary measured the same way. The fills in this palette
 /// are too faint to carry an indicator, so anything that must be seen is drawn as
@@ -966,10 +987,15 @@ fn flash_tab(app: &mut App, ui: &mut egui::Ui) {
             .as_ref()
             .and_then(Chosen::usb)
             .map(|device| device.mode);
-        if !connection.is_idle() && mode == Some(Mode::Maskrom) {
+        // Only while nothing has been opened. The mode is the listing's claim, and a
+        // board that opened answered a loader's command, whatever its flag says: the
+        // RK3576 SPL loader and the RK3588 usbplug both keep the maskrom's. One whose
+        // agent is out on a job, or fell out of step, opened all the same.
+        let unopened = matches!(connection, state::Connection::Disconnected);
+        if unopened && mode == Some(Mode::Maskrom) {
             maskrom_panel(app, ui);
             ui.add_space(8.0);
-        } else if !connection.is_idle() && mode == Some(Mode::BootRom) {
+        } else if unopened && mode == Some(Mode::BootRom) {
             ingenic_panel(app, ui);
             ui.add_space(8.0);
         } else if mode == Some(Mode::Fastboot) {
@@ -1073,7 +1099,7 @@ fn serial_tab(app: &mut App, ui: &mut egui::Ui) {
                 // read.
                 clear = ui.small_button("Clear").clicked();
             });
-            transcript_box(ui, &app.session.console.transcript);
+            transcript_box(ui, "last console session", &app.session.console.transcript);
         });
         if clear {
             app.session.console.clear_transcript();
@@ -2141,7 +2167,7 @@ fn board(app: &mut App, ui: &mut egui::Ui, which: Which) {
                 {
                     app.cancel_ecnt_open();
                 }
-                transcript_box(ui, &log);
+                transcript_box(ui, "vendor flash boot", &log);
             });
         }
 
@@ -2171,8 +2197,9 @@ fn board(app: &mut App, ui: &mut egui::Ui, which: Which) {
         if let Some(version) = &app.board(which).chip_version {
             column.row(ui, "Loader says", |ui| {
                 ui.monospace(hex(version)).explain(
-                    "The loader's own answer about which SoC it runs on, shown raw. The reply's \
-                     layout is unverified, so pyrographer shows it without interpreting it.",
+                    "The loader's own answer about which SoC it runs on, shown raw. Its first \
+                     bytes spell the SoC's number backwards, and the rest can change between \
+                     boots, so the write gate compares the bytes pinned for the SoC you name.",
                 );
                 ui.monospace(format!("\"{}\"", ascii(version)));
             });
@@ -2285,6 +2312,18 @@ fn maskrom_panel(app: &mut App, ui: &mut egui::Ui) {
              every verb can then drive it. Upload loader takes an rkbin container \
              (_loader.bin), which names its own sections.",
         );
+        // The SoC the upload is checked against. It is the field the write surface
+        // draws, and it keeps what was typed for the last board, so it is drawn
+        // wherever it is read.
+        let column = Column::fit(ui, &["SoC"]);
+        soc_field(app, ui, column);
+        column.under(ui, |ui| {
+            prose(
+                ui,
+                "A container names the SoC it was built for, and an upload to another one is \
+                 refused. Left empty, the upload is not checked.",
+            );
+        });
         if ui
             .add_enabled(free, egui::Button::new("Upload loader..."))
             .explain_disabled("Unavailable while a job or an upload runs.")
@@ -2409,7 +2448,7 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
             }
             if ui
                 .add_enabled(free, egui::Button::new("Choose..."))
-                .named("Choose an image")
+                .named("Choose... an image")
                 .explain_disabled(ANDROID_BUSY)
                 .clicked()
             {
@@ -2422,7 +2461,7 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
                     free && app.session.image.is_some(),
                     egui::Button::new("Boot from RAM"),
                 )
-                .named("Boot the image from RAM")
+                .named("Boot from RAM: the chosen image")
                 .explain(
                     "Stage the image and boot it, writing nothing to flash. Most bootloaders \
                      refuse while locked.",
@@ -2469,7 +2508,7 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
                         && !app.android.flash_partition.trim().is_empty(),
                     egui::Button::new("Plan flash..."),
                 )
-                .named("Plan the flash")
+                .named("Plan flash... of the named partition")
                 .explain(
                     "Read the device and the image, and show what the flash would write before \
                      anything is written.",
@@ -2491,7 +2530,7 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
         column.under(ui, |ui| {
             if ui
                 .add_enabled(free, egui::Button::new("Set active"))
-                .named("Make the slot active")
+                .named("Set active: the slot the device boots")
                 .explain("Make this slot the one an A/B device boots.")
                 .explain_disabled(ANDROID_BUSY)
                 .clicked()
@@ -2522,7 +2561,7 @@ fn fastboot_panel(app: &mut App, ui: &mut egui::Ui) {
             });
             if ui
                 .add_enabled(free, egui::Button::new("Plan unlock..."))
-                .named("Plan the unlock")
+                .named("Plan unlock... of the bootloader")
                 .explain(
                     "Read the phone, and show what the unlock would send before anything is \
                      sent.",
@@ -2597,7 +2636,7 @@ fn adb_panel(app: &mut App, ui: &mut egui::Ui) {
             }
             if ui
                 .add_enabled(free, egui::Button::new("Choose..."))
-                .named("Choose an update package")
+                .named("Choose... an update package")
                 .explain_disabled(ANDROID_BUSY)
                 .clicked()
             {
@@ -2610,7 +2649,7 @@ fn adb_panel(app: &mut App, ui: &mut egui::Ui) {
                     free && app.session.image.is_some(),
                     egui::Button::new("Plan sideload..."),
                 )
-                .named("Plan the sideload")
+                .named("Plan sideload... of the chosen package")
                 .explain(
                     "Read the phone and the package, and show what the sideload would send \
                      before anything is sent.",
@@ -2656,7 +2695,7 @@ fn android_job_panel(job: &AndroidJob, ui: &mut egui::Ui) {
         });
         let messages = job.messages();
         if !messages.is_empty() {
-            transcript_box(ui, &messages.join("\n"));
+            transcript_box(ui, "phone messages", &messages.join("\n"));
         }
     });
 }
@@ -2843,7 +2882,7 @@ fn verbs_panel(app: &mut App, ui: &mut egui::Ui) {
             let vendor = idle && !target_is_disk;
             if ui
                 .add_enabled(vendor, egui::Button::new("Chip version"))
-                .explain_disabled(VENDOR_VERB_ON_A_DISK)
+                .explain_disabled(vendor_why_not(app))
                 .clicked()
             {
                 app.run(Task::ChipVersion, now);
@@ -2855,7 +2894,7 @@ fn verbs_panel(app: &mut App, ui: &mut egui::Ui) {
             // device can report.
             if ui
                 .add_enabled(vendor, egui::Button::new("Capability"))
-                .explain_disabled(VENDOR_VERB_ON_A_DISK)
+                .explain_disabled(vendor_why_not(app))
                 .explain(
                     "The running loader's own report of what it supports. Nothing is gated on \
                      the answer.",
@@ -2869,7 +2908,7 @@ fn verbs_panel(app: &mut App, ui: &mut egui::Ui) {
             // the same sector number names more than one place.
             if ui
                 .add_enabled(vendor, egui::Button::new("Storage medium"))
-                .explain_disabled(VENDOR_VERB_ON_A_DISK)
+                .explain_disabled(vendor_why_not(app))
                 .explain(
                     "The medium that the sector numbers on this screen are offsets into. The \
                      Device section below switches it.",
@@ -2963,7 +3002,7 @@ fn device_controls(app: &mut App, ui: &mut egui::Ui, vendor: bool, can_erase: bo
                 vendor,
                 egui::Button::new(format!("Switch to {}", target.name())),
             )
-            .explain_disabled(VENDOR_VERB_ON_A_DISK)
+            .explain_disabled(vendor_why_not(app))
             .clicked();
         choice
     });
@@ -3006,7 +3045,7 @@ fn device_controls(app: &mut App, ui: &mut egui::Ui, vendor: bool, can_erase: bo
             .inner;
         reset = ui
             .add_enabled(vendor, egui::Button::new(mode.describe()))
-            .explain_disabled(VENDOR_VERB_ON_A_DISK)
+            .explain_disabled(vendor_why_not(app))
             .clicked();
         choice
     });
@@ -3086,10 +3125,7 @@ fn aim(app: &mut App, ui: &mut egui::Ui, column: Column) {
                     "A sector number. pyrographer cannot check it, because a raw LBA does not \
                      say where a partition ends.",
                 )
-                .explain_disabled(
-                    "This board reaches its flash by named region (its DFU alt-settings), not a \
-                     device-wide LBA. Aim it by partition.",
-                );
+                .explain_disabled(by_partition_only(app));
         });
     });
 
@@ -3098,11 +3134,7 @@ fn aim(app: &mut App, ui: &mut egui::Ui, column: Column) {
     // tooltip on a radio nothing can focus.
     if !raw_lba {
         column.under(ui, |ui| {
-            guard(
-                ui,
-                "This board reaches its flash by named region (its DFU alt-settings), not a \
-                 device-wide LBA, so it can only be aimed by partition.",
-            );
+            guard(ui, by_partition_only(app));
         });
     }
 
@@ -3183,6 +3215,42 @@ fn image_row(app: &mut App, ui: &mut egui::Ui, column: Column) {
 const VENDOR_VERB_ON_A_DISK: &str = "A vendor protocol command needs a board to answer it. The selected device is a disk the \
      operating system owns. There is no loader on it to ask.";
 
+/// Why the board in the target slot takes no act right now, or `None` where the act's
+/// own inputs are what is missing.
+///
+/// A disabled control says the first thing that stands in its way. A sentence about
+/// the form, under a control a running job disabled, would send a person to fix what
+/// is not wrong.
+fn unavailable(app: &App) -> Option<&'static str> {
+    let connection = &app.session.target.connection;
+    if connection.is_desynchronized() {
+        Some("This board's connection is finished. Close it and open it again.")
+    } else if app.session.job.is_some() || connection.is_busy() {
+        Some("Unavailable while a job runs.")
+    } else if app.is_picking() {
+        Some("Unavailable while a file dialog is open.")
+    } else if !connection.is_idle() {
+        Some("Open the board first.")
+    } else {
+        None
+    }
+}
+
+/// Why an act is disabled: what stands in the way, or `missing` from the form.
+fn act_why_not(app: &App, missing: &str) -> String {
+    unavailable(app).unwrap_or(missing).to_string()
+}
+
+/// Why a vendor protocol command is disabled: the device runs no loader, or the
+/// board is busy.
+fn vendor_why_not(app: &App) -> String {
+    if app.target_has_no_loader() {
+        no_loader_refusal(app).to_string()
+    } else {
+        act_why_not(app, "Open the board first.")
+    }
+}
+
 /// What a vendor protocol command meets on the vendor flash behind a stock loader.
 const VENDOR_VERB_ON_A_PROMPT: &str = "A vendor protocol command needs a loader on USB to answer it. The selected device is a \
      stock loader's flash command, typed at its prompt over a serial line.";
@@ -3194,6 +3262,34 @@ fn no_loader_refusal(app: &App) -> &'static str {
     } else {
         VENDOR_VERB_ON_A_PROMPT
     }
+}
+
+/// Why this board is aimed by partition alone, in core's words.
+fn by_partition_only(app: &App) -> String {
+    format!(
+        "Aim it by partition: {}.",
+        app.session
+            .target
+            .raw_lba_reason
+            .unwrap_or("this board has no device-wide LBA space")
+    )
+}
+
+/// The SoC the wrong-loader gate and the loader upload are checked against.
+fn soc_field(app: &mut App, ui: &mut egui::Ui, column: Column) {
+    column
+        .field(ui, "SoC", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut app.form.soc)
+                    .desired_width(SHORT_WIDTH)
+                    .hint_text("rk3576"),
+            )
+        })
+        .explain(
+            "The SoC on this board. A write runs only if the loader's own answer has the length \
+             and begins with the bytes pinned for this SoC. If this field is empty, a write is \
+             planned but refused.",
+        );
 }
 
 /// The buttons that read a board, and the ones that overwrite one.
@@ -3240,19 +3336,7 @@ fn actions(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, now: f6
             });
         });
     } else {
-        column
-            .field(ui, "SoC", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut app.form.soc)
-                        .desired_width(SHORT_WIDTH)
-                        .hint_text("rk3576"),
-                )
-            })
-            .explain(
-                "The SoC on this board. A write runs only if the loader's own answer matches the \
-                 reply pinned for this SoC, byte for byte. If this field is empty, a write is \
-                 planned but refused.",
-            );
+        soc_field(app, ui, column);
     }
     ui.add_space(4.0);
 
@@ -3266,21 +3350,20 @@ fn actions(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, now: f6
             .as_ref()
             .is_none_or(|caps| caps.can_address_raw_lba)
     };
-    let clone_refusal = if !raw_lba(&app.session.target) {
-        Some(
-            "This board reaches its flash by named region (its DFU alt-settings), so there is \
-             no whole-device image to clone onto it. Copy a partition with a dump and a write \
-             instead.",
-        )
-    } else if !raw_lba(&app.session.source) {
-        Some(
-            "The board chosen to clone from reaches its flash by named region (its DFU \
-             alt-settings), so there is no whole-device image to copy. Copy a partition with a \
-             dump and a write instead.",
-        )
-    } else {
-        None
+    // Core's sentence for why, read when each board was opened.
+    let no_clone = |board: &state::Board<_>, which: &str, act: &str| {
+        (!raw_lba(board)).then(|| {
+            format!(
+                "The {which} cannot be {act}: {}. Copy a partition with a dump and a write \
+                 instead.",
+                board
+                    .raw_lba_reason
+                    .unwrap_or("it has no device-wide LBA space")
+            )
+        })
     };
+    let clone_refusal = no_clone(&app.session.target, "target", "cloned onto")
+        .or_else(|| no_clone(&app.session.source, "device to copy", "cloned"));
 
     column.under(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -3290,7 +3373,10 @@ fn actions(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, now: f6
             let can_dump = idle && !app.is_picking() && dump_range(app).is_some();
             let dump = ui
                 .add_enabled(can_dump, egui::Button::new("Dump to file..."))
-                .explain_disabled("Choose a partition, or enter an LBA and a sector count.");
+                .explain_disabled(act_why_not(
+                    app,
+                    "Choose a partition, or enter an LBA and a sector count.",
+                ));
             if dump.clicked()
                 && let Some((lba, sectors)) = dump_range(app)
             {
@@ -3300,10 +3386,11 @@ fn actions(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, now: f6
             let can_verify = idle && aimed.is_some() && image_bytes.is_some();
             let verify = ui
                 .add_enabled(can_verify, egui::Button::new("Verify against image"))
-                .explain_disabled(
-                    "Choose a partition or enter an LBA, then choose an image to compare the flash \
-                 against.",
-                );
+                .explain_disabled(act_why_not(
+                    app,
+                    "Choose a partition or enter an LBA, then choose an image to compare the \
+                     flash against.",
+                ));
             if verify.clicked() {
                 start_verify(app, now);
             }
@@ -3314,9 +3401,10 @@ fn actions(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, now: f6
             let can_plan = idle && aimed.is_some() && image_bytes.is_some();
             let plan = ui
                 .add_enabled(can_plan, egui::Button::new("Plan a write..."))
-                .explain_disabled(
+                .explain_disabled(act_why_not(
+                    app,
                     "Choose a partition or enter an LBA, then choose an image to write.",
-                );
+                ));
             if plan.clicked()
                 && let (Some(aim), Some(image_bytes)) = (aimed.clone(), image_bytes)
             {
@@ -3347,10 +3435,13 @@ fn actions(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, now: f6
             // named region (a DFU board) can be neither copied nor cloned onto.
             let can_clone =
                 idle && app.session.source.connection.is_idle() && clone_refusal.is_none();
-            let clone_hover = clone_refusal.unwrap_or(
-            "A clone needs both boards open: the one it copies, and the one it overwrites. Neither \
-             is inferred.",
-        );
+            let clone_hover = clone_refusal.clone().unwrap_or_else(|| {
+                act_why_not(
+                    app,
+                    "A clone needs both boards open: the one it copies, and the one it \
+                     overwrites. Neither is inferred.",
+                )
+            });
             let clone = ui
                 .add_enabled(can_clone, egui::Button::new("Plan a clone..."))
                 .explain_disabled(clone_hover);
@@ -3413,7 +3504,7 @@ fn actions(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, now: f6
 fn table_tools(app: &mut App, ui: &mut egui::Ui, idle: bool, now: f64) {
     ui.separator();
 
-    // **Shut until it is asked for**, alone among the verb sections. Repairing a
+    // **Shut until it is asked for**, as the firmware section is. Repairing a
     // damaged table and authoring a fresh one are what somebody comes here for on
     // a board that is already wrong; they are not part of reading or writing one
     // that is fine, and open they pushed the buttons somebody did come for off the
@@ -4116,7 +4207,11 @@ fn maskrom_stage_form(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     let upload = column.under(ui, |ui| {
         ui.add_enabled(can_upload, egui::Button::new("Upload the stages..."))
-            .explain_disabled("Choose at least one stage file: a 471, a 472, or both.")
+            .explain_disabled(if has_stage {
+                "Unavailable while a job or an upload runs."
+            } else {
+                "Choose at least one stage file: a 471, a 472, or both."
+            })
     });
     if upload.clicked() {
         app.upload_raw_stages();
@@ -4274,11 +4369,13 @@ fn ingenic_bootstrap_form(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(4.0);
     let go = column.under(ui, |ui| {
         ui.add_enabled(can_bootstrap, egui::Button::new("Bootstrap..."))
-            .explain_disabled(
+            .explain_disabled(if has_stage1 && has_stage1_addr {
+                "Unavailable while a job or an upload runs."
+            } else {
                 "Choose a stage1 SPL and enter its hex load address. A stage2 U-Boot is \
                  optional. Without it, the board only initializes DRAM and does not \
-                 re-enumerate.",
-            )
+                 re-enumerate."
+            })
     });
     if go.clicked() {
         app.bootstrap_ingenic();
@@ -4560,13 +4657,13 @@ fn recovery_section(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.weak("What the board printed during the last job:");
         let transcript = app.session.recovery.transcript.clone();
-        transcript_box(ui, &transcript);
+        transcript_box(ui, "last recovery", &transcript);
     }
     // And what the transfer did, which says whether a block was resent.
     if app.session.recovery.job.is_none() && !app.session.recovery.transfer.is_empty() {
         ui.weak("The last job's transfer, step by step:");
         let transfer = app.session.recovery.transfer.clone();
-        transcript_box(ui, &transfer);
+        transcript_box(ui, "last transfer", &transfer);
     }
 }
 
@@ -4799,13 +4896,15 @@ fn recovery_file_row(
 
 /// One picked file in a form, drawn by one function.
 ///
-/// Five forms draw exactly this row, identically, for these files:
+/// Every form that takes a file draws exactly this row, for these files:
 ///
 /// - An image
 /// - A table layout
 /// - A recovery's three files
 /// - A bootstrap's two stages
 /// - A maskrom's raw stages
+/// - A firmware package or a loader
+/// - A file the terminal sends
 ///
 /// The row is a label in the section's [`Column`] and a *Choose...* button. After
 /// them comes either the file's name and size beside a *Forget* button, or a hint
@@ -4894,7 +4993,11 @@ fn recovery_job_panel(app: &App, job: &crate::state::RecoveryJob, ui: &mut egui:
         },
     );
 
-    let id = ui.scope_id().with("recovery_transcript");
+    // Keyed by the job as well: a second one can have printed exactly as much as the
+    // first when a frame asks.
+    let id = ui
+        .scope_id()
+        .with(("recovery_transcript", job.started_at.to_bits()));
     let seen = job.bytes_seen();
     let cached: Option<(u64, String)> = ui.memory(|memory| memory.data.get_temp(id));
     let text = match cached {
@@ -4905,13 +5008,15 @@ fn recovery_job_panel(app: &App, job: &crate::state::RecoveryJob, ui: &mut egui:
             text
         }
     };
-    transcript_box(ui, &text);
+    transcript_box(ui, "recovery", &text);
 
     // The transfer block by block, cached the same way, keyed on how many events
     // there have been.
     let events = job.events_seen();
     if events > 0 {
-        let id = ui.scope_id().with("recovery_transfer");
+        let id = ui
+            .scope_id()
+            .with(("recovery_transfer", job.started_at.to_bits()));
         let cached: Option<(u64, String)> = ui.memory(|memory| memory.data.get_temp(id));
         let lines = match cached {
             Some((at, lines)) if at == events => lines,
@@ -4922,7 +5027,7 @@ fn recovery_job_panel(app: &App, job: &crate::state::RecoveryJob, ui: &mut egui:
             }
         };
         ui.weak("The transfer, step by step:");
-        transcript_box(ui, &lines);
+        transcript_box(ui, "transfer", &lines);
     }
 }
 
@@ -5043,8 +5148,7 @@ fn console_terminal(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool
             )
     });
     if open.clicked() {
-        let now = app.now();
-        app.open_terminal(now);
+        app.open_terminal();
     }
 }
 
@@ -5095,8 +5199,7 @@ fn console_watch(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
         )
     });
     if watch.clicked() {
-        let now = app.now();
-        app.watch_console(now);
+        app.watch_console();
     }
 }
 
@@ -5211,8 +5314,7 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
         clicked
     });
     if reboot {
-        let now = app.now();
-        app.plan_linux_reboot(now);
+        app.plan_linux_reboot();
     }
 
     // The far end of the RAM-boot loop: a mainline U-Boot pushed into DRAM from
@@ -5260,8 +5362,7 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
         field
     });
     if let Some(gadget) = gadget {
-        let now = app.now();
-        app.start_gadget(gadget, now);
+        app.start_gadget(gadget);
     }
 
     let mut boot = false;
@@ -5282,8 +5383,7 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
         field
     });
     if boot {
-        let now = app.now();
-        app.plan_boot_override(now);
+        app.plan_boot_override();
     }
 
     // A copy of RAM, read back over the console and checked chunk by chunk. It
@@ -5357,8 +5457,7 @@ fn console_uboot(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool) {
         );
     });
     if capture {
-        let now = app.now();
-        app.capture_ram(now);
+        app.capture_ram();
     }
 
     console_command(app, ui, column, busy, has_port);
@@ -5492,8 +5591,7 @@ fn console_command(app: &mut App, ui: &mut egui::Ui, column: Column, busy: bool,
         typed
     });
     if run {
-        let now = app.now();
-        app.run_console_command(now);
+        app.run_console_command();
     }
     column.under(ui, |ui| {
         guard(
@@ -5560,8 +5658,7 @@ fn boot_plan(app: &mut App, ui: &mut egui::Ui) {
         column.under(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Set it and boot").clicked() {
-                    let now = app.now();
-                    app.boot_override(now);
+                    app.boot_override();
                 }
                 if ui.button("Cancel").clicked() {
                     app.session.dismiss_boot_plan();
@@ -5594,8 +5691,7 @@ fn reboot_plan(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.button("Reboot it").clicked() {
-                let now = app.now();
-                app.reboot_linux(now);
+                app.reboot_linux();
             }
             if ui.button("Cancel").named("Cancel the reboot").clicked() {
                 app.session.dismiss_reboot();
@@ -5644,7 +5740,9 @@ fn console_job_panel(job: &crate::state::ConsoleJob, ui: &mut egui::Ui) {
         // bytes the session has *seen*, not the tail's length -- the tail stops
         // growing the moment it is full, and a session that has filled it is
         // exactly the one whose text is still moving.
-        let id = ui.scope_id().with("console_transcript");
+        let id = ui
+            .scope_id()
+            .with(("console_transcript", job.started_at.to_bits()));
         let seen = job.bytes_seen();
         let cached: Option<(u64, String)> = ui.memory(|memory| memory.data.get_temp(id));
         let text = match cached {
@@ -5655,7 +5753,7 @@ fn console_job_panel(job: &crate::state::ConsoleJob, ui: &mut egui::Ui) {
                 text
             }
         };
-        transcript_box(ui, &text);
+        transcript_box(ui, "console", &text);
     });
 }
 
@@ -5664,11 +5762,15 @@ fn console_job_panel(job: &crate::state::ConsoleJob, ui: &mut egui::Ui) {
 /// The codec renders it, so an autoboot countdown's backspaces and carriage returns
 /// read as what the board said. They are not passed through as instructions to a
 /// terminal that is not there.
-fn transcript_box(ui: &mut egui::Ui, transcript: &str) {
+///
+/// `salt` names the box. Two can stand in one panel, the board's text and the
+/// transfer's log, and egui keeps each one's scroll position under its own name.
+fn transcript_box(ui: &mut egui::Ui, salt: &str, transcript: &str) {
     if transcript.is_empty() {
         return;
     }
     egui::ScrollArea::vertical()
+        .id_salt(salt)
         .max_height(200.0)
         .stick_to_bottom(true)
         .auto_shrink([false, true])
@@ -6000,7 +6102,7 @@ fn terminal_pane(app: &mut App, ui: &mut egui::Ui) {
         if !status.steps.is_empty() {
             column.under(ui, |ui| {
                 ui.weak("The transfer, step by step:");
-                transcript_box(ui, &status.steps.join("\n"));
+                transcript_box(ui, "terminal transfer", &status.steps.join("\n"));
             });
         }
 
@@ -6175,8 +6277,8 @@ fn success(report: &Report, ui: &mut egui::Ui) {
             });
             ui.weak(
                 "The opcode is documented, but the layout of the reply is not. pyrographer shows \
-                 the reply as it came back, without interpreting it. The write gate compares \
-                 these bytes whole against the reply pinned for the named SoC.",
+                 the reply as it came back, without interpreting it. The write gate checks that \
+                 it has the length, and begins with the bytes, pinned for the named SoC.",
             );
         }
         Report::Capability(capability) => capability_report(capability.as_ref(), ui),
@@ -6214,8 +6316,17 @@ fn success(report: &Report, ui: &mut egui::Ui) {
         Report::Reset { mode } => {
             ui.strong(mode.outcome());
         }
-        Report::Dumped { bytes, name, fill } => {
+        Report::Dumped {
+            bytes,
+            name,
+            sha256,
+            fill,
+        } => {
             ui.strong(format!("Read {} into {name}.", human_bytes(*bytes)));
+            ui.horizontal(|ui| {
+                ui.label("SHA-256");
+                ui.monospace(hex_digest(sha256));
+            });
             fill_warning(ui, fill);
         }
         Report::Verified { bytes, fill } => {
@@ -6946,8 +7057,8 @@ fn table_plan(app: &App, plan: &SegmentedPlan, ui: &mut egui::Ui) {
             ui.end_row();
 
             for segment in &plan.segments {
-                let sectors = (segment.bytes.len() as u64).div_ceil(sector_size);
-                let last = (segment.lba + sectors).saturating_sub(1);
+                let sectors = (segment.bytes.len() as u64).div_ceil(sector_size.max(1));
+                let last = segment.lba.saturating_add(sectors).saturating_sub(1);
                 ui.label(seg_label);
                 ui.vertical(|ui| {
                     ui.colored_label(ui.visuals().error_fg_color, &segment.what);
@@ -7040,7 +7151,7 @@ fn firmware_plan(app: &App, plan: &FirmwarePlan, ui: &mut egui::Ui) {
             ui.end_row();
 
             for run in &plan.runs {
-                let last = (run.lba + run.sectors).saturating_sub(1);
+                let last = run.lba.saturating_add(run.sectors).saturating_sub(1);
                 ui.label("writing");
                 ui.vertical(|ui| {
                     ui.colored_label(ui.visuals().error_fg_color, &run.what);
@@ -7417,74 +7528,13 @@ fn confirmation(app: &mut App, ui: &mut egui::Ui, now: f64) {
         return;
     }
 
-    // The act itself, edited in place. Scoped, so the session is free again by
-    // the time the buttons below need it.
-    let mut repick = false;
-    // What the thing being typed *is*, said in the words of the device it names.
-    // A board's is an address on the bus and a disk's is a node the kernel gave
-    // it; asking somebody to "type the address on the bus" of `/dev/sdb` would be
-    // asking them to transcribe a phrase that does not describe what they are
-    // looking at.
-    let (what, hint) = match app.session.target.device {
-        Some(Chosen::Block(_)) => ("the destination disk's node", "/dev/..."),
-        Some(Chosen::Ecnt(_)) => ("the destination's medium and port", "ecnt@..."),
-        _ => ("the destination's address on the bus", "bus:address"),
-    };
-    {
-        let Some(pending) = app.session.pending.as_mut() else {
-            return;
-        };
-        match &mut pending.confirmation {
-            // Short, and different for every device -- so reflex cannot learn it,
-            // and a clone with its source and destination the wrong way round asks
-            // for a different string.
-            Confirmation::Typed { expected, typed } => {
-                // The sentence is the field's name as well as its instruction:
-                // wired with `labelled_by`, so the coordinate to type is what a
-                // screen reader announces on reaching the box rather than "text
-                // input". This is the last control before flash is overwritten.
-                let asked = ui.label(format!("To confirm, type {what}: {expected}"));
-                // A format placeholder, not the answer. The expected coordinate is
-                // named in the label above and on the plan's destination row; the
-                // field itself is the deliberate act, and ghost text that spelled the
-                // answer out inside the box would make it pure transcription.
-                let field = ui
-                    .add(
-                        egui::TextEdit::singleline(typed)
-                            .hint_text(hint)
-                            .desired_width(160.0),
-                    )
-                    .labelled_by(asked.id);
-                place_gate_focus(ui, Gate::Write, &field);
-            }
-
-            // On the web there is nothing short and stable to transcribe -- a
-            // browser hands back a device object, not a place -- so the act is to
-            // open a chooser the page did not draw and pick the destination out
-            // of it a second time.
-            Confirmation::Repicked { done } => {
-                ui.label("To confirm, pick the destination again from the browser's chooser.");
-                if *done {
-                    ui.colored_label(
-                        ui.visuals().hyperlink_color,
-                        "Picked, and it is this board.",
-                    );
-                } else {
-                    repick = ui.button("Pick the destination again...").clicked();
-                    // See the recovery gate's counterpart: a refusal nobody can
-                    // see is indistinguishable from a click that did nothing.
-                    if app.repick_missed() {
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            "That is a different board. Pick the destination this plan names, or \
-                             cancel and plan for the board you want.",
-                        );
-                    }
-                }
-            }
-        }
-    }
-
+    let words = write_words(app);
+    let missed = app.repick_missed();
+    let repick = app
+        .session
+        .pending
+        .as_mut()
+        .is_some_and(|pending| confirm_act(ui, &mut pending.confirmation, &words, missed));
     #[cfg(target_arch = "wasm32")]
     if repick {
         app.repick();
@@ -7499,32 +7549,163 @@ fn confirmation(app: &mut App, ui: &mut egui::Ui, now: f64) {
             .pending
             .as_ref()
             .is_some_and(|pending| pending.can_confirm());
+    let why_not = disabled_confirm_reason(app, &words);
+    match gate_buttons(ui, words.act, None, can_confirm, why_not) {
+        Some(GateAnswer::Cancel) => app.session.dismiss_plan(),
+        Some(GateAnswer::Go) => app.confirm(now),
+        None => {}
+    }
+}
 
+/// What a gate's confirmation calls the thing it is for.
+struct ActWords {
+    /// Which gate it is on, for its keyboard focus.
+    gate: Gate,
+    /// What is typed, finishing "To confirm, type ...".
+    typed: &'static str,
+    /// The shape of what is typed, shown in the empty field.
+    ///
+    /// It is never the answer. The answer is named in the label and on the plan, and
+    /// the field is the deliberate act. Ghost text that spelled it out inside the box
+    /// would make it transcription.
+    hint: &'static str,
+    /// What a browser's chooser is asked for again: the destination, the phone, the
+    /// port.
+    noun: &'static str,
+    /// The button that goes ahead.
+    act: &'static str,
+}
+
+/// The write gate's words, which follow the device it overwrites.
+///
+/// A board's coordinate is an address on the bus, a disk's is a node the kernel gave
+/// it, and a vendor flash's is the port its loader answers on. Asking for "the
+/// address on the bus" of `/dev/sdb` would describe something a person is not
+/// looking at.
+fn write_words(app: &App) -> ActWords {
+    let (typed, hint, act) = match app.session.target.device {
+        Some(Chosen::Block(_)) => (
+            "the destination disk's node",
+            "/dev/...",
+            "Overwrite the disk",
+        ),
+        Some(Chosen::Ecnt(_)) => (
+            "the destination's medium and port",
+            "ecnt@...",
+            "Overwrite the vendor flash",
+        ),
+        _ => (
+            "the destination's address on the bus",
+            "bus:address",
+            "Overwrite the board",
+        ),
+    };
+    ActWords {
+        gate: Gate::Write,
+        typed,
+        hint,
+        noun: "destination",
+        act,
+    }
+}
+
+/// How wide a gate's field is: a disk's node and a port's path fit, and a board's
+/// coordinate is not lost in it.
+const GATE_FIELD_WIDTH: f32 = 220.0;
+
+/// Draw the act a gate asks for, and say whether the browser's chooser was asked
+/// for again.
+///
+/// Every gate asks in one of two ways. Natively a person types the destination: the
+/// string is short, and different for every device, so reflex cannot learn it and a
+/// clone with its two ends swapped asks for another one. In a tab a device is an
+/// object a chooser handed back and not a place, so the act is to pick it a second
+/// time.
+fn confirm_act(
+    ui: &mut egui::Ui,
+    confirmation: &mut Confirmation,
+    words: &ActWords,
+    missed: bool,
+) -> bool {
+    let noun = words.noun;
+    match confirmation {
+        Confirmation::Typed { expected, typed } => {
+            // The sentence is the field's name as well as its instruction: wired with
+            // `labelled_by`, so the coordinate to type is what a screen reader
+            // announces on reaching the box rather than "text input".
+            let asked = ui.label(format!("To confirm, type {}: {expected}", words.typed));
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(typed)
+                        .hint_text(words.hint)
+                        .desired_width(GATE_FIELD_WIDTH),
+                )
+                .labelled_by(asked.id);
+            place_gate_focus(ui, words.gate, &field);
+            false
+        }
+        Confirmation::Repicked { done } => {
+            ui.label(format!(
+                "To confirm, pick the {noun} again from the browser's chooser."
+            ));
+            if *done {
+                ui.colored_label(
+                    ui.visuals().hyperlink_color,
+                    format!("Picked, and it is this {noun}."),
+                );
+                return false;
+            }
+            let again = ui.button(format!("Pick the {noun} again...")).clicked();
+            // A chooser that came back with something else has to say so. Redrawing
+            // the same button would look like a click that did not register.
+            if missed {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    format!(
+                        "That is not the {noun} this plan is for. Pick the same one again, or \
+                         cancel and plan for the one you want."
+                    ),
+                );
+            }
+            again
+        }
+    }
+}
+
+/// Which of a gate's two buttons was pressed.
+enum GateAnswer {
+    Cancel,
+    Go,
+}
+
+/// A gate's two buttons: the way out, and the act.
+///
+/// `note` grows the act's accessible name where its own words leave out what it
+/// acts on. `why_not` reaches a screen reader as well as a hover.
+fn gate_buttons(
+    ui: &mut egui::Ui,
+    act: &str,
+    note: Option<&str>,
+    can_confirm: bool,
+    why_not: String,
+) -> Option<GateAnswer> {
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         if ui.button("Cancel").clicked() {
-            app.session.dismiss_plan();
-            return;
+            return Some(GateAnswer::Cancel);
         }
-
-        let confirm = ui
-            .add_enabled(
-                can_confirm,
-                egui::Button::new(egui::RichText::new("Overwrite the board").strong()),
-            )
-            // **The reason follows the device and the build**, because `what` is
-            // already in hand and the hard-coded board wording is false twice
-            // over: a disk has no address on a bus, and on the web the act is a
-            // re-pick with nothing to type at all. `explain_disabled` is one of
-            // the two seams that reaches a screen reader, so on a disk that
-            // sentence was the *only* thing an assistive technology was told
-            // about the control -- and it was about a bus.
-            .explain_disabled(disabled_confirm_reason(app, what));
-
-        if confirm.clicked() {
-            app.confirm(now);
+        let mut go = ui.add_enabled(
+            can_confirm,
+            egui::Button::new(egui::RichText::new(act).strong()),
+        );
+        if let Some(note) = note {
+            go = go.named(format!("{act}: {note}"));
         }
-    });
+        go.explain_disabled(why_not)
+            .clicked()
+            .then_some(GateAnswer::Go)
+    })
+    .inner
 }
 
 /// Why the confirm button is disabled, in the words of the act this build asks
@@ -7534,7 +7715,7 @@ fn confirmation(app: &mut App, ui: &mut egui::Ui, now: f64) {
 /// board's place on the bus, or types a disk's node path. In a browser, where a
 /// device is an object and not a place, a person picks the destination from the
 /// chooser a second time.
-fn disabled_confirm_reason(app: &App, what: &str) -> String {
+fn disabled_confirm_reason(app: &App, words: &ActWords) -> String {
     if app.is_picking() {
         return "Answer the open file dialog first. The write starts with the copy it has, so it \
                 waits until you have chosen where the copy goes, or closed the dialog."
@@ -7550,6 +7731,7 @@ fn disabled_confirm_reason(app: &App, what: &str) -> String {
                 click can open the chooser, so the page cannot pick for you."
             .to_string();
     }
+    let what = words.typed;
     format!(
         "Type {what}. It is different for every device, so a clone with its source and \
          destination swapped asks for a different string. This catches that mistake."
@@ -7572,8 +7754,6 @@ fn origin_words(origin: Origin) -> &'static str {
 /// and where. It also states what sets it apart from every other write in
 /// pyrographer: **the write is not read back**.
 fn recovery_plan_screen(app: &mut App, ui: &mut egui::Ui) {
-    let now = app.now();
-
     // Copied out, so the confirmation below can take the session mutably.
     let Some((plan, port)) = app
         .session
@@ -7653,14 +7833,15 @@ fn recovery_plan_screen(app: &mut App, ui: &mut egui::Ui) {
 
         ui.add_space(8.0);
         ui.separator();
-        recovery_confirmation(app, ui, now);
+        recovery_confirmation(app, ui);
     });
 }
 
-/// An Android plan, waiting for a person to agree to it: the unlock gate.
+/// An Android plan, waiting for a person to agree to it: an unlock, a sideload or a
+/// flash.
 ///
-/// It takes the whole window, as the write gate does, because an unlock erases the
-/// phone. The device, the exact command, and the lock state the phone reports now
+/// It takes the whole window, as the write gate does, because each of them
+/// overwrites the phone and an unlock erases it. The device, the exact command, and the lock state the phone reports now
 /// come first, then the warning, then the act: the phone's coordinate typed back,
 /// or the phone picked again in a tab.
 fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
@@ -7854,50 +8035,40 @@ fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
 
 /// The act that turns an Android plan into the act itself.
 fn android_confirmation(app: &mut App, ui: &mut egui::Ui) {
-    #[allow(unused_mut, unused_assignments)]
-    let mut repick = false;
-
+    // As at the write gate: a refused plan is explained, and offers a way out
+    // rather than an act that nothing on the screen could enable.
+    if let Some(why) = app
+        .session
+        .android_pending
+        .as_ref()
+        .and_then(|pending| pending.refused.clone())
     {
-        let Some(pending) = app.session.android_pending.as_mut() else {
-            return;
-        };
-        if let Some(refused) = &pending.refused {
-            guard(ui, format!("This is refused: {refused}."));
-        } else {
-            match &mut pending.confirmation {
-                Confirmation::Typed { expected, typed } => {
-                    let asked = ui.label(format!("To confirm, type the device: {expected}"));
-                    let field = ui
-                        .add(
-                            egui::TextEdit::singleline(typed)
-                                .hint_text("003:12")
-                                .desired_width(SHORT_WIDTH),
-                        )
-                        .labelled_by(asked.id);
-                    place_gate_focus(ui, Gate::Android, &field);
-                }
-                Confirmation::Repicked { done } => {
-                    ui.label("To confirm, pick the phone again from the browser's chooser.");
-                    if *done {
-                        ui.colored_label(
-                            ui.visuals().hyperlink_color,
-                            "Picked, and it is this phone.",
-                        );
-                    } else {
-                        repick = ui.button("Pick the phone again...").clicked();
-                        if app.repick_missed() {
-                            ui.colored_label(
-                                ui.visuals().warn_fg_color,
-                                "That is not the phone this plan is for. Pick the same one \
-                                 again, or cancel and plan for the one you want.",
-                            );
-                        }
-                    }
-                }
-            }
+        guard(ui, format!("This is refused: {why}."));
+        ui.add_space(8.0);
+        if ui.button("Close").clicked() {
+            app.session.android_pending = None;
         }
+        return;
     }
 
+    let (act, note) = match app.session.android_pending.as_ref().map(|p| &p.plan) {
+        Some(AndroidPlan::Sideload(_)) => ("Sideload", "send the update package"),
+        Some(AndroidPlan::Flash(_)) => ("Flash", "write the partition"),
+        _ => ("Unlock", "erase the phone and unlock its bootloader"),
+    };
+    let words = ActWords {
+        gate: Gate::Android,
+        typed: "the device",
+        hint: "bus:address",
+        noun: "phone",
+        act,
+    };
+    let missed = app.repick_missed();
+    let repick = app
+        .session
+        .android_pending
+        .as_mut()
+        .is_some_and(|pending| confirm_act(ui, &mut pending.confirmation, &words, missed));
     #[cfg(target_arch = "wasm32")]
     if repick {
         app.repick();
@@ -7909,33 +8080,15 @@ fn android_confirmation(app: &mut App, ui: &mut egui::Ui) {
         .android_pending
         .as_ref()
         .is_some_and(|pending| pending.can_confirm());
-
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if ui.button("Cancel").clicked() {
-            app.session.android_pending = None;
-            return;
-        }
-        let (act, named) = match app.session.android_pending.as_ref().map(|p| &p.plan) {
-            Some(AndroidPlan::Sideload(_)) => ("Sideload", "Send the update package"),
-            Some(AndroidPlan::Flash(_)) => ("Flash", "Write the partition"),
-            _ => ("Unlock", "Unlock the bootloader"),
-        };
-        if ui
-            .add_enabled(
-                can_confirm,
-                egui::Button::new(egui::RichText::new(act).strong()),
-            )
-            .named(named)
-            .explain_disabled(
-                "Confirm the device to continue. Type its coordinate here, or in a browser, pick \
-                 it again from the chooser.",
-            )
-            .clicked()
-        {
-            app.confirm_android();
-        }
-    });
+    let why_not =
+        "Confirm the device to continue. Type its coordinate here, or in a browser, pick \
+                   it again from the chooser."
+            .to_string();
+    match gate_buttons(ui, act, Some(note), can_confirm, why_not) {
+        Some(GateAnswer::Cancel) => app.session.android_pending = None,
+        Some(GateAnswer::Go) => app.confirm_android(),
+        None => {}
+    }
 }
 
 /// The act that turns a recovery plan into a recovery.
@@ -7946,61 +8099,21 @@ fn android_confirmation(app: &mut App, ui: &mut egui::Ui) {
 /// is written to. The USB gate has a person type a board's address on the bus in
 /// the same way. In a tab, the act is a re-pick of the port. The USB gate re-picks
 /// a board for the same reason: there is no path to transcribe.
-fn recovery_confirmation(app: &mut App, ui: &mut egui::Ui, now: f64) {
-    #[allow(unused_mut, unused_assignments)]
-    let mut repick = false;
-
-    // The act itself, edited in place. Scoped, so the session is free again by the
-    // time the buttons below need it.
-    {
-        let Some(pending) = app.session.recovery.pending.as_mut() else {
-            return;
-        };
-        match &mut pending.confirmation {
-            Confirmation::Typed { expected, typed } => {
-                let asked = ui.label(format!("To confirm, type the serial port: {expected}"));
-                // **A format placeholder, not the answer**, exactly as the USB
-                // gate's is. The port to type is named in the label above and on
-                // the plan's own port row; ghost text that spelled it out inside
-                // the box would make the act pure transcription -- and this is the
-                // one write in pyrographer that is *not read back*, which makes it
-                // the last place to weaken it.
-                let field = ui
-                    .add(
-                        egui::TextEdit::singleline(typed)
-                            .hint_text("/dev/ttyUSB0")
-                            .desired_width(220.0),
-                    )
-                    .labelled_by(asked.id);
-                place_gate_focus(ui, Gate::Recovery, &field);
-            }
-            // In a tab a port is an object a chooser handed back, not a place, so
-            // there is nothing short and stable to transcribe. The act is to open
-            // the chooser again and pick the same port out of it a second time.
-            Confirmation::Repicked { done } => {
-                ui.label("To confirm, pick the port again from the browser's chooser.");
-                if *done {
-                    ui.colored_label(ui.visuals().hyperlink_color, "Picked, and it is this port.");
-                } else {
-                    repick = ui.button("Pick the port again...").clicked();
-                    // The refusal is correct and it used to be silent: a chooser
-                    // that came back with a different port redrew the same button
-                    // with no change of any kind, so a wrong pick and a click that
-                    // did not register looked identical -- on the control that is
-                    // the entire web gate. The native gate needs no counterpart:
-                    // the typed string is visibly wrong.
-                    if app.repick_missed() {
-                        ui.colored_label(
-                            ui.visuals().warn_fg_color,
-                            "That is not the port this plan is for. Pick the same one again, or \
-                             cancel and plan for the one you want.",
-                        );
-                    }
-                }
-            }
-        }
-    }
-
+fn recovery_confirmation(app: &mut App, ui: &mut egui::Ui) {
+    let words = ActWords {
+        gate: Gate::Recovery,
+        typed: "the serial port",
+        hint: "/dev/...",
+        noun: "port",
+        act: "Recover the board",
+    };
+    let missed = app.repick_missed();
+    let repick = app
+        .session
+        .recovery
+        .pending
+        .as_mut()
+        .is_some_and(|pending| confirm_act(ui, &mut pending.confirmation, &words, missed));
     #[cfg(target_arch = "wasm32")]
     if repick {
         app.repick_port();
@@ -8013,28 +8126,14 @@ fn recovery_confirmation(app: &mut App, ui: &mut egui::Ui, now: f64) {
         .pending
         .as_ref()
         .is_some_and(|pending| pending.can_confirm());
-
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        if ui.button("Cancel").clicked() {
-            app.session.dismiss_recovery_plan();
-            return;
-        }
-
-        let confirm = ui
-            .add_enabled(
-                can_confirm,
-                egui::Button::new(egui::RichText::new("Recover the board").strong()),
-            )
-            .explain_disabled(
-                "Confirm the serial port to continue. It is the destination the recovery is \
-                 written to. Type it here, or in a browser, pick it again from the chooser.",
-            );
-
-        if confirm.clicked() {
-            app.recover(now);
-        }
-    });
+    let why_not = "Confirm the serial port to continue. It is the destination the recovery is \
+                   written to. Type it here, or in a browser, pick it again from the chooser."
+        .to_string();
+    match gate_buttons(ui, words.act, None, can_confirm, why_not) {
+        Some(GateAnswer::Cancel) => app.session.dismiss_recovery_plan(),
+        Some(GateAnswer::Go) => app.recover(),
+        None => {}
+    }
 }
 
 /// The partition table, as a person acts on it: a name, a place, a length.
@@ -8126,7 +8225,7 @@ fn partitions(
                             ui.weak(human_bytes(partition.sectors.saturating_mul(size)));
                         }
                         None => {
-                            ui.weak("").explain(
+                            ui.weak("size unknown").explain(
                                 "The byte size depends on the sector size, which has not been \
                                  read from this device yet. Run Flash info.",
                             );
@@ -8308,6 +8407,13 @@ mod tests {
         let mut output = ctx.run_ui(input, |ui| f(ui));
         output.textures_delta.clear();
 
+        let faults = NAME_FAULTS.with(|faults| std::mem::take(&mut *faults.borrow_mut()));
+        assert!(
+            faults.is_empty(),
+            "an accessible name must contain its visible label: {}",
+            faults.join(", ")
+        );
+
         Tree(
             output
                 .platform_output
@@ -8352,6 +8458,7 @@ mod tests {
                             | Role::RadioButton
                             | Role::Slider
                             | Role::SpinButton
+                            | Role::Tab
                             | Role::TextInput
                     )
                 })
@@ -8482,11 +8589,15 @@ mod tests {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
-                egui::vec2(1200.0, 2000.0),
+                egui::vec2(1200.0, 20_000.0),
             )),
             ..Default::default()
         };
 
+        // The page is taller than any form on it can be, because egui draws no text
+        // it clips. A test that says a word is absent would pass on one pushed off
+        // the end.
+        //
         // Twice: egui sizes some things against what the last frame measured, and
         // a first frame lays out before it knows how big anything is.
         //
@@ -8576,6 +8687,7 @@ mod tests {
         let words = drawn_report(&Report::Dumped {
             bytes: 1 << 20,
             name: "backup.img".to_string(),
+            sha256: [0; 32],
             fill,
         });
 
@@ -9415,15 +9527,21 @@ mod tests {
 
         let words = words(&mut app);
         assert!(words.contains("This overwrites flash"), "{words}");
-        assert!(words.contains("copied"), "the source row is drawn: {words}");
+        // Which board is beside which word, and not only that both are somewhere: a
+        // screen with the two rows swapped holds all the same words.
+        let row = |label: &str| {
+            let rest = words
+                .split_once(&format!("\n{label}\n"))
+                .unwrap_or_else(|| panic!("a row for {label}: {words}"))
+                .1;
+            rest.lines().next().unwrap_or_default().to_string()
+        };
+        assert!(row("copied").contains("003:12"), "{}", row("copied"));
+        assert!(row("copied").contains("read only"));
         assert!(
-            words.contains("overwritten"),
-            "and the destination row: {words}"
-        );
-        assert!(words.contains("003:12"), "the board being copied: {words}");
-        assert!(
-            words.contains("003:14"),
-            "the board being overwritten: {words}"
+            row("overwritten").contains("003:14"),
+            "{}",
+            row("overwritten")
         );
         assert!(
             words.contains("type the destination's address on the bus: 003:14"),
@@ -10038,7 +10156,7 @@ mod tests {
                 persistent: false,
             },
             line: crate::state::ConsoleLine {
-                port: "/dev/ttyUSB0".to_string(),
+                port: "/dev/ttyACM7".to_string(),
                 baud: 115_200,
                 prompt: "=> ".to_string(),
                 reads: 30,
@@ -10049,7 +10167,7 @@ mod tests {
 
         let words = words_on(&mut app, Tab::Serial);
         assert!(
-            words.contains("/dev/ttyUSB0"),
+            words.contains("/dev/ttyACM7"),
             "the line it would run over is named: {words}"
         );
         assert!(
@@ -10221,7 +10339,7 @@ mod tests {
         app.console.port = "/dev/pyrographer-no-such-port".to_string();
         app.console.interrupt_keys = "ctrl-c,1".to_string();
 
-        app.start_gadget(Gadget::Ums, 0.0);
+        app.start_gadget(Gadget::Ums);
         assert!(
             !app.is_console_busy(),
             "nothing is opened for keys that do not read"
@@ -10259,7 +10377,7 @@ mod tests {
         app.console.port = "/dev/pyrographer-no-such-port".to_string();
         app.console.expect = "boot ok".to_string();
 
-        app.watch_console(0.0);
+        app.watch_console();
         assert!(
             app.is_console_busy(),
             "the port is being opened, so the flow is busy before any job exists"
@@ -10316,7 +10434,7 @@ mod tests {
             *typed = expected.clone();
         }
 
-        app.recover(0.0);
+        app.recover();
         assert!(
             app.session.recovery.pending.is_none(),
             "the plan is spent at the confirmation, not at the open"
@@ -10365,7 +10483,7 @@ mod tests {
 
         // Edited after the plan was agreed to, and before it runs.
         app.recover.port = "/dev/pyrographer-not-agreed".to_string();
-        app.recover(0.0);
+        app.recover();
 
         for _ in 0..200 {
             app.collect_for_test(0.0);
@@ -10510,7 +10628,7 @@ mod tests {
 
         let words = drawn(|ui| verbs_panel(&mut app, ui));
         assert!(
-            words.contains("A clone is refused. The board chosen to clone from"),
+            words.contains("A clone is refused. The device to copy cannot be cloned:"),
             "{words}"
         );
     }
@@ -10849,15 +10967,16 @@ mod tests {
     #[test]
     fn the_disk_section_is_closed_until_it_is_opened() {
         let mut app = an_app();
+        app.session.disks.asked = true;
+        app.session.disks.listed = vec![a_disk("/dev/sdz", 32 << 30)];
         let shut = words(&mut app);
         assert!(shut.contains("Disks"), "the section is there: {shut}");
         assert!(
-            !shut.contains("acted on only when it is named"),
-            "and shut, so no disk is drawn: {shut}"
+            !shut.contains("/dev/sdz"),
+            "and shut, so a disk already listed is not drawn: {shut}"
         );
 
         app.session.disks.show = true;
-        app.session.disks.asked = true;
         app.session.disks.listed = vec![
             a_disk("/dev/sdb", 32 << 30),
             BlockDevice {
@@ -10962,6 +11081,29 @@ mod tests {
             matches!(app.gate_soc(), Ok(None)),
             "not even one that parses"
         );
+
+        // And on the verb surface itself: no field to type one into, the vendor
+        // verbs off, and the reading verbs left.
+        let mut app = a_disk_verb_surface();
+        let words = words(&mut app);
+        assert!(!words.contains("\nSoC\n"), "{words}");
+        assert!(words.contains("no SoC is asked for"), "{words}");
+        let tree = tree(|ui| draw(&mut app, ui));
+        for verb in ["Chip version", "Capability", "Storage medium"] {
+            let node = tree
+                .controls()
+                .into_iter()
+                .find(|node| tree.announced(node).as_deref() == Some(verb))
+                .unwrap_or_else(|| panic!("{verb} is drawn"));
+            assert!(node.is_disabled(), "{verb}");
+        }
+
+        // A board gets the field.
+        let mut app = an_app();
+        app.session.select_target(a_device(12), a_device(12));
+        app.session.target.connection = state::Connection::Desynchronized;
+        let words = self::words(&mut app);
+        assert!(words.contains("\nSoC\n"), "{words}");
     }
 
     /// A device with no medium is named on one line, not given a row.
@@ -12088,6 +12230,90 @@ mod tests {
             .collect()
     }
 
+    /// No tab can be left through while a plan is waiting: the bar is not drawn over
+    /// any gate, and each gate puts the keyboard in its own field.
+    #[test]
+    fn a_gate_draws_no_tab_bar_and_takes_the_keyboard() {
+        use egui::accesskit::Role;
+        let tabs = |app: &mut App| {
+            let tree = tree(|ui| draw(app, ui));
+            tree.controls()
+                .iter()
+                .filter(|node| node.role() == Role::Tab)
+                .count()
+        };
+        let mut app = an_app();
+        assert_eq!(
+            tabs(&mut app),
+            Tab::ALL.len(),
+            "the main screen has the bar"
+        );
+
+        let typed = || Confirmation::Typed {
+            expected: "003:12".to_string(),
+            typed: String::new(),
+        };
+        /// Puts one gate's plan on the screen.
+        type Raise = Box<dyn Fn(&mut App)>;
+        let gates: [(&str, Raise); 2] = [
+            (
+                "the write gate",
+                Box::new(move |app| {
+                    app.session.pending = Some(Pending {
+                        plan: Plan::Write(a_plan()),
+                        confirmation: typed(),
+                        refused: None,
+                    });
+                }),
+            ),
+            (
+                "the Android gate",
+                Box::new(move |app| {
+                    app.session.android_pending = Some(state::AndroidPending {
+                        plan: AndroidPlan::Unlock(pyrographer_core::fastboot::UnlockPlan {
+                            via: UnlockVia::Oem,
+                            variables: Variables::from_lines(["product: dumpling"]),
+                        }),
+                        device: a_device(12),
+                        handle: a_device(12),
+                        confirmation: typed(),
+                        refused: None,
+                    });
+                }),
+            ),
+        ];
+        for (what, raise) in gates {
+            let mut app = an_app();
+            app.session.select_target(a_device(12), a_device(12));
+            raise(&mut app);
+            assert_eq!(tabs(&mut app), 0, "{what} draws no tab");
+            // Its field has the focus, so the first Tab leaves it for the next stop.
+            let stops = tab_order(move |ui| draw(&mut app, ui), 4);
+            assert!(
+                stops.iter().any(|stop| stop == "Cancel"),
+                "{what} can be left from the keyboard: {stops:?}"
+            );
+        }
+    }
+
+    /// Aiming by number takes a number somebody typed. The field starts empty, and
+    /// an empty or a worded one aims at nothing.
+    #[test]
+    fn aiming_by_lba_takes_a_typed_number() {
+        let mut app = an_app();
+        app.form.by_name = false;
+        assert_eq!(app.aim(), None, "nothing is typed");
+        app.form.lba = "sixty".to_string();
+        assert_eq!(app.aim(), None);
+        app.form.lba = " 64 ".to_string();
+        assert_eq!(app.aim(), Some(Aim::Lba(64)));
+        assert_eq!(dump_range(&app), None, "a dump needs a count as well");
+        app.form.sectors = "0".to_string();
+        assert_eq!(dump_range(&app), None);
+        app.form.sectors = "8".to_string();
+        assert_eq!(dump_range(&app), Some((64, 8)));
+    }
+
     /// Every label fits the column it is drawn in.
     ///
     /// `Column::cell` asserts the fit in a debug build, which is how tests run, so
@@ -12340,10 +12566,9 @@ mod tests {
     ///
     /// The choice follows from measurement. egui paints a selected button in
     /// `selection.bg_fill`. Against this palette's canvas, that fill measures
-    /// 2.11:1 in dark and 1.61:1 in light, under the 3:1 a sole non-text indicator
-    /// needs. The light theme's selected text measures 2.84:1, under 4.5:1. The
-    /// resting control boundary measured the same way: fills in this palette are
-    /// too faint to carry an indicator.
+    /// 1.90:1 in dark and 1.53:1 in light, under the 3:1 a sole non-text indicator
+    /// needs. The resting control boundary measured the same way: fills in this
+    /// palette are too faint to carry an indicator.
     ///
     /// A rule is therefore drawn under the current tab. This test asserts that the
     /// rule is there and moves with the tab. A color test would pass on a palette
@@ -12743,7 +12968,7 @@ mod tests {
             "the cancel is reachable from the tab the job is not on: {words}"
         );
         assert!(
-            words.contains(Tab::Serial.name()),
+            words.contains(&format!("({})", Tab::Serial.name())),
             "and the strip says which side to look at for the detail: {words}"
         );
 
@@ -12985,7 +13210,10 @@ mod tests {
         let unlock = gate
             .controls()
             .into_iter()
-            .find(|node| gate.announced(node).as_deref() == Some("Unlock the bootloader"))
+            .find(|node| {
+                gate.announced(node).as_deref()
+                    == Some("Unlock: erase the phone and unlock its bootloader")
+            })
             .expect("the gate has its Unlock");
         assert!(unlock.is_disabled(), "nothing is typed, so Unlock is off");
     }
@@ -13015,7 +13243,10 @@ mod tests {
             .iter()
             .filter_map(|node| panel.announced(node))
             .collect();
-        for wanted in ["Choose an update package", "Plan the sideload"] {
+        for wanted in [
+            "Choose... an update package",
+            "Plan sideload... of the chosen package",
+        ] {
             assert!(
                 names.iter().any(|name| name == wanted),
                 "{wanted} is offered: {names:?}"
@@ -13052,7 +13283,8 @@ mod tests {
         assert!(
             gate.controls()
                 .iter()
-                .any(|node| gate.announced(node).as_deref() == Some("Send the update package")),
+                .any(|node| gate.announced(node).as_deref()
+                    == Some("Sideload: send the update package")),
             "the gate's act is named for what it does"
         );
     }
@@ -13125,7 +13357,7 @@ mod tests {
         assert!(
             gate.controls()
                 .iter()
-                .any(|node| gate.announced(node).as_deref() == Some("Write the partition"))
+                .any(|node| gate.announced(node).as_deref() == Some("Flash: write the partition"))
         );
     }
 
@@ -13173,6 +13405,16 @@ mod tests {
         let words = words_on(&mut app, Tab::Flash);
         assert!(words.contains("Vendor flash"), "{words}");
         assert!(words.contains("ecnt@/dev/ttyUSB0"), "{words}");
+
+        // Opened, its verb surface names the medium as what guards a write, and has
+        // no SoC to ask for.
+        app.session.target.connection = state::Connection::Desynchronized;
+        let words = words_on(&mut app, Tab::Flash);
+        assert!(
+            words.contains("The medium: the part the banner names"),
+            "{words}"
+        );
+        assert!(!words.contains("\nSoC\n"), "{words}");
     }
 
     /// A vendor flash's plan names the medium where a loader's answer would be, and

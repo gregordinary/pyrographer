@@ -81,8 +81,11 @@
         } catch (error) {
           if (loading) {
             loading.textContent =
-              "pyrographer could not start in this browser. The web flasher needs WebUSB, " +
-              "which today is Chromium-only and requires a secure context (HTTPS or localhost). " +
+              "pyrographer could not start. " +
+              (navigator.usb
+                ? ""
+                : "This browser has no WebUSB, which the web flasher needs. It is in Chromium " +
+                  "browsers alone, on a secure page (HTTPS or localhost). ") +
               "Details: " + (error && error.message ? error.message : error);
           }
           throw error;

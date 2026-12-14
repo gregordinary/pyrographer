@@ -35,6 +35,18 @@ already running continues behind the plan, and its *Cancel* is the only control 
 second plan is waiting behind the one on screen, the screen says so. Canceling the first plan
 then does not move you into the second without notice.
 
+### Closing the window
+
+A job ends when the window closes, wherever it stands. If you close the window while a board, a
+phone or a recovery is being worked on, the window stays and asks first:
+
+- *Stop the work, then close* stops the job at its next safe point, and closes the window after it.
+- *Keep the window open* lets the job go on.
+- *Close now* ends the job where it stands. A write stopped this way leaves its part of the flash
+  unfinished.
+
+In a browser, the browser asks its own question instead.
+
 ### Sections that open and close
 
 A name drawn in the accent color, with a triangle before it, opens and closes the section under
@@ -172,6 +184,9 @@ loader first. Select the board, and the panel under it offers *Upload loader...*
 same upload as the CLI's `db`. It asks for the loader file, rkbin's `*_loader.bin` for the SoC
 or a board vendor's `MiniLoaderAll.bin`. It parses the file as soon as you pick it. A file that
 is not an RKBOOT loader is refused at the dialog, before any device is opened.
+
+The *SoC* field above the button checks the file. A container names the SoC it was built for, and
+an upload is refused when the two differ. With the field empty, the upload is not checked.
 
 The upload runs as a job, with a progress bar and a *Cancel* that stops it at the next chunk.
 
@@ -369,6 +384,11 @@ to fit. With a raw LBA, an image can run past the end of `uboot` and into `trust
 has to fit in memory, so a 58 GiB eMMC dumps in a megabyte of RAM. The progress bar shows bytes and
 a rate. *Cancel* stops at the next window boundary, never partway through a command, so the board is
 not left in the middle of a transfer. The file keeps what was already written.
+
+On the desktop, the bytes go to the file's name ending `.partial`, which is renamed once the whole
+range is in it. A dump that stops leaves the file you named as it was. A `.partial` file that is
+already there is refused, because it can hold the only copy of what an earlier dump read. The
+report shows the SHA-256 of the bytes.
 
 ## Writing
 

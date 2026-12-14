@@ -118,12 +118,37 @@ impl Write for Shared {
     }
 }
 
-/// One 1 MiB window, as a device answers it: sixty-four reads of thirty-two
-/// sectors, which is the most one rockusb command moves.
+/// A dump of one 1 MiB window, as a device answers it: its size, which bounds the
+/// range, and then sixty-four reads of thirty-two sectors, which is the most one
+/// rockusb command moves.
 fn one_window(fill: u8) -> Vec<Step> {
-    (0..64u32)
-        .flat_map(|i| scripted_read(i + 1, u64::from(i) * 32, vec![fill; 32 * 512]))
-        .collect()
+    let mut steps = scripted_info(1); // tags 1 and 2
+    steps.extend(
+        (0..64u32).flat_map(|i| scripted_read(i + 3, u64::from(i) * 32, vec![fill; 32 * 512])),
+    );
+    steps
+}
+
+/// A dump that runs past the device's end is refused from the size the device
+/// gives, and nothing is read: the script holds the size and no read after it.
+#[test]
+fn a_dump_past_the_end_reads_nothing() {
+    let mut session = a_session(scripted_info(1));
+    let (sink, landed) = a_sink();
+    run(
+        &mut session,
+        Task::Dump {
+            lba: FLASH_SECTORS - 1,
+            sectors: 2,
+            sink,
+            name: "dump.img".to_string(),
+        },
+    );
+    let Some(Err(Error::InvalidRequest(why))) = &session.last else {
+        panic!("{:?}", session.last.as_ref().map(|last| last.is_ok()));
+    };
+    assert!(why.contains("past the end"), "{why}");
+    assert!(landed.lock().unwrap().is_empty(), "no byte was written");
 }
 
 /// A job borrows the agent, and the connection reports *busy* while it has it.
@@ -351,12 +376,9 @@ fn a_job_whose_thread_panics_lands_the_connection_instead_of_wedging_it() {
         .expect("the board is idle");
     assert!(session.target.connection.is_busy(), "the job has the agent");
 
-    // The default panic hook would print a backtrace; quiet it for the one panic
-    // this test provokes on purpose, then put it back.
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    // Its message lands in this test's output. The panic hook is the whole
+    // process's, and quieting it here would quiet a failure in any test beside it.
     let died = std::thread::spawn(move || pollster::block_on(work.run())).join();
-    std::panic::set_hook(hook);
     assert!(
         died.is_err(),
         "the job thread panicked, as the sink made it"
@@ -1111,16 +1133,13 @@ fn a_clone_plan_borrows_both_boards_and_hands_both_back() {
     );
 }
 
-/// A clone cannot start while the board it would copy is busy.
-///
-/// The destination it briefly took is handed straight back, not left `Busy` with no
-/// job to return it.
+/// A clone cannot start while the board it would copy is busy, and takes neither
+/// board. The destination would otherwise be left `Busy` with no job to return it.
 #[test]
-fn a_clone_whose_source_is_busy_gives_the_target_back() {
+fn a_clone_whose_source_is_busy_takes_neither_board() {
     let mut session = a_session(vec![]);
     session.select_source(a_device("003", 14), a_device("003", 14));
-    // The source is held by something else -- a job would hold both, but this pins
-    // the give-back path in isolation.
+    // The source is held by something else.
     session.source.connection = Connection::Busy;
 
     assert!(
@@ -1131,9 +1150,98 @@ fn a_clone_whose_source_is_busy_gives_the_target_back() {
     );
     assert!(
         session.target.connection.is_idle(),
-        "so the target it briefly took is handed straight back, not stranded Busy"
+        "so the target is left as it was, not stranded Busy"
     );
     assert!(session.job.is_none(), "and no job was left half-started");
+}
+
+/// Every way of pointing a slot at a device is refused while its agent is out on a
+/// job, and leaves the slot as it was. A close is too.
+#[test]
+fn no_way_of_choosing_re_points_a_busy_slot() {
+    use pyrographer_core::block::BlockDevice;
+    let disk = || BlockDevice {
+        node: "/dev/sdb".to_string(),
+        name: "sdb".to_string(),
+        bytes: 1 << 30,
+        logical_block: 512,
+        physical_block: 512,
+        removable: true,
+        read_only: false,
+        bus: pyrographer_core::block::sysfs::Bus::Usb,
+        model: None,
+        serial: None,
+        mounts: Vec::new(),
+        carries_running_system: false,
+        system_disks_unknown: false,
+    };
+    let mut session = a_session(vec![]);
+    session.select_source(a_device("003", 14), a_device("003", 14));
+    session.target.connection = Connection::Busy;
+    session.source.connection = Connection::Busy;
+
+    assert!(!session.select_target(a_device("003", 20), a_device("003", 20)));
+    assert!(!session.select_source(a_device("003", 20), a_device("003", 20)));
+    assert!(!session.select_target_disk(disk()));
+    assert!(!session.select_source_disk(disk()));
+    assert!(!session.select_target_ecnt("/dev/ttyUSB0".to_string(), "/dev/ttyUSB0".to_string()));
+    session.target.close();
+
+    let held = |board: &Board<ScriptedTransport>| {
+        (
+            board.connection.is_busy(),
+            board.device.as_ref().map(coordinate),
+        )
+    };
+    assert_eq!(held(&session.target), (true, Some("003:12".to_string())));
+    assert_eq!(held(&session.source), (true, Some("003:14".to_string())));
+}
+
+/// A clone is confirmed against the board it overwrites. The string to type is the
+/// target's, so a clone with its two ends swapped asks for another one.
+#[test]
+fn a_clone_asks_for_the_board_it_overwrites() {
+    let mut session = a_session(vec![]);
+    session.select_source(a_device("003", 14), a_device("003", 14));
+    let Plan::Write(write) = a_plan_awaiting_a_coordinate(&a_device("003", 12)).plan else {
+        panic!("a write plan");
+    };
+    let pending = session
+        .awaiting(Plan::Clone(pyrographer_core::verbs::ClonePlan {
+            source: write.flash.clone(),
+            source_medium: MediumAnswer::NotAsked,
+            source_chip_version: CHIP_VERSION.to_vec(),
+            destination: write,
+        }))
+        .expect("the target is chosen");
+    let Confirmation::Typed { expected, .. } = &pending.confirmation else {
+        panic!("a typed confirmation");
+    };
+    assert_eq!(expected, "003:12", "the target, not the board being copied");
+}
+
+/// In a tab the act is a second pick. Until it is made nothing confirms, and once it
+/// is the plan does, and once only.
+#[test]
+fn a_re_pick_confirms_a_plan_in_a_tab() {
+    let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Repick);
+    session.select_target(a_device("003", 12), a_device("003", 12));
+    let Plan::Write(write) = a_plan_awaiting_a_coordinate(&a_device("003", 12)).plan else {
+        panic!("a write plan");
+    };
+    session.pending = session.awaiting(Plan::Write(write));
+    let pending = session.pending.as_mut().expect("a plan is waiting");
+    assert!(
+        matches!(pending.confirmation, Confirmation::Repicked { done: false }),
+        "there is nothing to type in a tab"
+    );
+    assert!(!pending.can_confirm());
+    assert!(session.confirm().is_none(), "and nothing is agreed to yet");
+
+    let pending = session.pending.as_mut().expect("the plan stayed");
+    pending.confirmation = Confirmation::Repicked { done: true };
+    assert!(session.confirm().is_some());
+    assert!(session.confirm().is_none(), "one pick buys one write");
 }
 
 /// Choosing a different board discards the plan, because the plan named the board
@@ -3620,7 +3728,7 @@ fn a_flash_plan_is_a_gate_confirmed_by_the_phones_coordinate() {
 /// for ten seconds, and not before the board has had a second to leave.
 #[test]
 fn a_loader_watch_asks_once_a_second_for_ten_seconds() {
-    let mut watch = LoaderWatch::start(5.0);
+    let mut watch = LoaderWatch::start(5.0, &[]);
     assert!(!watch.due(5.5), "the board is still on its way off the bus");
     assert!(watch.due(6.0));
     assert!(!watch.due(6.5), "once per interval");
@@ -3640,9 +3748,17 @@ fn a_loader_watch_asks_once_a_second_for_ten_seconds() {
 fn a_loader_watch_is_satisfied_by_a_listed_loader() {
     let mut maskrom = a_device("", 0);
     maskrom.mode = Mode::Maskrom;
-    assert!(!LoaderWatch::satisfied_by(std::slice::from_ref(&maskrom)));
-    assert!(!LoaderWatch::satisfied_by(&[]));
-    assert!(LoaderWatch::satisfied_by(&[maskrom, a_device("", 0)]));
+    let alone = LoaderWatch::start(0.0, std::slice::from_ref(&maskrom));
+    assert!(!alone.satisfied_by(std::slice::from_ref(&maskrom)));
+    assert!(!alone.satisfied_by(&[]));
+    assert!(alone.satisfied_by(&[maskrom.clone(), a_device("", 0)]));
+
+    // A second board was in loader mode all along, and does not end the watch for
+    // the one that was uploaded to.
+    let beside = [maskrom, a_device("", 0)];
+    let watch = LoaderWatch::start(0.0, &beside);
+    assert!(!watch.satisfied_by(&beside));
+    assert!(watch.satisfied_by(&[a_device("", 0), a_device("", 1)]));
 }
 
 /// The vendor flash opens through the window's own open, from a power-on, and its

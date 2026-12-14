@@ -384,7 +384,7 @@ mod native {
     use pyrographer_core::codec::rkboot::{self, LoaderImage};
     use pyrographer_core::codec::sha256::Sha256;
     use pyrographer_core::discovery::{DeviceInfo, Mode, Vendor};
-    use pyrographer_core::image::{BoxFuture, ImageWriter, SyncReader, SyncWriter};
+    use pyrographer_core::image::{BoxFuture, ImageWriter, SyncReader};
     use pyrographer_core::transport::{PortName, SerialTransport, UsbTransport};
     use pyrographer_core::uboot::{HeldCapture, Resume};
     use pyrographer_core::{Error, Result, verbs};
@@ -733,8 +733,12 @@ mod native {
 
     /// Ask where to put a dump, and open it.
     ///
-    /// The file is created here rather than at pick time, and a dialog somebody
-    /// closed creates nothing at all.
+    /// The dump lands as the CLI's does: under `<file>.partial`, renamed over
+    /// `<file>` once the whole range is in it. A dump that stops leaves `<file>` as
+    /// it was. The dialog has already asked about replacing a `<file>` that exists.
+    /// It has not asked about a `<file>.partial`, which holds what an earlier dump
+    /// read before it stopped, so that one is refused. A dialog somebody closed
+    /// creates nothing at all.
     pub async fn ask_for_sink(suggested: String) -> Result<Option<PickedSink>> {
         let Some(handle) = rfd::AsyncFileDialog::new()
             .set_file_name(suggested)
@@ -743,15 +747,37 @@ mod native {
         else {
             return Ok(None);
         };
-        let path = handle.path().to_path_buf();
+        open_dump(handle.path()).map(Some)
+    }
 
-        let file = File::create(&path)
-            .map_err(|e| Error::Io(format!("cannot create {}: {e}", path.display())))?;
+    /// Open the dump that lands at `path`. The half of [`ask_for_sink`] that needs
+    /// no dialog, so a test can reach it.
+    pub fn open_dump(path: &Path) -> Result<PickedSink> {
+        let partial = partial_of(path);
+        if partial.exists() {
+            return Err(Error::InvalidRequest(format!(
+                "{} holds a dump that did not finish, and can be the only copy of what it read. \
+                 Choose another name, or delete that file",
+                partial.display()
+            )));
+        }
+        land_at(path, partial)
+    }
 
-        Ok(Some(PickedSink {
-            name: name_of(&path),
-            writer: Box::new(SyncWriter::new(BufWriter::new(file))),
-        }))
+    /// A sink that lands at `path`, written to `partial` until it is whole.
+    fn land_at(path: &Path, partial: PathBuf) -> Result<PickedSink> {
+        let file = File::create(&partial)
+            .map_err(|e| Error::Io(format!("cannot create {}: {e}", partial.display())))?;
+        Ok(PickedSink {
+            name: name_of(path),
+            writer: Box::new(Landing {
+                file: Some(BufWriter::new(file)),
+                partial,
+                path: path.to_path_buf(),
+                untouched: true,
+                landed: false,
+            }),
+        })
     }
 
     /// Somewhere somebody picked to put a capture of RAM, opened and ready.
@@ -824,6 +850,7 @@ mod native {
                 partial,
                 path: path.to_path_buf(),
                 untouched: held.held == 0,
+                landed: false,
             }),
             held,
             hasher,
@@ -862,17 +889,7 @@ mod native {
                 )));
             }
         }
-        let file = File::create(&partial)
-            .map_err(|e| Error::Io(format!("cannot create {}: {e}", partial.display())))?;
-        Ok(PickedSink {
-            name: name_of(path),
-            writer: Box::new(Landing {
-                file: Some(BufWriter::new(file)),
-                partial,
-                path: path.to_path_buf(),
-                untouched: true,
-            }),
-        })
+        land_at(path, partial)
     }
 
     /// Where a capture is written until it is whole: `<file>.partial`.
@@ -882,8 +899,8 @@ mod native {
         PathBuf::from(name)
     }
 
-    /// Writes a capture or a backup to its `.partial` file, and renames it into
-    /// place when it is flushed.
+    /// Writes a dump, a capture or a backup to its `.partial` file, and renames it
+    /// into place when it is flushed.
     ///
     /// Each flushes once, after its last byte. One that stops before then drops
     /// this with the file under its `.partial` name, holding what was written.
@@ -899,6 +916,8 @@ mod native {
         /// Whether the `.partial` file is still empty: nothing held, nothing
         /// written.
         untouched: bool,
+        /// Whether the file took its own name.
+        landed: bool,
     }
 
     impl Drop for Landing {
@@ -926,13 +945,28 @@ mod native {
 
         fn flush(&mut self) -> BoxFuture<'_, Result<()>> {
             Box::pin(async move {
-                // A second flush finds the file already in place.
-                let Some(mut file) = self.file.take() else {
-                    return Ok(());
+                // A second flush finds the file in place, or the first one's
+                // failure, which a success here would hide.
+                let Some(file) = self.file.take() else {
+                    return if self.landed {
+                        Ok(())
+                    } else {
+                        Err(Error::Io(format!(
+                            "{} did not land: an earlier flush of {} failed",
+                            self.path.display(),
+                            self.partial.display()
+                        )))
+                    };
                 };
-                file.flush().map_err(|e| {
+                let cannot_write = |e: std::io::Error| {
                     Error::Io(format!("cannot write {}: {e}", self.partial.display()))
-                })?;
+                };
+                // On the disk before it takes the name. A backup is the copy a write
+                // is about to destroy the original of.
+                let file = file
+                    .into_inner()
+                    .map_err(|e| cannot_write(e.into_error()))?;
+                file.sync_all().map_err(cannot_write)?;
                 drop(file);
                 std::fs::rename(&self.partial, &self.path).map_err(|e| {
                     Error::Io(format!(
@@ -940,7 +974,9 @@ mod native {
                         self.partial.display(),
                         self.path.display()
                     ))
-                })
+                })?;
+                self.landed = true;
+                Ok(())
             })
         }
     }
@@ -1641,22 +1677,31 @@ mod web {
 
         let handle = match JsFuture::from(asked).await {
             Ok(handle) => handle,
-            // A dialog somebody closed rejects, exactly as the device chooser
-            // does, and it is a finding rather than a failure.
-            Err(_) => return Ok(None),
+            // A dialog somebody closed rejects with an `AbortError`, and is a finding
+            // rather than a failure. Anything else is the browser refusing to ask,
+            // and a person waiting for a file has to be told.
+            Err(error) if describe(&error).contains("AbortError") => return Ok(None),
+            Err(error) => {
+                return Err(Error::Io(format!(
+                    "the browser would not ask where to save: {}",
+                    describe(&error)
+                )));
+            }
         };
+        // What the person called it, which need not be what was suggested.
+        let name = handle.name();
 
         let stream: FileSystemWritableFileStream = JsFuture::from(handle.create_writable())
             .await
-            .map_err(|e| Error::Io(format!("cannot open {suggested}: {}", describe(&e))))?
+            .map_err(|e| Error::Io(format!("cannot open {name}: {}", describe(&e))))?
             .unchecked_into();
 
         let writer = stream
             .get_writer()
-            .map_err(|e| Error::Io(format!("cannot write to {suggested}: {}", describe(&e))))?;
+            .map_err(|e| Error::Io(format!("cannot write to {name}: {}", describe(&e))))?;
 
         Ok(Some(PickedSink {
-            name: suggested,
+            name,
             writer: Box::new(StreamWriter { writer }),
         }))
     }

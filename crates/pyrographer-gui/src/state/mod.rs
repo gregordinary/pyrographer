@@ -80,6 +80,8 @@ pub(crate) const RESCAN_SECONDS: f64 = 1.0;
 pub struct LoaderWatch {
     until: f64,
     next: f64,
+    /// How many Rockchip loaders were listed as the watch began.
+    before: usize,
 }
 
 impl LoaderWatch {
@@ -92,10 +94,14 @@ impl LoaderWatch {
 
     /// A watch that starts now. The first question is one interval away, because
     /// the board has only just started to leave the bus.
-    pub fn start(now: f64) -> Self {
+    ///
+    /// `listed` is what the browser listed then. A second board already in loader
+    /// mode is in it, and does not end the watch for the one that was bootstrapped.
+    pub fn start(now: f64, listed: &[DeviceInfo]) -> Self {
         Self {
             until: now + Self::SECONDS,
             next: now + Self::EVERY,
+            before: Self::loaders(listed),
         }
     }
 
@@ -122,13 +128,21 @@ impl LoaderWatch {
         self.next
     }
 
-    /// Whether a listing holds what the watch waits for: a Rockchip board in
-    /// loader mode.
-    pub fn satisfied_by(devices: &[DeviceInfo]) -> bool {
-        devices.iter().any(|device| {
-            device.vendor == pyrographer_core::discovery::Vendor::Rockchip
-                && device.mode == pyrographer_core::discovery::Mode::Loader
-        })
+    /// Whether a listing holds what the watch waits for: one more Rockchip board in
+    /// loader mode than when it began.
+    pub fn satisfied_by(&self, devices: &[DeviceInfo]) -> bool {
+        Self::loaders(devices) > self.before
+    }
+
+    /// How many Rockchip boards in loader mode a listing holds.
+    fn loaders(devices: &[DeviceInfo]) -> usize {
+        devices
+            .iter()
+            .filter(|device| {
+                device.vendor == pyrographer_core::discovery::Vendor::Rockchip
+                    && device.mode == pyrographer_core::discovery::Mode::Loader
+            })
+            .count()
     }
 }
 

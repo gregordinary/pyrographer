@@ -17,6 +17,7 @@ use pyrographer_core::fastboot::{
 use pyrographer_core::progress::{Cancel, Progress};
 use pyrographer_core::transport::Transport;
 
+use super::job::Gauge;
 use super::job::{EndOnDrop, Failable, Measured, Stoppable};
 use crate::platform::{BoxedReadAt, Handle, Shared, Wake, lock, share};
 
@@ -149,7 +150,7 @@ pub enum AndroidReport {
 /// What an Android action publishes, and the frame loop reads.
 struct AndroidPublished {
     /// The most recent progress event, for an action that moves bytes.
-    progress: Option<Progress>,
+    progress: Gauge,
     /// The `INFO` and `TEXT` lines the device sent, in order.
     messages: Vec<String>,
     /// Set exactly once, when the action ends, however it ends.
@@ -185,11 +186,11 @@ impl Stoppable for AndroidJob {
 
 impl Measured for AndroidJob {
     fn progress(&self) -> Option<Progress> {
-        lock(&self.shared).progress
+        lock(&self.shared).progress.event
     }
 
-    fn started_at(&self) -> f64 {
-        self.started_at
+    fn elapsed(&self, now: f64) -> f64 {
+        lock(&self.shared).progress.elapsed(now)
     }
 }
 
@@ -227,7 +228,7 @@ impl<T: Transport> AndroidWork<T> {
         wake: Wake,
     ) -> (Self, AndroidJob) {
         let shared = share(AndroidPublished {
-            progress: None,
+            progress: Gauge::default(),
             messages: Vec::new(),
             ended: None,
         });
@@ -274,7 +275,7 @@ impl<T: Transport> AndroidWork<T> {
                 guard.wake();
             };
             let mut progress = |event: Progress| {
-                lock(&shared).progress = Some(event);
+                lock(&shared).progress.publish(event);
                 guard.wake();
             };
             execute(transport, task, &mut message, &mut progress, &cancel).await

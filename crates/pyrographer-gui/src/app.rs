@@ -71,9 +71,12 @@ type Slot<T> = Shared<Option<T>>;
 /// What a dialog answered: something, nothing, or a failure.
 type Picked<T> = Result<Option<T>>;
 
-/// A picked loader and the maskrom transport opened for it, or a closed dialog,
-/// or a failure. Named because the nested type is otherwise hard to read.
-type BootstrapPick = Result<Option<(Wire, LoaderImage)>>;
+/// A picked loader, the maskrom transport opened for it and the board it was opened
+/// on, or a closed dialog, or a failure.
+///
+/// The board travels with its transport. Read off the slot once the open answered,
+/// it would be whatever the slot was pointed at by then. Named because the nested type is otherwise hard to read.
+type BootstrapPick = Result<Option<(Wire, platform::Handle, LoaderImage)>>;
 
 /// Core's Ingenic bootstrap facts: the family-wide load addresses and the default
 /// DRAM settle the boot-ROM form starts from.
@@ -82,10 +85,10 @@ use pyrographer_core::bootstrap::ingenic;
 /// A built Ingenic loader and the boot-ROM transport opened for it, or a closed
 /// dialog, or a failure. The Ingenic counterpart of [`BootstrapPick`]: the loader
 /// is assembled from the form before the open, so the task only opens the board.
-type IngenicBootstrapPick = Result<Option<(Wire, ingenic::IngenicLoader)>>;
+type IngenicBootstrapPick = Result<Option<(Wire, platform::Handle, ingenic::IngenicLoader)>>;
 
 /// An Android device opened for an action, and the action, or a failure.
-type AndroidOpen = Result<(Wire, AndroidTask)>;
+type AndroidOpen = Result<(Wire, platform::Handle, AndroidTask)>;
 
 /// Which of the two boards something is about.
 ///
@@ -715,7 +718,7 @@ impl PendingSerial {
     }
 }
 
-/// Which of the two serial forms a port belongs to.
+/// Which of the serial forms a port belongs to.
 ///
 /// Natively it only says which string to read. In a tab it is also what the
 /// chooser remembers while it is open. It is cross-platform so that
@@ -730,6 +733,9 @@ pub enum PortField {
     /// The vendor flash section's port.
     Flash,
 }
+
+/// How many bytes of a vendor flash's boot log the window keeps to draw.
+const ECNT_LOG_TAIL: usize = 16 * 1024;
 
 /// Where a close held back by running work stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -878,8 +884,8 @@ pub struct App {
 
     /// A serial port being opened, and the work waiting on the far side of it.
     ///
-    /// All three serial jobs (a recovery, a console session and a boot override)
-    /// share this one path. The open is a task in both builds, and
+    /// Every serial job shares this one path: a recovery or a RAM boot, a console
+    /// session, a boot override, a reboot of the board's Linux, and a terminal. The open is a task in both builds, and
     /// [`platform::open_serial_at`] says why. Three copies of the
     /// task-answer-then-start sequence would be three places for it to differ
     /// slightly. The [`PendingSerial`] says what the transport is *for*, and is
@@ -1183,7 +1189,7 @@ impl App {
         self.collect_serial(now);
         self.collect_terminal_file();
         self.collect_terminal_saved();
-        self.collect_capture_sink(now);
+        self.collect_capture_sink();
         self.collect_backup();
 
         self.collect_ingenic_stage();
@@ -1239,6 +1245,19 @@ impl App {
                     // said about the chip, so the write gate can compare it.
                     let handle = self.board(which).handle.clone();
                     self.session.carry_into(&mut agent, handle.as_ref());
+                    // **The slot takes the description the open read.** `block::open`
+                    // lists a disk again and refuses one that is not the one
+                    // described, so the agent's copy is fresh and the row somebody
+                    // clicked is not. The panel would otherwise draw an unmounted disk
+                    // as mounted, and the plan's running-system row would come from the
+                    // caller's copy.
+                    if let FlashAgent::Block(block) = &agent {
+                        let fresh = Some(Chosen::Block(block.device().clone()));
+                        match which {
+                            Which::Target => self.session.target.device = fresh,
+                            Which::Source => self.session.source.device = fresh,
+                        }
+                    }
                     match which {
                         Which::Target => self.session.target.opened(agent),
                         Which::Source => self.session.source.opened(agent),
@@ -1370,7 +1389,7 @@ impl App {
         self.bootstrapping = None;
 
         match result {
-            Ok(Some((transport, loader))) => {
+            Ok(Some((transport, opened, loader))) => {
                 // The SoC field the write surface already collects, read here for
                 // the loader-file gate. An unpinned name is a usage problem and is
                 // reported as one -- the same answer the write path gives it -- and
@@ -1389,7 +1408,7 @@ impl App {
                 // The board the transport was opened on, carried into the job so
                 // the harvest can tell whether the slot still holds it. See
                 // `Session::harvest_bootstrap`.
-                let board = self.session.target.handle.clone();
+                let board = Some(opened);
                 match self
                     .session
                     .start_bootstrap(transport, loader, soc, board, now, wake)
@@ -1418,7 +1437,7 @@ impl App {
     fn bootstrap_harvested(&mut self, now: f64) {
         #[cfg(target_arch = "wasm32")]
         {
-            self.loader_watch = Some(LoaderWatch::start(now));
+            self.loader_watch = Some(LoaderWatch::start(now, &self.session.devices));
         }
         #[cfg(not(target_arch = "wasm32"))]
         let _ = now;
@@ -1464,11 +1483,8 @@ impl App {
 
     /// Open whatever is in the slot: a board on the bus, or a disk.
     ///
-    /// **A disk is opened on the frame thread, by design.** A USB open runs on a
-    /// task, because it waits for a kernel driver to let go of an interface.
-    /// Opening a file is a syscall that returns. A disk also has no counterpart in
-    /// the other build to stay uniform with, because a tab has no Block backend.
-    /// The cost is a moment of `/sys` reads and one `open(2)`.
+    /// Either runs on a task. A USB open waits for a kernel driver to let go of an
+    /// interface, and a disk's reads its first sectors.
     pub fn open(&mut self, which: Which) {
         if self.is_opening(which) {
             return;
@@ -1582,12 +1598,18 @@ impl App {
         );
     }
 
-    /// The boot log of a vendor flash being opened, rendered, or [`None`] when
-    /// none is opening.
+    /// The end of the boot log of a vendor flash being opened, rendered, or [`None`]
+    /// when none is opening.
+    ///
+    /// The log is cut to its last 16 KiB here, so it neither grows
+    /// for as long as a board keeps printing nor takes longer to draw each frame.
     pub fn ecnt_log(&self) -> Option<String> {
-        self.ecnt_opening
-            .as_ref()
-            .map(|opening| pyrographer_core::codec::console::text(&lock(&opening.log)))
+        self.ecnt_opening.as_ref().map(|opening| {
+            let mut log = lock(&opening.log);
+            let over = log.len().saturating_sub(ECNT_LOG_TAIL);
+            log.drain(..over);
+            pyrographer_core::codec::console::text(&log)
+        })
     }
 
     /// Stop waiting for a vendor flash's board to be powered on.
@@ -1622,32 +1644,21 @@ impl App {
     /// the first two, and the last is core's own check. They are reported
     /// separately, because each means something different to the person holding the
     /// card.
+    ///
+    /// It runs on a task, as a board's open does. The open reads the disk to see
+    /// whether it is a UF2 bootloader's drive, and a failing card can hold a read
+    /// for as long as the kernel retries it.
     fn open_disk(&mut self, which: Which, disk: &BlockDevice) {
-        match platform::blocks::open(disk) {
-            Ok(agent) => {
-                // **The slot takes the description the open actually read.**
-                // `block::open` lists again at the moment of the open and refuses
-                // a device that is not the one described, so the agent's copy is
-                // the fresh one and the snapshot somebody clicked minutes ago is
-                // not. Without this the panel draws a disk that has been unmounted
-                // as still mounted -- next to the sentence saying it is now held
-                // exclusively -- and the plan screen renders the running-system
-                // row off a struct the caller filled in, which is the one thing
-                // `still_the_same_device` exists to say is not the authority.
-                if let FlashAgent::Block(block) = &agent {
-                    let fresh = Chosen::Block(block.device().clone());
-                    match which {
-                        Which::Target => self.session.target.device = Some(fresh),
-                        Which::Source => self.session.source.device = Some(fresh),
-                    }
-                }
-                match which {
-                    Which::Target => self.session.target.opened(agent),
-                    Which::Source => self.session.source.opened(agent),
-                }
-            }
-            Err(error) => self.failed(error),
+        let slot: Slot<Result<FlashAgent<Wire>>> = share(None);
+        match which {
+            Which::Target => self.opening_target = Some(slot.clone()),
+            Which::Source => self.opening_source = Some(slot.clone()),
         }
+        let disk = disk.clone();
+        let wake = self.wake();
+        platform::spawn_answering("opening the disk", &slot, wake, move || async move {
+            platform::blocks::open(&disk)
+        });
     }
 
     /// Open or close the disk section, and list the machine's disks on opening.
@@ -1939,7 +1950,7 @@ impl App {
                     return Ok(None);
                 };
                 let transport = platform::open_maskrom(&handle).await?;
-                Ok(Some((transport, picked.loader)))
+                Ok(Some((transport, handle, picked.loader)))
             },
         );
     }
@@ -1963,8 +1974,15 @@ impl App {
 
     /// Run an Android action on the device `handle` names.
     fn run_android_on(&mut self, handle: platform::Handle, task: AndroidTask) {
+        // A refused start is reported, not dropped. A confirmed plan is spent by the
+        // time it reaches here, and an act that vanished would leave a person
+        // believing the phone took it.
         if self.is_android_busy() || self.session.anything_running() {
-            return;
+            return self.failed(Error::InvalidRequest(
+                "another job is running, so this act was not sent to the phone. Wait for it to \
+                 finish, then plan the act again"
+                    .to_string(),
+            ));
         }
 
         let slot: Slot<AndroidOpen> = share(None);
@@ -1977,7 +1995,7 @@ impl App {
             wake,
             move || async move {
                 let transport = platform::open_android(&handle).await?;
-                Ok((transport, task))
+                Ok((transport, handle, task))
             },
         );
     }
@@ -2104,9 +2122,9 @@ impl App {
         self.android_opening = None;
 
         match result {
-            Ok((transport, task)) => {
+            Ok((transport, opened, task)) => {
                 let wake = self.wake();
-                let board = self.session.target.handle.clone();
+                let board = Some(opened);
                 match self
                     .session
                     .start_android(transport, task, board, now, wake)
@@ -2210,7 +2228,7 @@ impl App {
             wake,
             move || async move {
                 let transport = platform::open_maskrom(&handle).await?;
-                Ok(Some((transport, loader)))
+                Ok(Some((transport, handle, loader)))
             },
         );
     }
@@ -2507,9 +2525,10 @@ impl App {
     }
 }
 
-/// The two serial flows' acts: a StarFive recovery, and a bootloader console.
+/// The serial flows' acts: a BootROM's recovery or RAM boot, a bootloader console,
+/// and a terminal.
 impl App {
-    /// The port one of the two serial forms names, ready to be opened.
+    /// The port one of the serial forms names, ready to be opened.
     ///
     /// This is the one place a caller meets the acquisition seam. Natively the
     /// form's text *is* the handle, so this function trims it and refuses the
@@ -2530,7 +2549,7 @@ impl App {
         Ok(port)
     }
 
-    /// The port one of the two serial forms names: the object a chooser handed
+    /// The port one of the serial forms names: the object a chooser handed
     /// back.
     ///
     /// In a tab there is nothing to type, and no field to type it in.
@@ -2589,7 +2608,7 @@ impl App {
     ///
     /// **This is the one place a serial job reaches a line.** The open is a task in
     /// both builds: natively a future that is ready on its first poll, and in a
-    /// tab a promise. All three flows therefore come through here, and the shape
+    /// tab a promise. Every serial flow therefore comes through here, and the shape
     /// is the same in both builds.
     fn open_port(&mut self, port: platform::PortHandle, baud: u32, pending: PendingSerial) {
         // **A refused open is reported, not dropped.** The callers that reach
@@ -2600,10 +2619,12 @@ impl App {
         // most to lose by breaking it. Narrow natively, where the open is ready on
         // its first poll; genuinely reachable in a tab, where it is a promise.
         if self.is_opening_port() {
+            let already = self
+                .pending_serial
+                .as_ref()
+                .map_or("another session", PendingSerial::what);
             self.failed(Error::InvalidRequest(format!(
-                "a serial port is already being opened for {}. Wait for that to finish, then \
-                 confirm again",
-                pending.what()
+                "the window is still {already}. Wait for that to finish, then try again"
             )));
             return;
         }
@@ -2777,9 +2798,9 @@ impl App {
         // underneath one is a screen nobody can see, and dismissing the first
         // would drop a person into the second as though the same screen had
         // changed under them. Refused here, where the reason can be said.
-        if self.session.pending.is_some() {
+        if self.session.pending.is_some() || self.session.android_pending.is_some() {
             self.failed(Error::InvalidRequest(
-                "a write plan is waiting to be answered. Confirm or cancel it first, because \
+                "another plan is waiting to be answered. Confirm or cancel it first, because \
                  only one plan can be on the screen at a time."
                     .to_string(),
             ));
@@ -2860,7 +2881,7 @@ impl App {
     /// is an object. Only the object can be opened.
     ///
     /// [`ConfirmedRecovery`]: pyrographer_core::recovery::ConfirmedRecovery
-    pub fn recover(&mut self, _now: f64) {
+    pub fn recover(&mut self) {
         let Some((planned, request, confirmed)) = self.session.confirm_recovery() else {
             return;
         };
@@ -2948,9 +2969,15 @@ impl App {
     /// This is the one place a console session starts. The open runs on a task,
     /// and the session starts in [`collect_serial`](Self::collect_serial) once the
     /// open answers. An open that fails is reported like any other failure.
-    fn start_console(&mut self, task: ConsoleTask, _now: f64) {
+    fn start_console(&mut self, task: ConsoleTask) {
+        // Reported for the reason an Android act is: a capture's file dialog can answer
+        // after another session has taken the line.
         if self.is_console_busy() || self.is_opening_port() {
-            return;
+            return self.failed(Error::InvalidRequest(
+                "the serial line is busy with another session, so this one did not start. End \
+                 that session, then start this again"
+                    .to_string(),
+            ));
         }
         let (line, port) = match self.console_line().and_then(|line| {
             let port = self.port_handle(PortField::Console)?;
@@ -2971,7 +2998,7 @@ impl App {
     ///
     /// The passive half: no prompt, nothing typed, and nothing the far end has to
     /// cooperate with.
-    pub fn watch_console(&mut self, now: f64) {
+    pub fn watch_console(&mut self) {
         let expect = match Self::console_patterns(&self.console.expect) {
             Ok(patterns) => patterns,
             Err(error) => return self.failed(error),
@@ -2987,16 +3014,16 @@ impl App {
                     .to_string(),
             ));
         }
-        self.start_console(ConsoleTask::Watch { expect, fail }, now);
+        self.start_console(ConsoleTask::Watch { expect, fail });
     }
 
     /// Start a U-Boot gadget, handing the board's flash to the USB side.
-    pub fn start_gadget(&mut self, gadget: Gadget, now: f64) {
+    pub fn start_gadget(&mut self, gadget: Gadget) {
         let device = match GadgetDevice::parse(self.console.gadget_dev.trim()) {
             Ok(device) => device,
             Err(error) => return self.failed(error),
         };
-        self.start_console(ConsoleTask::Gadget(gadget, device), now);
+        self.start_console(ConsoleTask::Gadget(gadget, device));
     }
 
     /// Type one line at the prompt.
@@ -3005,12 +3032,12 @@ impl App {
     /// whatever is typed. Nothing about it is planned or confirmed, because typing
     /// at a prompt through pyrographer is the same act as typing at the prompt
     /// directly.
-    pub fn run_console_command(&mut self, now: f64) {
+    pub fn run_console_command(&mut self) {
         let line = self.console.command.trim().to_string();
         if line.is_empty() {
             return;
         }
-        self.start_console(ConsoleTask::Command(line), now);
+        self.start_console(ConsoleTask::Command(line));
     }
 
     /// Ask where to put a copy of the board's RAM, then capture it over the
@@ -3018,7 +3045,7 @@ impl App {
     ///
     /// It reads RAM and writes nothing on the board, so it needs no plan. Nothing
     /// it reads reaches the transcript, because RAM can hold a board's secrets.
-    pub fn capture_ram(&mut self, _now: f64) {
+    pub fn capture_ram(&mut self) {
         if self.is_picking() || self.is_console_busy() || self.is_opening_port() {
             return;
         }
@@ -3081,7 +3108,7 @@ impl App {
     }
 
     /// Where a capture goes, once somebody has chosen, and the capture started.
-    fn collect_capture_sink(&mut self, now: f64) {
+    fn collect_capture_sink(&mut self) {
         let Some(picked) = self
             .picking_capture
             .as_ref()
@@ -3094,18 +3121,15 @@ impl App {
             return;
         };
         match picked {
-            Ok(Some(sink)) => self.start_console(
-                ConsoleTask::Capture {
-                    address,
-                    length,
-                    sink: sink.writer,
-                    name: sink.name,
-                    held: sink.held,
-                    hasher: sink.hasher,
-                    at_baud,
-                },
-                now,
-            ),
+            Ok(Some(sink)) => self.start_console(ConsoleTask::Capture {
+                address,
+                length,
+                sink: sink.writer,
+                name: sink.name,
+                held: sink.held,
+                hasher: sink.hasher,
+                at_baud,
+            }),
             Ok(None) => {}
             Err(error) => self.failed(error),
         }
@@ -3117,9 +3141,9 @@ impl App {
     /// It is async, unlike the recovery plan, because a U-Boot prompt is the one
     /// write target that can be asked what it currently believes. The plan is
     /// therefore a job, and its answer becomes the screen a person confirms.
-    pub fn plan_boot_override(&mut self, now: f64) {
+    pub fn plan_boot_override(&mut self) {
         let targets = self.console.targets.trim().to_string();
-        self.start_console(ConsoleTask::PlanBoot(targets), now);
+        self.start_console(ConsoleTask::PlanBoot(targets));
     }
 
     /// Put a reboot of the board's Linux on screen, to be agreed to.
@@ -3128,7 +3152,7 @@ impl App {
     /// the board, so it is agreed to before the first key goes out. The form is
     /// read now, and a port the seam will not give is refused now, so a person is
     /// not asked to agree to a reboot that cannot start.
-    pub fn plan_linux_reboot(&mut self, _now: f64) {
+    pub fn plan_linux_reboot(&mut self) {
         if self.is_console_busy() || self.is_opening_port() {
             return;
         }
@@ -3147,7 +3171,7 @@ impl App {
     /// This is the only place a `ConfirmedReboot` is minted. It runs over the line
     /// the plan was made for. The session ends at the bootloader's prompt, and the
     /// board waits there for the next action.
-    pub fn reboot_linux(&mut self, _now: f64) {
+    pub fn reboot_linux(&mut self) {
         let Some((line, confirmed)) = self.session.confirm_reboot() else {
             return;
         };
@@ -3173,7 +3197,7 @@ impl App {
     /// the plan was asked over, not over whatever the form says now. The port is
     /// opened afresh, because the plan and the override are two sessions. Between
     /// them, the board waits at its prompt where the first session left it.
-    pub fn boot_override(&mut self, _now: f64) {
+    pub fn boot_override(&mut self) {
         let Some((line, confirmed)) = self.session.confirm_boot() else {
             return;
         };
@@ -3208,7 +3232,7 @@ impl App {
     ///
     /// The open runs on a task, as every serial open does, and the terminal starts
     /// once it answers.
-    pub fn open_terminal(&mut self, _now: f64) {
+    pub fn open_terminal(&mut self) {
         if self.is_console_busy() || self.is_opening_port() {
             return;
         }
@@ -3489,7 +3513,7 @@ impl App {
             wake,
             move || async move {
                 let transport = platform::open_bootrom(&handle).await?;
-                Ok(Some((transport, loader)))
+                Ok(Some((transport, handle, loader)))
             },
         );
     }
@@ -3559,11 +3583,11 @@ impl App {
         self.ingenic_bootstrapping = None;
 
         match result {
-            Ok(Some((transport, loader))) => {
+            Ok(Some((transport, opened, loader))) => {
                 let wake = self.wake();
                 // The board the transport was opened on, carried into the job so
                 // the harvest can tell whether the slot still holds it.
-                let board = self.session.target.handle.clone();
+                let board = Some(opened);
                 match self
                     .session
                     .start_ingenic_bootstrap(transport, loader, board, now, wake)
@@ -3795,7 +3819,10 @@ impl App {
         match listed {
             Ok(devices) => {
                 // A loader listed is what a watch after an upload waits for.
-                if LoaderWatch::satisfied_by(&devices) {
+                if self
+                    .loader_watch
+                    .is_some_and(|watch| watch.satisfied_by(&devices))
+                {
                     self.loader_watch = None;
                 }
                 self.session.devices_seen(devices, now);
