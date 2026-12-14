@@ -80,7 +80,7 @@ impl Section {
     /// kept, because a stall and a timeout mean different things, and a lost device
     /// has a remedy.
     fn failed_at(&self, done_in_section: usize, cause: Error) -> Error {
-        Error::BootstrapFailed {
+        Error::StoppedPartway {
             what: format!(
                 "uploading CODE{:x} ({}) to the maskrom board failed at byte {} of {}",
                 self.code,
@@ -401,7 +401,7 @@ mod tests {
         ))
         .expect_err("the second chunk stalls");
 
-        let Error::BootstrapFailed { cause, .. } = &error else {
+        let Error::StoppedPartway { cause, .. } = &error else {
             panic!("a stalled upload keeps its cause: {error:?}");
         };
         assert!(matches!(**cause, Error::Stalled { .. }), "{cause:?}");

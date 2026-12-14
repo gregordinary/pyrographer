@@ -235,7 +235,7 @@ fn fastboot_boot(mut args: pico_args::Arguments) -> Run {
 
 /// The first bytes of an image, for what kind of file it is.
 fn first_bytes(image: &mut FileAt) -> std::result::Result<Vec<u8>, CliError> {
-    let mut first = vec![0u8; (image.size() as usize).min(IDENTIFY_LEN)];
+    let mut first = vec![0u8; image.size().min(IDENTIFY_LEN as u64) as usize];
     pollster::block_on(image.read_at(0, &mut first))?;
     Ok(first)
 }
@@ -295,11 +295,12 @@ fn fastboot_unlock(mut args: pico_args::Arguments) -> Run {
             return Ok(());
         }
         println!(
-            "Sent `{}`. Answer the phone's own question on its screen.",
+            "Sending `{}`. Answer the phone's own question on its screen.",
             plan.command()
         );
-        pollster::block_on(fastboot.unlock(plan.confirm(), &mut |line| println!("{line}")))?;
-        println!("The bootloader is unlocked, and the phone erases its data.");
+        let end =
+            pollster::block_on(fastboot.unlock(plan.confirm(), &mut |line| println!("{line}")))?;
+        println!("{}", end.describe());
         Ok(())
     })
 }
@@ -327,6 +328,14 @@ fn render_unlock_plan(device: &DeviceInfo, plan: &UnlockPlan) -> String {
         plan.variables.serial().unwrap_or(fastboot::NOT_REPORTED)
     ));
     out.push_str(&format!("Unlocked now: {unlocked}\n"));
+    out.push_str(&format!(
+        "Secure:       {}\n",
+        match plan.variables.secure() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => fastboot::NOT_REPORTED,
+        }
+    ));
     out.push_str(&format!("Sends:        {}\n", plan.command()));
     out.push_str(&format!("\n{}\n\n", fastboot::UNLOCK_WARNING));
     out
@@ -558,8 +567,9 @@ fn fastboot_cmd(mut args: pico_args::Arguments) -> Run {
 ///
 /// The phone has to be in recovery, at *Apply update*, *Apply from ADB*. The plan
 /// is printed first: the state the phone connected in, the device it says it is,
-/// and the device the package names. A mismatch is refused before a byte goes out.
-/// Recovery checks the package's signature itself before it installs.
+/// and the device the package names. A mismatch is a warning on the plan. Recovery
+/// checks the package's signature and its device itself before it installs, and the
+/// phone's screen is where it says whether the install worked.
 pub(super) fn cmd_sideload(mut args: pico_args::Arguments) -> Run {
     let selector = device_option(&mut args)?;
     let wire = wire_log_option(&mut args)?;
@@ -607,7 +617,7 @@ pub(super) fn cmd_sideload(mut args: pico_args::Arguments) -> Run {
             &Cancel::new(),
         ))?;
         progress.render(Progress::Finished { done_bytes: done });
-        println!("Recovery reports the install done.");
+        println!("{}", adb::SIDELOAD_RESULT);
         Ok(())
     })
 }
@@ -650,6 +660,9 @@ fn render_sideload_plan(device: &DeviceInfo, path: &str, plan: &SideloadPlan) ->
             PackageDevices::Unreadable(why) => format!("not read: {why}"),
         }
     ));
+    if let Some(caution) = adb::sideload_caution(plan) {
+        out.push_str(&format!("\nWarning: {caution}\n"));
+    }
     out.push_str(
         "\nRecovery checks the package's signature before it installs it, and asks on its own \
          screen about one it cannot check.\n\n",
@@ -845,23 +858,15 @@ mod tests {
     fn the_flash_plan_says_what_lands_where_and_that_it_is_not_read_back() {
         let mut image = b"ANDROID!kernel".to_vec();
         let mut device = Fastboot::new(
-            pyrographer_core::transport::testing::ScriptedTransport::new(vec![
-                pyrographer_core::transport::testing::Step::ExpectWrite(b"getvar:all".to_vec()),
-                pyrographer_core::transport::testing::Step::Reply(
-                    b"INFOproduct: hammerhead".to_vec(),
-                ),
-                pyrographer_core::transport::testing::Step::Reply(b"INFOunlocked: yes".to_vec()),
-                pyrographer_core::transport::testing::Step::Reply(
-                    b"INFOpartition-size:recovery: 0x1680000".to_vec(),
-                ),
-                pyrographer_core::transport::testing::Step::Reply(
-                    b"INFOhas-slot:recovery: no".to_vec(),
-                ),
-                pyrographer_core::transport::testing::Step::Reply(
-                    b"INFOis-logical:recovery: no".to_vec(),
-                ),
-                pyrographer_core::transport::testing::Step::Reply(b"OKAY".to_vec()),
-            ]),
+            pyrographer_core::transport::testing::ScriptedTransport::new(
+                pyrographer_core::testing::fastboot_plan_variables(&[
+                    "product: hammerhead",
+                    "unlocked: yes",
+                    "partition-size:recovery: 0x1680000",
+                    "has-slot:recovery: no",
+                    "is-logical:recovery: no",
+                ]),
+            ),
         );
         let plan =
             pollster::block_on(device.plan_flash(&mut image, "recovery", SlotChoice::Active, None))

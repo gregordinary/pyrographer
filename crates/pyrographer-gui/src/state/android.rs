@@ -120,8 +120,8 @@ pub enum AndroidReport {
     /// What an unlock would send, read from the device. This becomes a screen a
     /// person answers rather than a report.
     UnlockPlanned(UnlockPlan),
-    /// The bootloader took the unlock.
-    Unlocked,
+    /// The unlock was sent, and how it ended.
+    UnlockSent(fastboot::UnlockEnd),
     /// The slot is active.
     SlotActive(String),
     /// A raw command's answer, and the lines the device sent first.
@@ -140,7 +140,7 @@ pub enum AndroidReport {
     },
     /// What a sideload would send. This becomes a screen a person answers.
     SideloadPlanned(SideloadPlan),
-    /// Recovery reported the install done.
+    /// Recovery read the package to its end. It does not say whether it installed.
     Sideloaded {
         /// How many bytes were sent, counting each time recovery asked again.
         sent: u64,
@@ -340,7 +340,7 @@ async fn execute<T: Transport>(
             .map(|()| AndroidReport::Rebooted(target)),
         AndroidTask::Boot { mut image, name } => {
             let bytes = image.size();
-            let mut first = vec![0u8; (bytes as usize).min(android_image::IDENTIFY_LEN)];
+            let mut first = vec![0u8; bytes.min(android_image::IDENTIFY_LEN as u64) as usize];
             image.read_at(0, &mut first).await?;
             let kind = android_image::identify(&first);
             let variables = fastboot.variables().await?;
@@ -372,7 +372,7 @@ async fn execute<T: Transport>(
         AndroidTask::Unlock(confirmed) => fastboot
             .unlock(confirmed, message)
             .await
-            .map(|()| AndroidReport::Unlocked),
+            .map(AndroidReport::UnlockSent),
         AndroidTask::SetActive(slot) => fastboot
             .set_active(&slot)
             .await
@@ -425,6 +425,7 @@ async fn execute<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pyrographer_core::testing::fastboot_plan_variables;
     use pyrographer_core::transport::testing::{ScriptedTransport, Step};
 
     fn no_wake() -> Wake {
@@ -541,11 +542,7 @@ mod tests {
     #[test]
     fn an_unlock_plan_is_reported_for_a_screen_and_a_confirmed_one_unlocks() {
         let (ended, _) = run(
-            vec![
-                write("getvar:all"),
-                reply("INFOunlocked: no"),
-                reply("OKAY"),
-            ],
+            fastboot_plan_variables(&["unlocked: no"]),
             AndroidTask::PlanUnlock(UnlockVia::Oem),
         );
         let Some(Ok(AndroidReport::UnlockPlanned(plan))) = ended else {
@@ -561,7 +558,10 @@ mod tests {
             ],
             AndroidTask::Unlock(plan.confirm()),
         );
-        assert!(matches!(ended, Some(Ok(AndroidReport::Unlocked))));
+        assert!(matches!(
+            ended,
+            Some(Ok(AndroidReport::UnlockSent(fastboot::UnlockEnd::Taken)))
+        ));
         assert_eq!(messages, vec!["Confirm on the device".to_string()]);
     }
 
@@ -688,14 +688,12 @@ mod tests {
     fn a_flash_is_planned_then_written() {
         let image = b"ANDROID!kernel".to_vec();
         let (ended, _) = run(
-            vec![
-                write("getvar:all"),
-                reply("INFOmax-download-size: 0x1000"),
-                reply("INFOpartition-size:recovery: 0x2000"),
-                reply("INFOhas-slot:recovery: no"),
-                reply("INFOis-logical:recovery: no"),
-                reply("OKAY"),
-            ],
+            fastboot_plan_variables(&[
+                "max-download-size: 0x1000",
+                "partition-size:recovery: 0x2000",
+                "has-slot:recovery: no",
+                "is-logical:recovery: no",
+            ]),
             AndroidTask::PlanFlash {
                 image: Box::new(image.clone()),
                 partition: "recovery".to_string(),

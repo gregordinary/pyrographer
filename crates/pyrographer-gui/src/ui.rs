@@ -38,7 +38,7 @@ use crate::state::{
     self, Aim, AndroidJob, AndroidPlan, AndroidReport, AndroidTask, Chosen, Confirmation, Measured,
     Outcome, Plan, Report, Stoppable, Table, Task,
 };
-use pyrographer_core::adb::PackageDevices;
+use pyrographer_core::adb::{self, PackageDevices};
 use pyrographer_core::codec::fastboot::Variables;
 use pyrographer_core::fastboot::{self, RebootTarget, UnlockVia};
 
@@ -2723,9 +2723,9 @@ fn android_report(report: &AndroidReport, ui: &mut egui::Ui) {
         AndroidReport::UnlockPlanned(plan) => {
             ui.strong(format!("An unlock would send `{}`.", plan.command()));
         }
-        AndroidReport::Unlocked => {
-            ui.strong("The bootloader took the unlock.");
-            ui.weak("The phone erases its data, and usually reboots as it does.");
+        AndroidReport::UnlockSent(end) => {
+            ui.strong("The unlock was sent.");
+            prose(ui, end.describe());
         }
         AndroidReport::SlotActive(slot) => {
             ui.strong(format!("Slot {slot} is active."));
@@ -2749,10 +2749,10 @@ fn android_report(report: &AndroidReport, ui: &mut egui::Ui) {
             ui.strong(format!("A sideload would send {}.", human_bytes(plan.size)));
         }
         AndroidReport::Sideloaded { sent } => {
-            ui.strong("Recovery reports the install done.");
+            ui.strong("The package was sent.");
+            prose(ui, adb::SIDELOAD_RESULT);
             ui.weak(format!(
-                "{} was sent, counting each time recovery asked for a block again. Recovery \
-                 checked the package's signature before it installed it.",
+                "{} was sent, counting each time recovery asked for a block again.",
                 human_bytes(*sent)
             ));
         }
@@ -8042,7 +8042,10 @@ fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
                     egui::RichText::new(fastboot::UNLOCK_WARNING).strong(),
                 );
             }
-            AndroidPlan::Sideload(_) => {
+            AndroidPlan::Sideload(plan) => {
+                if let Some(caution) = adb::sideload_caution(plan) {
+                    guard(ui, caution);
+                }
                 prose(
                     ui,
                     "Recovery checks the package's signature before it installs it, and asks on \
@@ -13345,20 +13348,14 @@ mod tests {
         app.session.select_target(phone.clone(), phone.clone());
 
         let mut device = pyrographer_core::fastboot::Fastboot::new(
-            pyrographer_core::transport::testing::ScriptedTransport::new(vec![
-                pyrographer_core::transport::testing::Step::ExpectWrite(b"getvar:all".to_vec()),
-                pyrographer_core::transport::testing::Step::Reply(b"INFOcurrent-slot: b".to_vec()),
-                pyrographer_core::transport::testing::Step::Reply(
-                    b"INFOhas-slot:boot: yes".to_vec(),
-                ),
-                pyrographer_core::transport::testing::Step::Reply(
-                    b"INFOpartition-size:boot_b: 0x4000000".to_vec(),
-                ),
-                pyrographer_core::transport::testing::Step::Reply(
-                    b"INFOis-logical:boot_b: no".to_vec(),
-                ),
-                pyrographer_core::transport::testing::Step::Reply(b"OKAY".to_vec()),
-            ]),
+            pyrographer_core::transport::testing::ScriptedTransport::new(
+                pyrographer_core::testing::fastboot_plan_variables(&[
+                    "current-slot: b",
+                    "has-slot:boot: yes",
+                    "partition-size:boot_b: 0x4000000",
+                    "is-logical:boot_b: no",
+                ]),
+            ),
         );
         let mut image = b"ANDROID!kernel".to_vec();
         let plan = pollster::block_on(device.plan_flash(

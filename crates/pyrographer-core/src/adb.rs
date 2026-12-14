@@ -13,9 +13,12 @@
 //! image read at any offset. ADB carries reboot and sideload here, and no shell.
 //!
 //! A sideload is planned before it runs. [`plan_sideload`] reads the device the
-//! package names in its own metadata, and [`sideload_refusal`] compares it with the
+//! package names in its own metadata, and [`sideload_caution`] compares it with the
 //! device the phone says it is. Recovery checks the package's signature and its
-//! device itself. Asking first means a mismatch is reported before a byte goes out.
+//! device itself. Asking first means a mismatch is seen before a byte goes out.
+//!
+//! A finished sideload is not a finished install. Recovery ends the transfer the
+//! same way whatever the install did, as [`SIDELOAD_RESULT`] says.
 
 use std::time::Duration;
 
@@ -202,14 +205,19 @@ impl<T: Transport> Adb<T> {
     /// Answer recovery's block requests from `image`, as a person agreed to.
     ///
     /// The device asks for a block by number, and the host sends that block, the
-    /// last one short rather than padded **\[DOC\]**. `DONEDONE` ends the transfer
-    /// with the install done, and `FAILFAIL` with the install failed. Each block's
-    /// bytes go to `sent`. Recovery reads the package more than once, so the bytes
-    /// sent come to more than its size.
+    /// last one short rather than padded **\[DOC\]**. `DONEDONE` ends the transfer, and
+    /// says nothing about the install ([`SIDELOAD_RESULT`]). Each block's bytes go to
+    /// `sent`. Recovery reads the package more than once, so the bytes sent come to
+    /// more than its size.
     ///
     /// The image is checked against the plan's length first, so a file changed
-    /// since the plan is not sent. A cancel stops the transfer between blocks, and
-    /// recovery is then left waiting, so the conversation is over.
+    /// since the plan is not sent. Neither is one planned for a phone that connected
+    /// as another device, or in another state.
+    ///
+    /// A cancel stops the transfer between blocks, and recovery is then left waiting,
+    /// so the conversation is over. It cannot interrupt a wait for recovery's next
+    /// request. Recovery installs as it reads, so a transfer that stops once blocks
+    /// have gone is [`Error::StoppedPartway`].
     pub async fn sideload(
         &mut self,
         confirmed: ConfirmedSideload,
@@ -229,6 +237,54 @@ impl<T: Transport> Adb<T> {
                 plan.size
             )));
         }
+        // A device the plan or the phone leaves unnamed says nothing either way.
+        let another = matches!(
+            (self.banner.device(), plan.banner.device()),
+            (Some(now), Some(planned)) if now != planned
+        );
+        if another || self.banner.state != plan.banner.state {
+            let said = |banner: &Banner| {
+                format!(
+                    "{} in {}",
+                    banner.device().unwrap_or("a phone that names no device"),
+                    banner.state
+                )
+            };
+            return Err(Error::InvalidRequest(format!(
+                "the phone connected as {}, and the sideload was planned for {}. Plan it again for \
+                 the phone that is connected now",
+                said(&self.banner),
+                said(&plan.banner)
+            )));
+        }
+        let mut sent_any = false;
+        let mut counting = |n: u64| {
+            sent_any = true;
+            sent(n);
+        };
+        match self.serve_blocks(image, size, &mut counting, cancel).await {
+            Err(cause) if sent_any => Err(Error::StoppedPartway {
+                what: "the sideload stopped after recovery had read part of the package"
+                    .to_string(),
+                cause: Box::new(cause),
+                then: Some(
+                    "Recovery can have installed part of it. Look at the phone's screen, and \
+                     sideload again from recovery before the phone starts its system"
+                        .to_string(),
+                ),
+            }),
+            ended => ended,
+        }
+    }
+
+    /// [`sideload`](Self::sideload)'s exchange, once the plan has been checked.
+    async fn serve_blocks(
+        &mut self,
+        image: &mut dyn ReadAt,
+        size: u64,
+        sent: SentSink<'_>,
+        cancel: &Cancel,
+    ) -> Result<()> {
         let stream = self.open(&adb::sideload_service(size)).await?;
         let block = u64::from(SIDELOAD_BLOCK);
         let mut buffer = Vec::new();
@@ -409,12 +465,16 @@ pub async fn plan_sideload<T: Transport>(
     })
 }
 
+/// What a finished sideload can say, in the words both front-ends show.
+///
+/// Recovery ends every sideload the same way, whether the package installed or not
+/// **\[DOC\]**, so the phone's screen is the only thing that says.
+pub const SIDELOAD_RESULT: &str = "Recovery has read the package. It does not report whether the \
+     install worked, so look at the phone's screen.";
+
 /// Why this sideload would be refused, or `None`.
 ///
-/// The phone has to be in recovery's sideload, which its banner says. A package
-/// that names its devices, sent to a phone that names itself as none of them, is
-/// refused. Where either side names nothing, there is nothing to compare, and the
-/// plan says so instead.
+/// The phone has to be in recovery's sideload, which its banner says.
 pub fn sideload_refusal(plan: &SideloadPlan) -> Option<String> {
     if plan.banner.state != SIDELOAD_STATE {
         return Some(format!(
@@ -427,15 +487,27 @@ pub fn sideload_refusal(plan: &SideloadPlan) -> Option<String> {
             }
         ));
     }
-    if let (PackageDevices::Named(devices), Some(device)) = (&plan.package, plan.banner.device())
-        && !devices.iter().any(|named| named == device)
-    {
-        return Some(format!(
-            "this package is for {}, and the phone says it is {device}",
-            devices.join(", ")
-        ));
-    }
     None
+}
+
+/// What to look at before agreeing to this sideload, or `None`.
+///
+/// It is a package that names its devices, for a phone that names itself as none of
+/// them. Nothing is refused on it. Recovery makes the check itself before it
+/// installs, and one build can serve phones whose recovery gives another name. Where
+/// either side names nothing, there is nothing to compare, and the plan says so.
+pub fn sideload_caution(plan: &SideloadPlan) -> Option<String> {
+    let (PackageDevices::Named(devices), Some(device)) = (&plan.package, plan.banner.device())
+    else {
+        return None;
+    };
+    (!devices.iter().any(|named| named == device)).then(|| {
+        format!(
+            "This package is for {}, and the phone says it is {device}. Check that it is the \
+             right package. Recovery refuses one it reads as another phone's.",
+            devices.join(", ")
+        )
+    })
 }
 
 /// Read the devices an update package names in its metadata.
@@ -740,26 +812,86 @@ mod tests {
         assert!(adb.is_desynchronized());
     }
 
+    /// A phone outside recovery's sideload is refused. A package that names another
+    /// phone is a caution, because recovery makes that check itself and gives the
+    /// phone's name its own way.
     #[test]
-    fn a_package_for_another_phone_or_a_phone_not_in_sideload_is_refused() {
+    fn a_phone_not_in_sideload_is_refused_and_another_phones_package_is_a_caution() {
         let named = PackageDevices::Named(vec!["cheeseburger".into()]);
-        assert!(sideload_refusal(&plan(1, "sideload", Some("dumpling"), named.clone())).is_some());
+        let mismatch = plan(1, "sideload", Some("dumpling"), named.clone());
+        assert!(sideload_refusal(&mismatch).is_none());
+        let said = sideload_caution(&mismatch).expect("the two names differ");
         assert!(
-            sideload_refusal(&plan(1, "sideload", Some("cheeseburger"), named.clone())).is_none()
+            said.contains("cheeseburger") && said.contains("dumpling"),
+            "{said}"
         );
+
+        let matches = plan(1, "sideload", Some("cheeseburger"), named.clone());
+        assert!(sideload_refusal(&matches).is_none());
+        assert!(sideload_caution(&matches).is_none());
+
         assert!(
             sideload_refusal(&plan(1, "recovery", Some("cheeseburger"), named.clone())).is_some()
         );
-        assert!(sideload_refusal(&plan(1, "sideload", None, named)).is_none());
-        assert!(
-            sideload_refusal(&plan(
-                1,
-                "sideload",
-                Some("dumpling"),
-                PackageDevices::NoneNamed
-            ))
-            .is_none()
+        assert!(sideload_caution(&plan(1, "sideload", None, named)).is_none());
+        let unnamed = plan(1, "sideload", Some("dumpling"), PackageDevices::NoneNamed);
+        assert!(sideload_caution(&unnamed).is_none());
+    }
+
+    /// A sideload planned for one phone is not sent to another that answers at its
+    /// address.
+    #[test]
+    fn a_sideload_planned_for_another_phone_is_not_sent() {
+        let mut image = vec![0u8; 10];
+        let mut adb = connected(connection("dumpling", 4096));
+        let planned = plan(
+            10,
+            "sideload",
+            Some("cheeseburger"),
+            PackageDevices::NoneNamed,
         );
+        let error = pollster::block_on(adb.sideload(
+            planned.confirm(),
+            &mut image,
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("another phone");
+        assert!(error.to_string().contains("cheeseburger"), "{error}");
+        adb.into_transport().assert_drained();
+    }
+
+    /// A transfer that stops once recovery has read some of the package says that the
+    /// phone can be part-way through an install.
+    #[test]
+    fn a_sideload_stopped_after_a_block_says_so() {
+        let mut image = vec![0u8; 10];
+        let service = adb::service(&adb::sideload_service(10));
+        let steps = [
+            connection("dumpling", 4096),
+            sent(A_OPEN, 1, 0, &service),
+            received(A_OKAY, 5, 1, &[]),
+            received(A_WRTE, 5, 1, b"00000000"),
+            sent(A_OKAY, 1, 5, &[]),
+            sent(A_WRTE, 1, 5, &image),
+            received(A_OKAY, 5, 1, &[]),
+        ]
+        .concat();
+        let mut adb = connected(steps);
+        let cancel = Cancel::new();
+        let canceling = cancel.clone();
+        let error = pollster::block_on(adb.sideload(
+            plan(10, "sideload", None, PackageDevices::NoneNamed).confirm(),
+            &mut image,
+            &mut |_| canceling.cancel(),
+            &cancel,
+        ))
+        .expect_err("canceled after the first block");
+        assert!(
+            matches!(&error, Error::StoppedPartway { cause, .. } if matches!(**cause, Error::Canceled)),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("phone's screen"), "{error}");
     }
 
     /// A package changed since the plan is not sent.

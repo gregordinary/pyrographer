@@ -1296,6 +1296,23 @@ impl<T: Transport> Session<T> {
             }
         }
 
+        // A phone's plan is run over a fresh open, at the address the phone had. One
+        // that has left is not there to run it on, and whatever comes up there next is
+        // another device.
+        if let Some(pending) = &self.android_pending
+            && !self
+                .devices
+                .iter()
+                .any(|seen| platform::same_board(&platform::handle_of(seen), &pending.handle))
+        {
+            self.android_pending = None;
+            self.conclude(Err(Error::InvalidRequest(
+                "the phone left the bus while its plan was on the screen, so the plan was set \
+                 aside. Plan again once it is back"
+                    .to_string(),
+            )));
+        }
+
         for board in [&mut self.target, &mut self.source] {
             // Keyed on the handle, not on what the row says. A handle is what
             // identity *means* in each build -- a place on the bus natively, the
@@ -1343,7 +1360,7 @@ impl<T: Transport> Session<T> {
         }
         self.target.select(handle, device);
         // The plan named a board, and this is a different one.
-        self.pending = None;
+        self.dismiss_plan();
         true
     }
 
@@ -1358,7 +1375,7 @@ impl<T: Transport> Session<T> {
             return false;
         }
         self.source.select(handle, device);
-        self.pending = None;
+        self.dismiss_plan();
         true
     }
 
@@ -1370,7 +1387,7 @@ impl<T: Transport> Session<T> {
             return false;
         }
         self.target.select_disk(disk);
-        self.pending = None;
+        self.dismiss_plan();
         true
     }
 
@@ -1382,7 +1399,7 @@ impl<T: Transport> Session<T> {
             return false;
         }
         self.target.select_ecnt(port, name);
-        self.pending = None;
+        self.dismiss_plan();
         true
     }
 
@@ -1397,7 +1414,7 @@ impl<T: Transport> Session<T> {
             return false;
         }
         self.source.select_disk(disk);
-        self.pending = None;
+        self.dismiss_plan();
         true
     }
 
@@ -1418,7 +1435,7 @@ impl<T: Transport> Session<T> {
         }
         self.source = Board::default();
         // A clone plan named two boards, and one of them is gone.
-        self.pending = None;
+        self.dismiss_plan();
         true
     }
 
@@ -1511,7 +1528,7 @@ impl<T: Transport> Session<T> {
     /// [`set_image`](Self::set_image) says.
     pub fn files_changed(&mut self) {
         self.picks = self.picks.wrapping_add(1);
-        self.pending = None;
+        self.dismiss_plan();
     }
 
     /// Whether a plan job is reading a picked file. The rows that choose those
@@ -1907,9 +1924,13 @@ impl<T: Transport> Session<T> {
         self.pending.take().map(Pending::into_confirmed)
     }
 
-    /// Throw away a plan nobody agreed to.
+    /// Throw away a plan nobody agreed to, a phone's included.
+    ///
+    /// Choosing another board, or another file, calls this. A plan is about the board
+    /// and the file it was read from, and a phone's plan is no different.
     pub fn dismiss_plan(&mut self) {
         self.pending = None;
+        self.android_pending = None;
     }
 
     /// Scan the bus at the next opportunity, rather than waiting for the next

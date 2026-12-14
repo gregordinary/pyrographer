@@ -300,7 +300,6 @@ Three plans get the gate with the refusal on it, and no way to continue:
 
 - An unlock of a phone that reports itself unlocked already
 - A sideload to a phone that is not in recovery's sideload
-- A sideload of a package for another device
 - A flash of the wrong file for the partition, or of an image too large for it
 - A flash to a device that does not answer the product named, or to a logical partition
 

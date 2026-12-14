@@ -208,9 +208,15 @@ impl Banner {
 pub enum SideloadRequest {
     /// The block with this number, from zero.
     Block(u64),
-    /// The install finished, and the transfer is over: `DONEDONE`.
+    /// The transfer is over: `DONEDONE`.
+    ///
+    /// **It does not say the install worked.** Recovery sends it at the end of every
+    /// sideload, whatever the install did **\[DOC\]** (`minadbd_services.cpp`: "we
+    /// always send kMinadbdServicesExitSuccess (i.e. "DONEDONE") regardless of the
+    /// install result").
     Done,
-    /// The install failed, and the transfer is over: `FAILFAIL`.
+    /// The transfer is over, and the install failed: `FAILFAIL`. Recovery sends it
+    /// for its rescue mode, and not for a sideload **\[DOC\]**.
     Failed,
 }
 

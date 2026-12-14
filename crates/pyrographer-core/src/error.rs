@@ -536,18 +536,20 @@ pub enum Error {
     /// finish writing out. The error inside is what went wrong.
     BackupFailed(Box<Error>),
 
-    /// Bringing a board up from its boot ROM failed partway.
+    /// An operation of several steps stopped with some of them done.
     ///
-    /// It says which part failed, and keeps the error that stopped it, a cancel
+    /// A bootstrap uploads one stage after another. A large fastboot flash sends its
+    /// image in parts, and recovery reads an update package as it installs it. The error
+    /// says which step stopped, and keeps the error that stopped it, a cancel
     /// included. The remedy for a lost device is that error's, so
     /// [`hint`](Error::hint) gives it.
-    BootstrapFailed {
+    StoppedPartway {
         /// What failed and how far it got, in words for a person: "uploading CODE471
         /// (UsbHead) to the maskrom board failed at byte 4096 of 791033".
         what: String,
         /// What stopped it.
         cause: Box<Error>,
-        /// What the board needs before another attempt, as a sentence, or `None`.
+        /// What the device needs now, as a sentence, or `None`.
         then: Option<String>,
     },
 
@@ -761,7 +763,7 @@ impl Error {
                  115200 8N1."
                     .to_string(),
             ),
-            Error::BootstrapFailed { cause, .. } => cause.hint(),
+            Error::StoppedPartway { cause, .. } => cause.hint(),
             Error::NotListening(_) => Some(
                 "nothing at that address listens for this transfer. A TFTP server that has not \
                  started yet, or has ended, answers this way. Start the board's TFTP server, such \
@@ -1144,7 +1146,7 @@ impl fmt::Display for Error {
                 "the copy of what the write overwrites did not finish, so nothing was written \
                  to the flash: {why}"
             ),
-            Error::BootstrapFailed { what, cause, then } => {
+            Error::StoppedPartway { what, cause, then } => {
                 // A protocol error's own sentence, without its prefix a second time.
                 match &**cause {
                     Error::Protocol(message) => write!(f, "{what}: {message}")?,

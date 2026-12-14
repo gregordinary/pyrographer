@@ -103,6 +103,35 @@ impl UnlockVia {
     }
 }
 
+/// How an unlock ended, as far as the phone said.
+///
+/// Neither says the bootloader is unlocked. Many phones answer `OKAY` and then ask
+/// their question on the screen **\[COMMUNITY\]**. A phone whose cable was pulled
+/// leaves the bus, and so does one that is erasing itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlockEnd {
+    /// The phone answered that it took the command.
+    Taken,
+    /// The phone left the bus without an answer.
+    LeftTheBus,
+}
+
+impl UnlockEnd {
+    /// What happened and what to do about it, as sentences both front-ends show.
+    pub fn describe(self) -> &'static str {
+        match self {
+            UnlockEnd::Taken => {
+                "The phone took the command. It can still be asking on its own screen, and it \
+                 erases its data once it unlocks."
+            }
+            UnlockEnd::LeftTheBus => {
+                "The phone left the bus without answering, as one does when it erases itself and \
+                 reboots. If the cable came out instead, nothing says whether it unlocked."
+            }
+        }
+    }
+}
+
 /// What an unlock would send, and what the device says about itself now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnlockPlan {
@@ -217,6 +246,9 @@ pub struct FlashPlan {
     pub is_logical: Option<bool>,
     /// What the device reports it is.
     pub product: Option<String>,
+    /// The device's serial number, as it reports it. The flash asks for it again,
+    /// and refuses another phone's.
+    pub serial: Option<String>,
     /// The product the person named, which the device must answer.
     pub named_product: Option<String>,
     /// Whether the bootloader is unlocked.
@@ -268,7 +300,11 @@ pub const NOT_READ_BACK: &str = "Fastboot reads no partition back. The device's 
 /// - A slot named for a partition that has none
 /// - A logical partition, which needs resizing before a flash, and pyrographer
 ///   does not resize one
+/// - An image of no bytes
 pub fn flash_refusal(plan: &FlashPlan) -> Option<String> {
+    if plan.image_size == 0 {
+        return Some("the image is empty, so there is nothing to flash".to_string());
+    }
     if let Some(why) = android_image::refusal(&plan.target, plan.kind) {
         return Some(why);
     }
@@ -333,6 +369,14 @@ async fn index_sparse(image: &mut dyn ReadAt, header: sparse::Header) -> Result<
     index.finish()?;
     Ok(index)
 }
+
+/// The variables a plan cannot do without, asked for one at a time where a device
+/// leaves them out of `getvar:all`.
+///
+/// Some bootloaders list less than they know **\[COMMUNITY\]**. Without the download
+/// limit, a large image would go out in one piece the device cannot take.
+pub(crate) const PLAN_VARIABLES: [&str; 4] =
+    ["product", "serialno", "unlocked", "max-download-size"];
 
 /// The variables asked one at a time when a device does not answer
 /// `getvar:all`. They are the ones a plan reads.
@@ -551,6 +595,43 @@ impl<T: Transport> Fastboot<T> {
         }
     }
 
+    /// [`variables`](Self::variables), with each of [`PLAN_VARIABLES`] the device
+    /// left out asked for by name.
+    async fn variables_for_a_plan(&mut self) -> Result<Variables> {
+        let mut variables = self.variables().await?;
+        for name in PLAN_VARIABLES {
+            if variables.get(name).is_none()
+                && let Some(value) = self.getvar(name).await?
+            {
+                variables.insert(name, &value);
+            }
+        }
+        Ok(variables)
+    }
+
+    /// Refuse an act on a phone that is not the one it was planned for.
+    ///
+    /// A window opens the phone again to run what a person agreed to, at the address
+    /// the planned one had. Another phone can be there by then. `planned` is each
+    /// variable with the answer the plan recorded. One the plan has no answer for, or
+    /// that the phone gives none for now, says nothing.
+    async fn same_phone(&mut self, planned: [(&str, Option<&str>); 2]) -> Result<()> {
+        for (name, was) in planned {
+            let Some(was) = was else { continue };
+            if let Some(now) = self.getvar(name).await?
+                && now.trim() != was.trim()
+            {
+                return Err(Error::InvalidRequest(format!(
+                    "the phone says its {name} is {}, and it was {} when this was planned. \
+                     Plan it again for the phone that is connected now",
+                    now.trim(),
+                    was.trim()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Reboot the device to `target`.
     ///
     /// A device can leave the bus before its `OKAY` arrives, because a reboot is
@@ -568,9 +649,14 @@ impl<T: Transport> Fastboot<T> {
     /// Stage `pieces` on the device in one data phase.
     ///
     /// `download:` announces the length, and the device answers `DATA` with the
-    /// length it will take, or `FAIL` when it cannot. The pieces then go out in
-    /// writes of [`DATA_WRITE`], read from `image` a window at a time, and the
-    /// device ends the phase with `OKAY`. Each window's bytes go to `sent`.
+    /// length it will take, or `FAIL` when it cannot. The pieces then go out as one
+    /// run of bytes, read from `image` a window at a time. The device ends the phase
+    /// with `OKAY`. Each window's bytes go to `sent`.
+    ///
+    /// Every write but the last is [`DATA_WRITE`] bytes, wherever one piece ends and
+    /// the next begins. A short USB packet ends a transfer. A bootloader that posted
+    /// one read for the whole phase would take a sparse header's few bytes for all of
+    /// it. AOSP's host joins its pieces the same way **\[DOC\]**.
     ///
     /// A cancel is honored before the first byte goes out. One that arrives during
     /// the phase stops it at the next window. The device is then left waiting for
@@ -612,7 +698,8 @@ impl<T: Transport> Fastboot<T> {
             }
         }
 
-        let mut window = Vec::with_capacity(DATA_WINDOW);
+        // At most one write short of full, between one window and the next.
+        let mut window = Vec::with_capacity(DATA_WINDOW + DATA_WRITE);
         for piece in pieces {
             let mut at = 0u64;
             while at < piece.len() {
@@ -621,26 +708,31 @@ impl<T: Transport> Fastboot<T> {
                     return Err(Error::Canceled);
                 }
                 let take = (piece.len() - at).min(DATA_WINDOW as u64) as usize;
-                window.clear();
-                window.resize(take, 0);
+                let held = window.len();
+                window.resize(held + take, 0);
                 match piece {
                     Piece::Bytes(bytes) => {
-                        window.copy_from_slice(&bytes[at as usize..at as usize + take])
+                        window[held..].copy_from_slice(&bytes[at as usize..at as usize + take])
                     }
                     Piece::Source { offset, .. } => {
                         image
-                            .read_at(offset + at, &mut window)
+                            .read_at(offset + at, &mut window[held..])
                             .await
                             .inspect_err(|_| self.desynchronized = true)?;
                     }
                     Piece::Zeros(_) => {}
                 }
-                for part in window.chunks(DATA_WRITE) {
+                let whole = window.len() - window.len() % DATA_WRITE;
+                for part in window[..whole].chunks(DATA_WRITE) {
                     self.send(part).await?;
                 }
+                window.drain(..whole);
                 at += take as u64;
                 sent(take as u64);
             }
+        }
+        if !window.is_empty() {
+            self.send(&window).await?;
         }
 
         match self.reply(QUICK_REPLY, &mut |_| {}).await? {
@@ -667,7 +759,8 @@ impl<T: Transport> Fastboot<T> {
     /// the partition. An image larger than one download is planned as several,
     /// each a sparse image under the device's limit. A device that reports no
     /// limit is sent the image in one download, and refuses it if it cannot take
-    /// it.
+    /// it. One download carries at most [`MAX_DOWNLOAD_LEN`](fastboot::MAX_DOWNLOAD_LEN)
+    /// bytes whatever the device says, so an image past that is split too.
     pub async fn plan_flash(
         &mut self,
         image: &mut dyn ReadAt,
@@ -675,7 +768,7 @@ impl<T: Transport> Fastboot<T> {
         slot: SlotChoice,
         named_product: Option<String>,
     ) -> Result<FlashPlan> {
-        let variables = self.variables().await?;
+        let variables = self.variables_for_a_plan().await?;
         let has_slot = match variables.has_slot(partition) {
             Some(answer) => Some(answer),
             None => self
@@ -725,7 +818,7 @@ impl<T: Transport> Fastboot<T> {
             None => self
                 .getvar(&format!("partition-size:{target}"))
                 .await?
-                .and_then(|value| fastboot::parse_number(&value)),
+                .and_then(|value| fastboot::parse_partition_size(&value)),
         };
         let is_logical = match variables.is_logical(&target) {
             Some(answer) => Some(answer),
@@ -736,7 +829,8 @@ impl<T: Transport> Fastboot<T> {
         };
 
         let image_size = image.size();
-        let mut first = vec![0u8; (image_size as usize).min(sparse::FILE_HEADER_LEN)];
+        // Taken in `u64`, because a 32-bit `usize` cuts the length of a large image.
+        let mut first = vec![0u8; image_size.min(sparse::FILE_HEADER_LEN as u64) as usize];
         image.read_at(0, &mut first).await?;
         let kind = android_image::identify(&first);
         let index = match sparse::Header::parse(&first)? {
@@ -748,9 +842,12 @@ impl<T: Transport> Fastboot<T> {
             .map_or(image_size, |index| index.header().expanded_len());
 
         let max_download = variables.max_download_size();
-        let splits = match (max_download, &index) {
-            (Some(limit), Some(index)) if image_size > limit => sparse::split_sparse(index, limit)?,
-            (Some(limit), None) if image_size > limit => {
+        let limit = max_download
+            .unwrap_or(fastboot::MAX_DOWNLOAD_LEN)
+            .min(fastboot::MAX_DOWNLOAD_LEN);
+        let splits = match &index {
+            Some(index) if image_size > limit => sparse::split_sparse(index, limit)?,
+            None if image_size > limit => {
                 sparse::split_raw(image_size, sparse::RAW_SPLIT_BLOCK_SIZE, limit)?
             }
             _ => vec![Split {
@@ -773,6 +870,7 @@ impl<T: Transport> Fastboot<T> {
             max_download,
             is_logical,
             product: variables.product().map(str::to_string),
+            serial: variables.serial().map(str::to_string),
             named_product,
             unlocked: variables.unlocked(),
             slot_without_slots,
@@ -783,10 +881,16 @@ impl<T: Transport> Fastboot<T> {
     /// Flash an image as a person agreed to: each planned download, then
     /// `flash:` to the planned partition.
     ///
-    /// The plan is checked again first, and an image whose length changed since
-    /// the plan is not sent. Each `flash:` is waited for as long as
+    /// The plan is checked again first. An image whose length changed since the plan
+    /// is not sent. The phone is asked for its serial number and product again, and one
+    /// that is not the phone the plan was made on is refused. Each `flash:` is waited for as long as
     /// [`SLOW_REPLY`], and the device's lines go to `messages`. Nothing is read
     /// back, as [`NOT_READ_BACK`] says.
+    ///
+    /// A cancel is taken between windows of a download. It cannot interrupt the phone
+    /// as it writes, so one asked for then waits until the phone answers. A flash that
+    /// stops with the partition written in part is [`Error::StoppedPartway`], which
+    /// says how much of it was.
     pub async fn flash(
         &mut self,
         confirmed: ConfirmedFlash,
@@ -807,10 +911,42 @@ impl<T: Transport> Fastboot<T> {
                 plan.image_size
             )));
         }
+        self.same_phone([
+            ("serialno", plan.serial.as_deref()),
+            ("product", plan.product.as_deref()),
+        ])
+        .await?;
+
         let command = format!("flash:{}", plan.target);
-        for split in &plan.splits {
-            self.download(image, &split.pieces, sent, cancel).await?;
-            self.run(&command, SLOW_REPLY, messages).await?;
+        let parts = plan.splits.len();
+        for (index, split) in plan.splits.iter().enumerate() {
+            // Whether the phone can have been writing when this part failed. A part
+            // that did not arrive wrote nothing, and a `FAIL` is the phone's own word.
+            // A reply that never came says neither.
+            let (cause, writing) = match self.download(image, &split.pieces, sent, cancel).await {
+                Err(cause) => (cause, false),
+                Ok(()) => match self.run(&command, SLOW_REPLY, messages).await {
+                    Ok(_) => continue,
+                    Err(cause @ Error::DeviceRefused { .. }) => (cause, false),
+                    Err(cause) => (cause, true),
+                },
+            };
+            if index == 0 && !writing {
+                return Err(cause);
+            }
+            return Err(Error::StoppedPartway {
+                what: format!(
+                    "`{}` is not wholly written: the phone took {index} of the image's {parts} \
+                     parts",
+                    plan.target
+                ),
+                cause: Box::new(cause),
+                then: Some(
+                    "Flash it again before the phone starts from it. The bootloader it is in now \
+                     is what can write it"
+                        .to_string(),
+                ),
+            });
         }
         Ok(())
     }
@@ -852,29 +988,36 @@ impl<T: Transport> Fastboot<T> {
     pub async fn plan_unlock(&mut self, via: UnlockVia) -> Result<UnlockPlan> {
         Ok(UnlockPlan {
             via,
-            variables: self.variables().await?,
+            variables: self.variables_for_a_plan().await?,
         })
     }
 
     /// Unlock the bootloader, as a person agreed to. **The phone erases its user
     /// data as it unlocks.**
     ///
-    /// The phone asks on its own screen first, so the reply is waited for as long
-    /// as [`SLOW_REPLY`]. A phone that leaves the bus once it has its answer, to
-    /// erase and reboot, has unlocked. A refusal carries the phone's own reason.
+    /// The phone can ask on its own screen first, so the reply is waited for as long
+    /// as [`SLOW_REPLY`]. [`UnlockEnd`] says how it ended, and neither ending is the
+    /// phone saying it is unlocked. A refusal carries the phone's own reason. A phone
+    /// other than the one the plan was read from, by its serial number and product, is
+    /// not sent the command.
     pub async fn unlock(
         &mut self,
         confirmed: ConfirmedUnlock,
         messages: MessageSink<'_>,
-    ) -> Result<()> {
+    ) -> Result<UnlockEnd> {
         let plan = confirmed.0;
         if let Some(why) = unlock_refusal(&plan) {
             return Err(Error::InvalidRequest(why));
         }
+        self.same_phone([
+            ("serialno", plan.variables.serial()),
+            ("product", plan.variables.product()),
+        ])
+        .await?;
         self.ready()?;
         self.send(&fastboot::command(plan.command())?).await?;
         match self.reply(SLOW_REPLY, messages).await {
-            Ok(Reply::Okay(_)) => Ok(()),
+            Ok(Reply::Okay(_)) => Ok(UnlockEnd::Taken),
             Ok(Reply::Fail(reason)) => Err(Error::DeviceRefused {
                 command: plan.command().to_string(),
                 reason,
@@ -888,7 +1031,7 @@ impl<T: Transport> Fastboot<T> {
             }
             Err(Error::Disconnected) => {
                 self.desynchronized = true;
-                Ok(())
+                Ok(UnlockEnd::LeftTheBus)
             }
             Err(other) => Err(other),
         }
@@ -975,6 +1118,7 @@ impl<T: Transport> Fastboot<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::fastboot_plan_variables as all;
     use crate::transport::testing::{ScriptedTransport, Step};
 
     fn write(text: &str) -> Step {
@@ -1250,9 +1394,9 @@ mod tests {
         let mut device = Fastboot::new(ScriptedTransport::new(vec![
             write("download:0000000b"),
             reply("DATA0000000b"),
-            Step::ExpectWrite(vec![0xaa; 4]),
-            Step::ExpectWrite(vec![2, 3, 4, 5]),
-            Step::ExpectWrite(vec![0; 3]),
+            // One write: a sparse header and the chunk after it are not two
+            // transfers, the first of them short.
+            Step::ExpectWrite(vec![0xaa, 0xaa, 0xaa, 0xaa, 2, 3, 4, 5, 0, 0, 0]),
             reply("OKAY"),
         ]));
         let mut total = 0;
@@ -1265,6 +1409,49 @@ mod tests {
         .unwrap();
         assert_eq!(total, 11);
         device.into_transport().assert_drained();
+    }
+
+    /// Every write of a phase is full but the last, wherever one piece ends and the
+    /// next begins. A short one in the middle ends the transfer for a bootloader that
+    /// posted one read for the whole phase.
+    #[test]
+    fn only_the_last_write_of_a_phase_is_short() {
+        let mut image: Vec<u8> = (0..2 * DATA_WRITE).map(|i| (i % 251) as u8).collect();
+        let source = Piece::Source {
+            offset: 5,
+            len: (2 * DATA_WRITE - 5) as u64,
+        };
+        let pieces = [
+            Piece::Bytes(vec![0xaa; 28]),
+            Piece::Bytes(vec![0xbb; 12]),
+            source,
+            Piece::Zeros(7),
+        ];
+        let mut phase = vec![0xaa; 28];
+        phase.extend([0xbb; 12]);
+        phase.extend_from_slice(&image[5..]);
+        phase.extend([0; 7]);
+        let len = phase.len();
+        let mut steps = vec![
+            write(&format!("download:{len:08x}")),
+            reply(&format!("DATA{len:08x}")),
+        ];
+        steps.extend(
+            phase
+                .chunks(DATA_WRITE)
+                .map(|part| Step::ExpectWrite(part.to_vec())),
+        );
+        steps.push(reply("OKAY"));
+        let mut device = Fastboot::new(ScriptedTransport::new(steps));
+        let mut total = 0;
+        pollster::block_on(device.download(
+            &mut image,
+            &pieces,
+            &mut |n| total += n,
+            &Cancel::new(),
+        ))
+        .unwrap();
+        assert_eq!(total, len as u64);
     }
 
     /// A piece larger than one write goes out in writes of [`DATA_WRITE`].
@@ -1402,10 +1589,11 @@ mod tests {
             ]));
             let mut seen = Vec::new();
             let plan = unlock_plan(via, "unlocked: no");
-            pollster::block_on(
+            let end = pollster::block_on(
                 device.unlock(plan.confirm(), &mut |line| seen.push(line.to_string())),
             )
             .unwrap();
+            assert_eq!(end, UnlockEnd::Taken);
             assert_eq!(seen, vec!["Waiting for confirmation on the device"]);
             device.into_transport().assert_drained();
             assert_eq!(UnlockVia::parse(via.name()), Some(via));
@@ -1439,13 +1627,15 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_that_leaves_to_erase_has_unlocked_and_one_that_refuses_says_why() {
+    fn a_phone_that_leaves_is_not_called_unlocked_and_one_that_refuses_says_why() {
         let mut device = Fastboot::new(ScriptedTransport::new(vec![
             write("oem unlock"),
             Step::Disconnect,
         ]));
         let plan = unlock_plan(UnlockVia::Oem, "unlocked: no");
-        pollster::block_on(device.unlock(plan.confirm(), &mut |_| {})).unwrap();
+        let end = pollster::block_on(device.unlock(plan.confirm(), &mut |_| {})).unwrap();
+        assert_eq!(end, UnlockEnd::LeftTheBus);
+        assert!(end.describe().contains("nothing says whether it unlocked"));
 
         let mut device = Fastboot::new(ScriptedTransport::new(vec![
             write("flashing unlock"),
@@ -1468,20 +1658,64 @@ mod tests {
             reply("INFOunlocked: no"),
             reply("INFOproduct: dumpling"),
             reply("OKAY"),
+            // What it did not list is asked for by name.
+            write("getvar:serialno"),
+            reply("OKAYabc123"),
+            write("getvar:max-download-size"),
+            reply("FAILunknown variable"),
         ]));
         let plan = pollster::block_on(device.plan_unlock(UnlockVia::Oem)).unwrap();
         assert_eq!(plan.command(), "oem unlock");
         assert_eq!(plan.variables.unlocked(), Some(false));
         assert_eq!(plan.variables.product(), Some("dumpling"));
+        assert_eq!(plan.variables.serial(), Some("abc123"));
         assert!(unlock_refusal(&plan).is_none());
     }
 
-    /// The `getvar:all` a plan reads, from a list of lines.
-    fn all(lines: &[&str]) -> Vec<Step> {
-        let mut steps = vec![write("getvar:all")];
-        steps.extend(lines.iter().map(|line| reply(&format!("INFO{line}"))));
-        steps.push(reply("OKAY"));
-        steps
+    /// An act planned for one phone is not run on another that answers at its
+    /// address, whether the act is an unlock or a flash.
+    #[test]
+    fn an_act_planned_for_another_phone_is_refused() {
+        let plan = UnlockPlan {
+            via: UnlockVia::Oem,
+            variables: Variables::from_lines([
+                "unlocked: no",
+                "serialno: abc123",
+                "product: dumpling",
+            ]),
+        };
+        let mut other = Fastboot::new(ScriptedTransport::new(vec![
+            write("getvar:serialno"),
+            reply("OKAYxyz789"),
+        ]));
+        let error = pollster::block_on(other.unlock(plan.confirm(), &mut |_| {}))
+            .expect_err("another phone");
+        assert!(error.to_string().contains("xyz789"), "{error}");
+        assert!(!other.is_desynchronized());
+
+        let mut image = b"ANDROID!".to_vec();
+        let (plan, _) = plan_on(
+            slotless(&["serialno: abc123"]),
+            &mut image,
+            "recovery",
+            SlotChoice::Active,
+            None,
+        );
+        let mut other = Fastboot::new(ScriptedTransport::new(vec![
+            write("getvar:serialno"),
+            reply("FAILunknown variable"), // no answer says nothing
+            write("getvar:product"),
+            reply("OKAYcheeseburger"),
+        ]));
+        let error = pollster::block_on(other.flash(
+            plan.unwrap().confirm(),
+            &mut image,
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("another product");
+        assert!(error.to_string().contains("cheeseburger"), "{error}");
     }
 
     /// A phone with no slots, whose `getvar:all` lists everything a plan reads.
@@ -1538,6 +1772,8 @@ mod tests {
         device.into_transport().assert_drained();
 
         let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write("getvar:product"), // the phone the plan was read from
+            reply("OKAYhammerhead"),
             write("download:00000010"),
             reply("DATA00000010"),
             Step::ExpectWrite(image.clone()),
@@ -1633,6 +1869,144 @@ mod tests {
         );
         let why = flash_refusal(&plan.unwrap()).unwrap();
         assert!(why.contains("holds"), "{why}");
+    }
+
+    /// An image of no bytes is refused at the plan, and not at the download after a
+    /// person agreed to it.
+    #[test]
+    fn an_empty_image_is_refused_at_the_plan() {
+        let mut image = Vec::new();
+        let (plan, _) = plan_on(
+            slotless(&[]),
+            &mut image,
+            "recovery",
+            SlotChoice::Active,
+            None,
+        );
+        let why = flash_refusal(&plan.unwrap()).expect("nothing to flash");
+        assert!(why.contains("empty"), "{why}");
+    }
+
+    /// One download carries 32 bits of length, so an image past that is split even
+    /// for a device that reports no limit, or one that reports zero.
+    #[test]
+    fn an_image_past_four_gibibytes_is_split_whatever_the_device_says() {
+        /// An image that is its length and nothing else.
+        struct Huge(u64);
+        impl ReadAt for Huge {
+            fn size(&self) -> u64 {
+                self.0
+            }
+            fn read_at<'a>(
+                &'a mut self,
+                _offset: u64,
+                buf: &'a mut [u8],
+            ) -> crate::image::BoxFuture<'a, Result<()>> {
+                buf.fill(0);
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+        for said in [&[][..], &["max-download-size: 0"][..]] {
+            let mut lines = vec![
+                "product: hammerhead",
+                "has-slot:system: no",
+                "is-logical:system: no",
+                "partition-size:system: 200000000",
+            ];
+            lines.extend_from_slice(said);
+            let mut device = Fastboot::new(ScriptedTransport::new(all(&lines)));
+            let plan = pollster::block_on(device.plan_flash(
+                &mut Huge((4 << 30) + 4096),
+                "system",
+                SlotChoice::Active,
+                None,
+            ))
+            .expect("a plan");
+            assert_eq!(plan.max_download, None);
+            assert_eq!(plan.partition_size, Some(0x2_0000_0000), "hex with no 0x");
+            assert!(plan.splits().len() > 1);
+            assert!(
+                plan.splits()
+                    .iter()
+                    .all(|split| split.len() <= fastboot::MAX_DOWNLOAD_LEN)
+            );
+            assert!(flash_refusal(&plan).is_none());
+        }
+    }
+
+    /// A flash that stops after the phone took one part says how much of the
+    /// partition was written, and a first part that never arrived says only why.
+    #[test]
+    fn a_flash_that_stops_between_parts_says_the_partition_is_part_written() {
+        let lines = [
+            "max-download-size: 0x2000",
+            "partition-size:system: 0x100000",
+            "has-slot:system: no",
+            "is-logical:system: no",
+        ];
+        // Refused at the first part: the phone said no, and nothing was written.
+        let mut image = vec![0x5au8; 0x3000];
+        let (plan, _) = plan_on(all(&lines), &mut image, "system", SlotChoice::Active, None);
+        let plan = plan.unwrap();
+        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            write(&format!("download:{:08x}", plan.splits()[0].len())),
+            reply("FAILno"),
+        ]));
+        let error = pollster::block_on(device.flash(
+            plan.confirm(),
+            &mut image,
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("refused");
+        assert!(matches!(error, Error::DeviceRefused { .. }), "{error:?}");
+
+        // The phone took the first part, and left the bus before the second.
+        let (plan, _) = plan_on(all(&lines), &mut image, "system", SlotChoice::Active, None);
+        let plan = plan.unwrap();
+        let parts = plan.splits().len();
+        assert!(parts > 1);
+        let mut phase = Vec::new();
+        for piece in &plan.splits()[0].pieces {
+            match piece {
+                Piece::Bytes(bytes) => phase.extend_from_slice(bytes),
+                Piece::Source { offset, len } => {
+                    phase.extend_from_slice(&image[*offset as usize..(*offset + *len) as usize])
+                }
+                Piece::Zeros(count) => phase.resize(phase.len() + *count as usize, 0),
+            }
+        }
+        let first = phase.len();
+        let second = plan.splits()[1].len();
+        let mut steps = vec![
+            write(&format!("download:{first:08x}")),
+            reply(&format!("DATA{first:08x}")),
+            Step::ExpectWrite(phase),
+            reply("OKAY"),
+            write("flash:system"),
+            reply("OKAY"),
+        ];
+        steps.extend([write(&format!("download:{second:08x}")), Step::Disconnect]);
+        let mut device = Fastboot::new(ScriptedTransport::new(steps));
+        let error = pollster::block_on(device.flash(
+            plan.confirm(),
+            &mut image,
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("the phone left");
+        let said = error.to_string();
+        assert!(
+            said.contains(&format!("took 1 of the image's {parts} parts")),
+            "{said}"
+        );
+        assert!(said.contains("Flash it again"), "{said}");
+        assert!(
+            error.hint().is_some(),
+            "and the remedy for a lost device is kept"
+        );
     }
 
     /// A raw image larger than one download is planned as several, each under

@@ -164,7 +164,7 @@ impl Stage {
     /// Wrap a transport failure with which stage it hit and what the driver was
     /// doing, keeping the cause.
     fn failed(&self, doing: &str, cause: Error) -> Error {
-        Error::BootstrapFailed {
+        Error::StoppedPartway {
             what: format!(
                 "bootstrapping the Ingenic board failed while {doing} for stage '{}'",
                 self.name
@@ -178,7 +178,7 @@ impl Stage {
     /// stage too large for its target memory then reports how many bytes the boot
     /// ROM accepted, not a bare "the write failed".
     fn failed_at(&self, done_in_stage: usize, cause: Error) -> Error {
-        Error::BootstrapFailed {
+        Error::StoppedPartway {
             what: format!(
                 "uploading the Ingenic stage '{}' failed at byte {} of {}",
                 self.name,
@@ -433,12 +433,12 @@ fn power_cycle_first(identity: &BootRomIdentity, error: Error) -> Error {
          before trying again.{unread}"
     );
     match error {
-        Error::BootstrapFailed { what, cause, .. } => Error::BootstrapFailed {
+        Error::StoppedPartway { what, cause, .. } => Error::StoppedPartway {
             what,
             cause,
             then: Some(then),
         },
-        cause => Error::BootstrapFailed {
+        cause => Error::StoppedPartway {
             what: "the bootstrap stopped after stage1 had started".to_string(),
             cause: Box::new(cause),
             then: Some(then),
@@ -1003,7 +1003,7 @@ mod tests {
         ))
         .expect_err("canceled");
         assert!(
-            matches!(&error, Error::BootstrapFailed { cause, .. } if matches!(**cause, Error::Canceled)),
+            matches!(&error, Error::StoppedPartway { cause, .. } if matches!(**cause, Error::Canceled)),
             "{error:?}"
         );
         assert!(error.to_string().contains("power the board off"), "{error}");

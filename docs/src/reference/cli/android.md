@@ -150,6 +150,7 @@ The plan is made before anything is written, and it checks what it can:
 | The size | The image lays down more than the partition holds. A sparse image is measured by what it expands to. |
 | The product | `--product` names a codename the device does not answer |
 | The slot | `--slot` names a slot for a partition that has none |
+| The image | It is empty |
 | A logical partition | The partition lies inside `super`. It needs resizing first, and pyrographer does not resize one. |
 
 On a partition with slots, the flash aims at the active slot, and the plan names it:
@@ -161,7 +162,11 @@ codename a build is made for, and `fastboot info` shows it.
 
 An image larger than one download goes as several sparse images, each under the device's limit.
 The device lays each part down where it belongs `[COMMUNITY]`. The plan says how many. A
-device that reports no limit is sent the image whole, and refuses it if it cannot take it.
+device that reports no limit is sent the image whole, and refuses it if it cannot take it. No
+download carries 4 GiB, so a larger image is split for every device.
+
+If a flash of several parts stops between them, the partition holds part of the image. The error
+says how many parts the phone took. Flash the partition again before the phone starts from it.
 
 A locked bootloader refuses a flash itself, and the plan shows the lock state before you agree.
 `--dry-run` prints the plan and stops, and `--yes` answers the question.
@@ -191,6 +196,7 @@ Device:       18d1:d00d  003:21 (fastboot)
 Product:      dumpling
 Serial:       not reported
 Unlocked now: no
+Secure:       yes
 Sends:        oem unlock
 
 Unlocking erases everything on the phone: every app, account, photo and file. The phone also
@@ -204,6 +210,11 @@ Typing the coordinate agrees to one phone, where a keystroke agrees to whatever 
 `--dry-run` prints the plan and stops. `--yes` answers the question only beside `--device`,
 which names the phone by another route. A bootloader that reports itself unlocked already is not
 sent the command.
+
+A phone's answer to the command is not proof that it unlocked. Some phones answer first and ask on
+their screen afterward `[COMMUNITY]`. One that erases itself leaves the bus without answering, and
+so does one whose cable came out. `unlock` says which of the two it saw. The phone's screen, or
+`fastboot info` once it is back, says whether it unlocked.
 
 Many phones need a setting turned on before they take an unlock. On a OnePlus 5T, it is *OEM
 unlocking* in Developer options `[COMMUNITY]`. A phone that is not set to allow it refuses, with
@@ -259,18 +270,23 @@ Proceed? [y/N]
 ```
 
 The plan names the state the phone connected in, the device it says it is, and the device the
-package names in its own metadata. Two refusals come before anything is sent:
+package names in its own metadata. A phone that is not in recovery's sideload is refused before
+anything is sent, and the refusal says which menu entries start it.
 
-- A phone that is not in recovery's sideload. The refusal says which menu entries start it.
-- A package that names its devices, sent to a phone that names itself as none of them.
-
-Where either side names nothing, there is nothing to compare, and the plan says so. Recovery
-makes its own checks either way, of the package's signature and of the device `[COMMUNITY]`. A
-package whose metadata is compressed is reported as not read, and recovery's checks still run.
+If the package names its devices and the phone says it is none of them, the plan warns you. It is
+not refused, because one build can serve phones whose recovery gives another name. Recovery makes
+its own checks either way, of the package's signature and of the device `[COMMUNITY]`. Where
+either side names nothing, there is nothing to compare, and the plan says so. A package whose
+metadata is compressed is reported as not read.
 
 Recovery reads the package more than once: once to verify it, and again to install it
 `[UNVERIFIED]`. The progress line is measured against twice the package for that reason. A
 sideload is not read back. Recovery's own checks are what stand behind it.
+
+**A sideload that ends does not mean the package installed.** Recovery ends every sideload the same
+way, whatever the install did `[DOC]`. The phone's screen says whether it worked. If the transfer
+stops partway, recovery can have installed part of the package. Sideload again before the phone
+starts its system.
 
 Recovery's sideload asks for no ADB authentication `[DOC]`. A phone serving ADB from a running
 system does ask, and `sideload` refuses it with what to do instead. A running `adb` server holds

@@ -3878,7 +3878,13 @@ impl App {
             });
             return;
         }
-        let Some(destination) = self.session.target.handle.clone() else {
+        // A phone's plan names its own phone, and that is the one it runs on.
+        let planned = self
+            .session
+            .android_pending
+            .as_ref()
+            .map(|pending| pending.handle.clone());
+        let Some(destination) = planned.or_else(|| self.session.target.handle.clone()) else {
             return;
         };
 

@@ -23,9 +23,10 @@ use pyrographer_core::image::{SyncReader, SyncWriter};
 use pyrographer_core::partition::TableFormat;
 use pyrographer_core::testing::{
     CHIP_VERSION, FLASH_SECTORS, RK3588_CHIP_VERSION, a_boards_partitions, cbw, cbw_with_subcode,
-    gpt_copy, gpt_table, partition_head, scripted_chip_version, scripted_chip_version_of,
-    scripted_gpt, scripted_holdings, scripted_info, scripted_info_of, scripted_no_table,
-    scripted_plan, scripted_plan_with_gpt, scripted_read, scripted_storage_medium, sector,
+    fastboot_plan_variables, gpt_copy, gpt_table, partition_head, scripted_chip_version,
+    scripted_chip_version_of, scripted_gpt, scripted_holdings, scripted_info, scripted_info_of,
+    scripted_no_table, scripted_plan, scripted_plan_with_gpt, scripted_read,
+    scripted_storage_medium, sector,
 };
 use pyrographer_core::transport::testing::{
     ScriptedNetwork, ScriptedSerial, ScriptedTransport, SerialStep, Step, typed_line,
@@ -3555,11 +3556,7 @@ fn a_rebooted_phone_is_forgotten_and_the_bus_rescanned() {
 fn an_unlock_planned(session: &mut Session<ScriptedTransport>, phone: &DeviceInfo, unlocked: &str) {
     let work = session
         .start_android(
-            ScriptedTransport::new(vec![
-                Step::ExpectWrite(b"getvar:all".to_vec()),
-                Step::Reply(format!("INFOunlocked: {unlocked}").into_bytes()),
-                Step::Reply(b"OKAY".to_vec()),
-            ]),
+            ScriptedTransport::new(fastboot_plan_variables(&[&format!("unlocked: {unlocked}")])),
             AndroidTask::PlanUnlock(pyrographer_core::fastboot::UnlockVia::Oem),
             Some(phone.clone()),
             0.0,
@@ -3607,6 +3604,41 @@ fn an_unlock_plan_is_a_gate_confirmed_by_the_phones_coordinate() {
     assert!(session.android_pending.is_none(), "the gate is spent");
 }
 
+/// A phone's plan goes when its phone does, when another board is chosen, and when the
+/// file it was read from is. Whatever comes up at the phone's address next is another
+/// device, and the act opens the phone afresh.
+#[test]
+fn a_phones_plan_is_dropped_with_its_phone_its_slot_and_its_file() {
+    let phone = a_phone(21);
+    let other = a_phone(22);
+    let with_a_plan = || {
+        let mut session: Session<ScriptedTransport> = Session::new(ConfirmBy::Coordinate);
+        session.devices_seen(vec![phone.clone(), other.clone()], 0.0);
+        session.select_target(phone.clone(), phone.clone());
+        an_unlock_planned(&mut session, &phone, "no");
+        assert!(session.android_pending.is_some());
+        session
+    };
+
+    let mut session = with_a_plan();
+    session.devices_seen(vec![phone.clone(), other.clone()], 1.0);
+    assert!(session.android_pending.is_some(), "still there");
+    session.devices_seen(vec![other.clone()], 2.0);
+    assert!(session.android_pending.is_none(), "the phone left");
+    assert!(
+        matches!(&session.last, Some(Err(Error::InvalidRequest(why))) if why.contains("left the bus")),
+        "and the person is told"
+    );
+
+    let mut session = with_a_plan();
+    session.select_target(other.clone(), other.clone());
+    assert!(session.android_pending.is_none(), "another phone is chosen");
+
+    let mut session = with_a_plan();
+    session.set_image(None);
+    assert!(session.android_pending.is_none(), "the file was set aside");
+}
+
 /// A phone that reports itself unlocked gets the gate with the refusal on it,
 /// and no way to say yes.
 #[test]
@@ -3638,10 +3670,7 @@ fn a_plan_for_a_phone_no_longer_in_the_slot_is_dropped() {
 
     let work = session
         .start_android(
-            ScriptedTransport::new(vec![
-                Step::ExpectWrite(b"getvar:all".to_vec()),
-                Step::Reply(b"OKAY".to_vec()),
-            ]),
+            ScriptedTransport::new(fastboot_plan_variables(&[])),
             AndroidTask::PlanUnlock(pyrographer_core::fastboot::UnlockVia::Flashing),
             Some(phone.clone()),
             0.0,
@@ -3714,13 +3743,11 @@ fn a_flash_plan_is_a_gate_confirmed_by_the_phones_coordinate() {
 
     let work = session
         .start_android(
-            ScriptedTransport::new(vec![
-                Step::ExpectWrite(b"getvar:all".to_vec()),
-                Step::Reply(b"INFOpartition-size:recovery: 0x2000".to_vec()),
-                Step::Reply(b"INFOhas-slot:recovery: no".to_vec()),
-                Step::Reply(b"INFOis-logical:recovery: no".to_vec()),
-                Step::Reply(b"OKAY".to_vec()),
-            ]),
+            ScriptedTransport::new(fastboot_plan_variables(&[
+                "partition-size:recovery: 0x2000",
+                "has-slot:recovery: no",
+                "is-logical:recovery: no",
+            ])),
             AndroidTask::PlanFlash {
                 image: Box::new(b"ANDROID!".to_vec()),
                 partition: "recovery".to_string(),

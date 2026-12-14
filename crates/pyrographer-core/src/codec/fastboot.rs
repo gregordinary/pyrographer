@@ -175,6 +175,22 @@ pub fn parse_number(value: &str) -> Option<u64> {
     }
 }
 
+/// Read a `partition-size` value, which is hex with or without its `0x`.
+///
+/// Some bootloaders leave the prefix out, and a Nexus 5's is one. AOSP's host reads
+/// every value of this variable as hex for that reason **\[DOC\]** (`fastboot`'s
+/// `fb_fix_numeric_var`). Read as decimal, a size that happens to have no letters in
+/// it would be too small, and an image that fits would be refused.
+pub fn parse_partition_size(value: &str) -> Option<u64> {
+    let value = value.trim();
+    super::hex_u64(
+        value
+            .strip_prefix("0x")
+            .or_else(|| value.strip_prefix("0X"))
+            .unwrap_or(value),
+    )
+}
+
 /// Read a yes-or-no variable. Anything but `yes` or `no` is no answer.
 pub fn parse_yes_no(value: &str) -> Option<bool> {
     match value.trim() {
@@ -275,9 +291,12 @@ impl Variables {
         self.get("version-bootloader")
     }
 
-    /// The most one `download:` can stage, in bytes.
+    /// The most one `download:` can stage, in bytes. A device that answers zero
+    /// reports no limit, as AOSP's host reads it **\[DOC\]**.
     pub fn max_download_size(&self) -> Option<u64> {
-        self.get("max-download-size").and_then(parse_number)
+        self.get("max-download-size")
+            .and_then(parse_number)
+            .filter(|&limit| limit > 0)
     }
 
     /// The active slot, without its underscore: `a` or `b`.
@@ -315,7 +334,7 @@ impl Variables {
     /// A partition's size in bytes.
     pub fn partition_size(&self, partition: &str) -> Option<u64> {
         self.get(&format!("partition-size:{partition}"))
-            .and_then(parse_number)
+            .and_then(parse_partition_size)
     }
 
     /// Whether a partition is a logical one, inside `super`.
@@ -355,6 +374,27 @@ impl Variables {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A partition's size is hex with or without its prefix. Read as decimal, one with
+    /// no letters in it would be a fraction of the partition.
+    #[test]
+    fn a_partition_size_is_hex_with_or_without_its_prefix() {
+        assert_eq!(
+            parse_partition_size("0x0000000001680000"),
+            Some(0x0168_0000)
+        );
+        assert_eq!(parse_partition_size("1680000"), Some(0x0168_0000));
+        assert_eq!(parse_partition_size(" 0X1f "), Some(0x1f));
+        assert_eq!(parse_partition_size(""), None);
+        assert_eq!(parse_partition_size("raw"), None);
+        let variables = Variables::from_lines(["partition-size:boot: 1400000"]);
+        assert_eq!(variables.partition_size("boot"), Some(0x0140_0000));
+        assert_eq!(
+            Variables::from_lines(["max-download-size: 0"]).max_download_size(),
+            None,
+            "no limit, rather than a download of nothing"
+        );
+    }
 
     #[test]
     fn a_command_is_its_ascii_with_no_terminator() {
