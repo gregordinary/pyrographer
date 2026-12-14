@@ -26,8 +26,8 @@
 //! `Instant::now()` panics on `wasm32`, so nothing in core measures elapsed time. A
 //! wait therefore counts reads rather than a [`Duration`]. Each read carries the
 //! transport's own deadline, so a count still bounds the wait in wall-clock time,
-//! and core needs no clock. [`recovery`](crate::recovery) uses the same idiom, with
-//! the same naming (`HANDSHAKE_READS`, `ACK_READS`).
+//! and core needs no clock. The XMODEM sender in [`modem`](crate::modem) counts its
+//! waits the same way ([`EOT_QUIET_READS`](crate::modem::EOT_QUIET_READS)).
 //!
 //! A read returns as soon as any bytes arrive, so a far end that is printing spends
 //! reads fast. A board's boot log can cost a hundred reads before its autoboot
@@ -258,6 +258,39 @@ impl Patience {
             )
         }
     }
+}
+
+/// Read the rest of the line the far end is printing, and return it as it was
+/// printed, less its line break.
+///
+/// The text already in `console` after the cursor counts. `who` names the far end
+/// in the error for a line that never ends within `patience`.
+pub async fn rest_of_line<S: Serial>(
+    serial: &mut S,
+    console: &mut Console,
+    patience: Patience,
+    who: &str,
+    sink: ConsoleSink<'_>,
+    cancel: &Cancel,
+) -> Result<String> {
+    let found = look_for_patiently(
+        serial,
+        console,
+        &[Pattern::anywhere(b"\n")],
+        patience,
+        sink,
+        cancel,
+    )
+    .await?;
+    let Some(found) = found else {
+        return Err(Error::Protocol(format!(
+            "{who} stopped partway through a line. Recent console output:\n{}",
+            console.tail_text()
+        )));
+    };
+    let line = crate::codec::console::text(console.before(&found)).to_string();
+    console.consume(&found);
+    Ok(line)
 }
 
 /// Read from `serial` into `console` until one of `patterns` appears, for as long

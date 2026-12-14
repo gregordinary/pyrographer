@@ -270,6 +270,32 @@ pub enum Error {
         transcript: String,
     },
 
+    /// A StarFive recovery stopped after it had written part of the flash.
+    ///
+    /// The SPL and U-Boot are two writes, and the SPL's backup copy lands inside
+    /// U-Boot's region. A plan refuses to write the SPL without the U-Boot that goes
+    /// with it. A stop between the two leaves the flash in that same state. The
+    /// board can fail to boot from its flash until a whole recovery has run.
+    RecoveryHalfWritten {
+        /// What reached the flash, in words that finish "the recovery stopped after
+        /// it ...". A stage sent whose verdict was never read is named as such.
+        state: String,
+        /// What stopped the recovery.
+        cause: Box<Error>,
+    },
+
+    /// A StarFive recovery agent answered a block with text, so it was reading a
+    /// line and not receiving a file.
+    ///
+    /// The last block reached it as typing: up to 133 bytes went into its line
+    /// reader. The sender stopped at once, before anything more went out. The
+    /// agent's next line can still open the OTP fuse menu, as
+    /// [`FuseMenuOpened`](Error::FuseMenuOpened) describes.
+    TypedIntoAgent {
+        /// The end of the console transcript, which shows what the agent printed.
+        transcript: String,
+    },
+
     /// A board's Linux printed no answer to a SysRq key sent after a BREAK, and
     /// nothing more was sent.
     ///
@@ -656,6 +682,29 @@ impl Error {
                     ""
                 }
             )),
+            Error::RecoveryHalfWritten { cause, .. } => {
+                // The fuse menu comes first: a board about to burn fuses has to be
+                // off before anything else matters.
+                let first = match **cause {
+                    Error::FuseMenuOpened { .. } | Error::TypedIntoAgent { .. } => cause
+                        .hint()
+                        .map(|hint| format!("{hint}\n\n"))
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                Some(format!(
+                    "{first}the flash holds part of this recovery and not all of it, so the board \
+                     can fail to boot from its flash. Run the whole recovery again, with the SPL \
+                     and U-Boot together, before you power the board to boot from its flash."
+                ))
+            }
+            Error::TypedIntoAgent { .. } => Some(
+                "power the board off now. Part of the file reached the recovery agent as typing, \
+                 and a line it reads can open its OTP fuse menu, where almost any line burns \
+                 fuses that cannot be undone. Do not open a terminal on this port while the board \
+                 is on. Power it on again in recovery mode and start the recovery over."
+                    .to_string(),
+            ),
             Error::FuseMenuOpened { .. } => Some(
                 "power the board off now. The agent is waiting for a line at its OTP fuse menu, \
                  and almost any line it reads burns fuses, which cannot be undone. Do not open a \
@@ -963,6 +1012,15 @@ impl fmt::Display for Error {
             Error::SysrqRebootRefused { .. } => write!(
                 f,
                 "the board's Linux refused SysRq's reboot: its SysRq mask leaves the reboot off"
+            ),
+            Error::RecoveryHalfWritten { state, cause } => {
+                write!(f, "the recovery stopped after it {state}: {cause}")
+            }
+            Error::TypedIntoAgent { transcript } => write!(
+                f,
+                "the recovery agent answered with text, so it is reading input rather than \
+                 receiving a file, and pyrographer stopped sending at once. Recent console \
+                 output:\n{transcript}"
             ),
             Error::FuseMenuOpened { transcript } => write!(
                 f,

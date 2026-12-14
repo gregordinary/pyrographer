@@ -467,6 +467,17 @@ pub trait Serial {
     /// SysRq key. The hold is the transport's to time, because a browser's timer is
     /// a promise.
     async fn send_break(&mut self, hold: Duration) -> Result<()>;
+
+    /// The line's rate in baud, where the transport knows it.
+    ///
+    /// A sender times its waits from it. `write_all` returns once the bytes are
+    /// handed to the operating system, not once they are on the wire. A 1 KB block
+    /// takes over a second to cross a 9600-baud line. A wait for its answer that
+    /// started at the return would end before the block arrived. A transport that
+    /// cannot say answers `None`, and no time is added.
+    fn baud(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A borrowed line is a line.
@@ -498,6 +509,10 @@ impl<S: Serial + ?Sized> Serial for &mut S {
 
     async fn send_break(&mut self, hold: Duration) -> Result<()> {
         (**self).send_break(hold).await
+    }
+
+    fn baud(&self) -> Option<u32> {
+        (**self).baud()
     }
 }
 
@@ -1083,9 +1098,25 @@ pub mod testing {
         /// A [`Timeout`](SerialStep::Timeout) step stands for whatever deadline the
         /// read was given, and reports that one. The script says what the far end
         /// does, and the deadline is the host's.
+        ///
+        /// A read shorter than [`READ_DEADLINE`] while the script waits for the host
+        /// to act, or after its end, finds the line quiet: a far end waiting for the
+        /// host's bytes sends none. That is a sender making sure the line is quiet
+        /// before it goes on. A full read there is a host waiting for something the
+        /// script says it must send first, and fails the test.
         async fn read_within(&mut self, buf: &mut [u8], deadline: Duration) -> Result<usize> {
             if let Some(far_end) = &mut self.far_end {
                 return far_end.read(buf);
+            }
+            let host_is_due = !matches!(
+                self.steps.front(),
+                Some(SerialStep::Rx(_) | SerialStep::Timeout | SerialStep::Disconnect)
+            );
+            if host_is_due && deadline < super::READ_DEADLINE {
+                return Err(Error::Timeout {
+                    what: "serial read",
+                    waited: deadline,
+                });
             }
             match self.steps.front_mut() {
                 Some(SerialStep::Rx(bytes)) => {

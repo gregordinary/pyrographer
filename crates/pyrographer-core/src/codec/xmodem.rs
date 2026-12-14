@@ -292,8 +292,6 @@ mod tests {
         );
     }
 
-    /// A 1 KB block is the same shape with `STX` in front and 1024 data bytes. The
-    /// CRC covers all 1024.
     /// A block checked by the original checksum ends in one byte, the low eight
     /// bits of the sum of the data, and the sum covers the padding.
     #[test]

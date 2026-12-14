@@ -517,7 +517,7 @@ const BOOTED: [&[u8]; 3] = [b"Jump to BL", b"NOTICE:", b"U-Boot "];
 /// **\[WEAK\]**
 const ANSWER_READS: u32 = 5;
 
-/// How many reads drain the line after the handshake.
+/// How many reads drain the line after the handshake or a rate change.
 const DRAIN_READS: u32 = 16;
 
 /// How many bytes go to the line in one write, so that progress and cancellation
@@ -690,6 +690,17 @@ pub async fn uart_boot<S: Serial>(
     Ok(Booted { identity })
 }
 
+/// Whether `bytes` leaves the far end partway through a line of text, given
+/// whether it was before. A byte that is not text, such as the zero of a
+/// power-on glitch, changes nothing.
+fn within_a_line(bytes: &[u8], before: bool) -> bool {
+    bytes
+        .iter()
+        .rev()
+        .find(|&&b| matches!(b, b'\r' | b'\n' | 0x20..=0x7e))
+        .map_or(before, |&b| !matches!(b, b'\r' | b'\n'))
+}
+
 /// Probe for the BootROM's handshake until it answers, and drain the line.
 ///
 /// It sends the first handshake byte every [`PROBE_WAIT`] until the BootROM answers
@@ -713,6 +724,9 @@ async fn reach_bootrom<S: Serial>(
     // Whether every byte that was not an answer was a zero. An adapter that read
     // the board's power going off delivers that, and then nothing.
     let mut zeros_only = true;
+    // Whether the far end is partway through a line of text, since the line was
+    // last quiet.
+    let mut mid_line = false;
 
     while step < mtk_brom::HANDSHAKE.len() {
         if cancel.is_canceled() {
@@ -751,6 +765,7 @@ async fn reach_bootrom<S: Serial>(
             Ok(n) => &buf[..n],
             Err(Error::Timeout { .. }) => {
                 step = 0;
+                mid_line = false;
                 continue;
             }
             Err(other) => return Err(other),
@@ -758,15 +773,25 @@ async fn reach_bootrom<S: Serial>(
 
         // A read that ends with the answer is the answer, and what came before it is
         // the board's own text. Anything else is not the answer.
+        //
+        // At the first byte, the answer is an underscore, and a boot log can print
+        // one. The next byte sent is a line feed, which a booting loader or a
+        // running Linux reads as Enter. The BootROM prints lines of its own before
+        // it answers, and ends each one. So an underscore partway through a line is
+        // the log's, and not an answer.
         let (answered, text) = match got.split_last() {
-            Some((&last, before)) if last == mtk_brom::answer(sent) => (true, before),
+            Some((&last, before))
+                if last == mtk_brom::answer(sent)
+                    && !(step == 0 && within_a_line(before, mid_line)) =>
+            {
+                (true, before)
+            }
             _ => (false, got),
         };
 
         // At the first byte, what arrives besides an answer is the board's own, and is
-        // looked at before anything more is sent. A boot log that ends in the answer's
-        // byte, an underscore, must not bring the line feed after it. At a later byte,
-        // it is a late answer to an earlier probe, and is dropped.
+        // looked at before anything more is sent. At a later byte, it is a late answer
+        // to an earlier probe, and is dropped.
         if step == 0 {
             if !answered && !got.is_empty() && got.iter().all(|&b| b == sent) {
                 echoes += 1;
@@ -779,6 +804,7 @@ async fn reach_bootrom<S: Serial>(
                     ));
                 }
             } else if !text.is_empty() {
+                mid_line = within_a_line(text, mid_line);
                 noise += text.len() as u64;
                 zeros_only &= text.iter().all(|&b| b == 0);
                 let from = console.stream_len().saturating_sub(longest - 1);
@@ -803,6 +829,19 @@ async fn reach_bootrom<S: Serial>(
 
     // A late answer to a probe the BootROM answered twice would be read as the next
     // command's echo. Nothing else is owed, so whatever arrives now is dropped.
+    quiet_line(&mut *serial).await?;
+    console.skip_to_end();
+    Ok(())
+}
+
+/// Read and drop what arrives until the line is quiet for [`PROBE_WAIT`].
+///
+/// Nothing is owed where this is called, so a byte that arrives is stale. After the
+/// handshake it is a second answer to a probe, and after a rate change it is the
+/// glitch of the far end's UART moving to its new clock. Read as the next
+/// command's echo, either would fail that command.
+async fn quiet_line<S: Serial>(serial: &mut S) -> Result<()> {
+    let mut buf = [0u8; 64];
     for _ in 0..DRAIN_READS {
         match serial.read_within(&mut buf, PROBE_WAIT).await {
             Ok(_) => continue,
@@ -810,7 +849,6 @@ async fn reach_bootrom<S: Serial>(
             Err(other) => return Err(other),
         }
     }
-    console.skip_to_end();
     Ok(())
 }
 
@@ -886,6 +924,7 @@ async fn bootrom_rate<S: Serial>(
     let status = take_status(&mut *serial, Party::BootRom, &what, cancel).await?;
     mtk_brom::check_status(&format!("a move to {baud} baud"), status)?;
     serial.set_baud(baud).await?;
+    quiet_line(&mut *serial).await?;
     events(Event::Rate {
         by: RateChange::BootRom,
         baud,
@@ -1044,7 +1083,7 @@ async fn await_bl2<S: Serial>(
     match found {
         Some(found) if found.pattern == 0 => {
             console.consume(&found);
-            rest_of_line(serial, console, sink, cancel).await?;
+            console::rest_of_line(serial, console, LINE, "the board", sink, cancel).await?;
             console.skip_to_end();
             Ok(())
         }
@@ -1138,6 +1177,7 @@ async fn bl2_rate<S: Serial>(
     .await?;
     echoed(&mut *serial, &baud.to_be_bytes(), Party::Bl2, &what, cancel).await?;
     serial.set_baud(baud).await?;
+    quiet_line(&mut *serial).await?;
     events(Event::Rate {
         by: RateChange::Bl2,
         baud,
@@ -1269,7 +1309,7 @@ async fn fip_received<S: Serial>(
     let mut line = console.matched(&found).to_vec();
     console.consume(&found);
     line.extend_from_slice(
-        rest_of_line(serial, console, sink, cancel)
+        console::rest_of_line(serial, console, LINE, "the board", sink, cancel)
             .await?
             .as_bytes(),
     );
@@ -1317,33 +1357,6 @@ async fn await_uboot<S: Serial>(
             console.tail_text()
         ))),
     }
-}
-
-/// Read the rest of the line the far end is printing, and return it.
-async fn rest_of_line<S: Serial>(
-    serial: &mut S,
-    console: &mut Console,
-    sink: ConsoleSink<'_>,
-    cancel: &Cancel,
-) -> Result<String> {
-    let found = console::look_for_patiently(
-        serial,
-        console,
-        &[Pattern::anywhere(b"\n")],
-        LINE,
-        sink,
-        cancel,
-    )
-    .await?;
-    let Some(found) = found else {
-        return Err(Error::Protocol(format!(
-            "the board stopped partway through a line. Recent console output:\n{}",
-            console.tail_text()
-        )));
-    };
-    let line = text(console.before(&found)).to_string();
-    console.consume(&found);
-    Ok(line)
 }
 
 /// Send `bytes`, and read back the far end's echo of them.
@@ -1897,6 +1910,27 @@ mod tests {
         let steps = vec![tx(&[0xa0]), rx(b"NOTICE:  BL2: CONFIG_")];
         let message = protocol_error(run(steps).result);
         assert!(message.contains("booted from its storage"), "{message}");
+    }
+
+    /// The same log with none of the known boot markers: an underscore at the end of
+    /// a line's text, and one alone in the read after it, are both the log's.
+    /// Neither brings a line feed. Once the line has been quiet, a real answer counts
+    /// again.
+    #[test]
+    fn an_underscore_partway_through_a_line_is_not_an_answer() {
+        let mut steps = vec![
+            tx(&[0xa0]),
+            rx(b"loading env_"),
+            tx(&[0xa0]),
+            rx(b"_"),
+            tx(&[0xa0]),
+            SerialStep::Timeout,
+        ];
+        steps.extend(handshake());
+        steps.extend(identity(0x7986));
+        steps.extend(config(1));
+        let message = protocol_error(run(steps).result);
+        assert!(message.contains("secure boot"), "{message}");
     }
 
     /// A BootROM that answers another chip's code is refused before BL2 is offered:

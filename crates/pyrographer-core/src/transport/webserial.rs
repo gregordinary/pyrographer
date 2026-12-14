@@ -42,14 +42,28 @@
 //!
 //! On the USB seam this matters little. A bulk transfer that times out leaves the
 //! agent [`Desynchronized`](crate::Error::Desynchronized), and every later command
-//! is refused. On a serial line, a read timeout is routine. The recovery sender
-//! reads a timeout as "the receiver has not started yet, retransmit". The console
-//! spends a budget of timed-out reads while it waits for a prompt to appear.
+//! is refused. On a serial line, a read timeout is routine. The XMODEM sender
+//! counts timed-out reads while it waits for a receiver's run of `C`s. It reads
+//! silence after a block as a request to send it again. The console spends a
+//! budget of timed-out reads while it waits for a prompt to appear.
 //!
 //! A transport that dropped a chunk per timeout would lose the first `C` of the
 //! XMODEM handshake, and the first line a board prints. A read whose deadline
-//! passes is therefore **kept**. The next [`read`](Serial::read) races the same
-//! promise again rather than asking for a new one.
+//! passes is therefore **kept**. The next [`read`](Serial::read) waits on the same
+//! read again rather than asking for a new one. It is held as one future, so its
+//! promise carries one pair of callbacks however many deadlines pass.
+//!
+//! ## Line faults
+//!
+//! **A break or a malformed byte does not end the line.** Web Serial errors the
+//! readable stream on a break, a framing or parity error, or a buffer overrun. It
+//! then offers a fresh stream on the same open port. **\[DOC\]**
+//!
+//! Both happen in ordinary use. An unpowered board holds its TX low, which reads as
+//! a break. The MT7986 flow reads the tail of BL2's fast output at the slower rate,
+//! which reads as framing errors. So a read that meets one takes a new reader and
+//! reports silence. The native transport never sees them, because its raw mode
+//! ignores breaks and bad parity.
 //!
 //! ## Chunks
 //!
@@ -118,6 +132,9 @@
 //! shares with the native path. This file itself is **\[UNVERIFIED\]** against a
 //! browser and a board.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use js_sys::{Array, Promise, Uint8Array};
@@ -129,7 +146,7 @@ use web_sys::{
 };
 
 use super::chunk::ChunkBuffer;
-use super::web::{after, await_js, describe, timed_out};
+use super::web::{after, await_js, await_within, describe, timed_out};
 use super::{Serial, Signal};
 use crate::{Error, Result};
 
@@ -172,12 +189,19 @@ pub struct WebSerialTransport {
     held: ChunkBuffer,
     /// A read whose deadline passed while it was still pending.
     ///
-    /// It is held rather than dropped, and the next [`read`](Serial::read) races
+    /// It is held rather than dropped, and the next [`read`](Serial::read) waits on
     /// it again. A reader serves its reads in order, so an abandoned promise would
     /// receive the next chunk that arrives, with nothing awaiting it. A serial read
     /// timeout is the ordinary case rather than a fault. The module docs give the
     /// detail.
-    pending: Option<Promise>,
+    ///
+    /// It is held as the future, not the promise. A future attaches its callbacks
+    /// to the promise once, when it is made. Racing the promise itself again on
+    /// every read would attach two more each time, and a terminal reading an idle
+    /// line every 20 ms would pile up hundreds of thousands an hour.
+    pending: Option<JsFuture>,
+    /// The rate the port was last opened at.
+    baud: u32,
 }
 
 /// `navigator.serial`, or a refusal that says the browser has no Web Serial.
@@ -360,6 +384,7 @@ impl WebSerialTransport {
             writer,
             held: ChunkBuffer::default(),
             pending: None,
+            baud,
         })
     }
 
@@ -424,6 +449,23 @@ fn open_error(error: Error) -> Error {
 ///
 /// A deadline never reaches this function. [`after`] resolves rather than
 /// rejects, so a timed-out transfer is a settled value.
+/// Whether a read failed for something on the line rather than the line going
+/// away: a break, a framing or parity error, or the browser's buffer overrunning.
+///
+/// Web Serial errors the readable stream with these, and the port stays open
+/// with a fresh stream in its place. **\[DOC\]** (the Web Serial specification's
+/// `readable` attribute).
+fn is_line_fault(said: &str) -> bool {
+    [
+        "BreakError",
+        "FramingError",
+        "ParityError",
+        "BufferOverrunError",
+    ]
+    .iter()
+    .any(|name| said.contains(name))
+}
+
 fn stream_error(error: &JsValue, what: &str) -> Error {
     let said = describe(error);
     if said.contains("NetworkError") {
@@ -460,31 +502,69 @@ impl Serial for WebSerialTransport {
         // still queued on the reader, and the next read would be served the chunk
         // that one was owed. That is the exact reordering this module is built to
         // prevent, so the order is the fix rather than an unwind.
-        let timer = after(deadline)?;
+        let mut timer = JsFuture::from(after(deadline)?);
 
-        // A read left pending by an earlier deadline is raced again rather than
+        // A read left pending by an earlier deadline is waited on again rather than
         // replaced. The module docs say why at length; the short of it is that a
         // reader serves its reads in order, so replacing this one would hand it
         // the next chunk with nobody waiting.
-        let read = match self.pending.take() {
+        let mut read = match self.pending.take() {
             Some(pending) => pending,
-            None => self.reader.read(),
+            None => JsFuture::from(self.reader.read()),
         };
-        let race = Promise::race(Array::of2(read.as_ref(), timer.as_ref()).as_ref());
+        // Whichever is ready first. Both futures are polled here rather than their
+        // promises raced, so the read's promise carries one pair of callbacks
+        // however many deadlines pass before it settles.
+        let settled = std::future::poll_fn(|cx| {
+            if let Poll::Ready(settled) = Pin::new(&mut read).poll(cx) {
+                return Poll::Ready(Some(settled));
+            }
+            if Pin::new(&mut timer).poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
+        })
+        .await;
 
-        let settled = JsFuture::from(race)
-            .await
-            .map_err(|e| stream_error(&e, "serial read"))?;
-
-        if timed_out(&settled) {
+        let settled = match settled {
+            Some(Ok(settled)) => settled,
             // The timer won. Keep the read: it is still in the reader's queue and
             // the chunk it is owed has not arrived yet.
-            self.pending = Some(read);
-            return Err(Error::Timeout {
-                what: "serial read",
-                waited: deadline,
-            });
-        }
+            None => {
+                self.pending = Some(read);
+                return Err(Error::Timeout {
+                    what: "serial read",
+                    waited: deadline,
+                });
+            }
+            // A break, or a byte that arrived malformed, errors the stream it came
+            // on, and the port offers a fresh stream in its place. The line itself
+            // is fine: an unpowered board holds its TX low, which reads as a break,
+            // and a byte at the wrong rate reads as a framing error. So the spent
+            // reader is let go, a new one taken, and the read reported as silence.
+            // The native transport never sees these: its raw mode ignores breaks
+            // and bad parity.
+            Some(Err(error)) if is_line_fault(&describe(&error)) => {
+                self.reader.release_lock();
+                self.reader = self
+                    .port
+                    .readable()
+                    .get_reader()
+                    .dyn_into::<ReadableStreamDefaultReader>()
+                    .map_err(|_| {
+                        Error::Transport(
+                            "the browser gave the serial port a reader that does not read byte \
+                             chunks"
+                                .to_string(),
+                        )
+                    })?;
+                return Err(Error::Timeout {
+                    what: "serial read",
+                    waited: deadline,
+                });
+            }
+            Some(Err(error)) => return Err(stream_error(&error, "serial read")),
+        };
 
         let result: ReadableStreamReadResult = settled.unchecked_into();
 
@@ -560,20 +640,24 @@ impl Serial for WebSerialTransport {
         // closed rather than aborted, so a write still queued reaches the line at
         // the rate it was written for. The module docs say why the retained read
         // is let go here and nowhere else.
-        let _ = JsFuture::from(self.reader.cancel()).await;
+        // Each step has a deadline: a promise the browser never settles would hold
+        // the job, and the port, for good.
+        let _ = await_within(self.reader.cancel(), WRITE_DEADLINE, "canceling the read").await;
         self.reader.release_lock();
         self.pending = None;
 
-        let _ = JsFuture::from(self.writer.close()).await;
+        let _ = await_within(self.writer.close(), WRITE_DEADLINE, "closing the writer").await;
         self.writer.release_lock();
 
-        await_js(
+        await_within(
             self.port.close(),
+            WRITE_DEADLINE,
             "closing the serial port to change its rate",
         )
         .await?;
-        await_js(
+        await_within(
             self.port.open(&line_options(baud)),
+            WRITE_DEADLINE,
             "opening the serial port at the new rate",
         )
         .await
@@ -582,7 +666,12 @@ impl Serial for WebSerialTransport {
         let (reader, writer) = take_streams(&self.port)?;
         self.reader = reader;
         self.writer = writer;
+        self.baud = baud;
         Ok(())
+    }
+
+    fn baud(&self) -> Option<u32> {
+        Some(self.baud)
     }
 
     async fn set_signal(&mut self, signal: Signal, asserted: bool) -> Result<()> {
@@ -615,11 +704,20 @@ impl WebSerialTransport {
     ///
     /// A lost device rejects with a `NetworkError`, which [`stream_error`] reads as
     /// [`Disconnected`](Error::Disconnected), as it does for a read or a write.
-    async fn signals(&self, signals: &SerialOutputSignals, what: &str) -> Result<()> {
-        JsFuture::from(self.port.set_signals_with_signals(signals))
+    async fn signals(&self, signals: &SerialOutputSignals, what: &'static str) -> Result<()> {
+        let timer = after(WRITE_DEADLINE)?;
+        let signalled = self.port.set_signals_with_signals(signals);
+        let race = Promise::race(Array::of2(signalled.as_ref(), timer.as_ref()).as_ref());
+        let settled = JsFuture::from(race)
             .await
-            .map(|_| ())
-            .map_err(|e| stream_error(&e, what))
+            .map_err(|e| stream_error(&e, what))?;
+        if timed_out(&settled) {
+            return Err(Error::Timeout {
+                what,
+                waited: WRITE_DEADLINE,
+            });
+        }
+        Ok(())
     }
 }
 

@@ -509,23 +509,41 @@ pub async fn recover<S: Serial>(
         events,
         sink,
         cancel,
+        written: Vec::new(),
+        unread: None,
     };
 
     session.upload_agent(request.agent, progress).await?;
     session.reach_menu().await?;
 
+    // Once a stage is on the flash, a stop before the last one leaves the flash half
+    // written: the new SPL beside the old U-Boot, or an SPL whose backup copy has
+    // landed inside U-Boot's region, which is why a plan with an SPL alone is
+    // refused. Every later error then says what the flash holds.
     for stage in &plan.stages {
-        if cancel.is_canceled() {
-            return Err(Error::Canceled);
-        }
-        let image = match stage.kind {
-            StageKind::Spl => {
-                let spl = request.spl.ok_or_else(|| missing(stage.kind))?;
-                prepare_spl(spl)?.image
+        let outcome = async {
+            if cancel.is_canceled() {
+                return Err(Error::Canceled);
             }
-            StageKind::UBoot => request.uboot.ok_or_else(|| missing(stage.kind))?.to_vec(),
-        };
-        session.write(stage, &image, progress).await?;
+            let image = match stage.kind {
+                StageKind::Spl => {
+                    let spl = request.spl.ok_or_else(|| missing(stage.kind))?;
+                    prepare_spl(spl)?.image
+                }
+                StageKind::UBoot => request.uboot.ok_or_else(|| missing(stage.kind))?.to_vec(),
+            };
+            session.write(stage, &image, progress).await
+        }
+        .await;
+        if let Err(cause) = outcome {
+            return Err(match session.on_flash() {
+                Some(state) => Error::RecoveryHalfWritten {
+                    state,
+                    cause: Box::new(cause),
+                },
+                None => cause,
+            });
+        }
     }
 
     session.halt().await
@@ -539,6 +557,11 @@ struct Session<'a, S> {
     events: ModemSink<'a>,
     sink: ConsoleSink<'a>,
     cancel: &'a Cancel,
+    /// The stages the agent reported written.
+    written: Vec<&'static str>,
+    /// A stage whose file the agent received and whose verdict was not read, so
+    /// whether it is on the flash is not known.
+    unread: Option<&'static str>,
 }
 
 /// What a wait saw: which pattern, and the line it appeared on.
@@ -550,6 +573,21 @@ struct Seen {
 }
 
 impl<S: Serial> Session<'_, S> {
+    /// What the recovery put on the flash so far, in words that finish "the recovery
+    /// stopped after it ...", or `None` while nothing has reached the flash.
+    fn on_flash(&self) -> Option<String> {
+        let wrote =
+            (!self.written.is_empty()).then(|| format!("wrote {}", self.written.join(" and ")));
+        let sent = self
+            .unread
+            .map(|stage| format!("sent {stage} and did not read whether it was written"));
+        match (wrote, sent) {
+            (None, None) => None,
+            (Some(state), None) | (None, Some(state)) => Some(state),
+            (Some(wrote), Some(sent)) => Some(format!("{wrote}, then {sent}")),
+        }
+    }
+
     /// Wait for one of `patterns`, and watch for the OTP fuse menu throughout.
     ///
     /// The earliest in the stream wins. If it is the fuse menu, the wait returns
@@ -691,6 +729,9 @@ impl<S: Serial> Session<'_, S> {
             self.cancel,
         )
         .await?;
+        // The agent writes the file it has received. Until its verdict is read,
+        // whether it did is unknown.
+        self.unread = Some(stage.kind.name());
 
         let seen = self
             .expect(
@@ -699,12 +740,15 @@ impl<S: Serial> Session<'_, S> {
                 "the recovery agent received the file and did not report whether it wrote it.",
             )
             .await?;
+        self.unread = None;
         if seen.index == 1 {
             return Err(Error::AgentWriteFailed {
                 stage: stage.kind.name(),
                 said: seen.line,
             });
         }
+
+        self.written.push(stage.kind.name());
 
         // The agent draws its menu after every write. Reading up to its prompt
         // leaves the driver at the prompt, where the next choice starts.
@@ -1213,6 +1257,93 @@ mod tests {
         };
         assert_eq!(*stage, "SPL");
         assert_eq!(said, "updata fail");
+    }
+
+    /// A recovery that stops after the SPL was written says so: the flash holds the
+    /// new SPL without the U-Boot that goes with it, which is the state a plan with
+    /// an SPL alone is refused for. A cancel and an agent's failure both count, and
+    /// a failure on the first stage does not, because nothing was written yet.
+    #[test]
+    fn a_stop_after_the_spl_says_the_flash_is_half_written() {
+        let agent = agent();
+        let spl = spl();
+        let uboot = uboot();
+        let request = RecoveryRequest {
+            agent: &agent,
+            spl: Some(&spl),
+            uboot: Some(&uboot),
+        };
+        let written = |steps: &mut Vec<SerialStep>| {
+            steps.extend(choose(b'0'));
+            steps.extend(acked(&splhdr::build(&spl)));
+            steps.extend(verdict(b"updata success"));
+        };
+
+        let mut steps = agent_at_menu(&agent);
+        written(&mut steps);
+        steps.extend(choose(b'2'));
+        steps.extend(acked(&uboot));
+        steps.push(SerialStep::Rx(
+            b"updata first section\r\n..spi flash program error\r\nupdata fail\r\n".to_vec(),
+        ));
+        let (result, _) = run(&request, steps);
+        let error = result.expect_err("U-Boot failed");
+        let Error::RecoveryHalfWritten { state, cause } = &error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(state, "wrote SPL");
+        assert!(
+            matches!(**cause, Error::AgentWriteFailed { .. }),
+            "{cause:?}"
+        );
+        assert!(
+            error
+                .hint()
+                .is_some_and(|hint| hint.contains("whole recovery again")),
+            "{:?}",
+            error.hint()
+        );
+
+        // Canceled once the SPL is confirmed, before U-Boot is chosen.
+        let mut steps = agent_at_menu(&agent);
+        written(&mut steps);
+        let cancel = Cancel::new();
+        let plan = plan_recover(&request).expect("a plan");
+        let mut serial = ScriptedSerial::new(steps);
+        let result = pollster::block_on(recover(
+            &mut serial,
+            &request,
+            plan.confirm(),
+            &mut |_| {},
+            &mut |_| {},
+            &mut |bytes| {
+                if text(bytes).contains("updata success") {
+                    cancel.cancel();
+                }
+            },
+            &cancel,
+        ));
+        let error = result.expect_err("canceled after the SPL");
+        let Error::RecoveryHalfWritten { state, cause } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(matches!(**cause, Error::Canceled), "{cause:?}");
+        assert_eq!(state, "wrote SPL");
+
+        // The line drops while the agent writes the SPL. Nothing says whether it
+        // landed, and the error says that.
+        let mut steps = agent_at_menu(&agent);
+        steps.extend(choose(b'0'));
+        steps.extend(acked(&splhdr::build(&spl)));
+        steps.push(SerialStep::Rx(b"updata first section\r\n..".to_vec()));
+        steps.push(SerialStep::Disconnect);
+        let (result, _) = run(&request, steps);
+        let error = result.expect_err("the line dropped");
+        let Error::RecoveryHalfWritten { state, cause } = &error else {
+            panic!("{error:?}");
+        };
+        assert!(matches!(**cause, Error::Disconnected), "{cause:?}");
+        assert_eq!(state, "sent SPL and did not read whether it was written");
     }
 
     /// The size refusal the agent prints is a failure verdict too, and its whole

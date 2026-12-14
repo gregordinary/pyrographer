@@ -42,7 +42,7 @@
 //!
 //! [`download_boot`]: super::download_boot
 
-use crate::codec::console::{Console, Pattern, text};
+use crate::codec::console::{Console, Pattern};
 use crate::codec::splhdr::Origin;
 use crate::console::{self, ConsoleSink, Patience};
 use crate::modem::{self, ModemSink, Receiver};
@@ -152,7 +152,9 @@ pub async fn uart_boot<S: Serial>(
     sink: ConsoleSink<'_>,
     cancel: &Cancel,
 ) -> Result<()> {
-    plan_uart_boot(request)?;
+    // The plan's own checks, made once here: the SPL's header, and that the U-Boot
+    // is a FIT.
+    check_uboot(request.uboot)?;
     let spl = prepare_spl(request.spl)?;
     let mut console = Console::new();
 
@@ -181,7 +183,10 @@ pub async fn uart_boot<S: Serial>(
     let device = match found {
         Some(found) if found.pattern == 0 => {
             console.consume(&found);
-            rest_of_line(serial, &mut console, sink, cancel).await?
+            console::rest_of_line(serial, &mut console, LINE, "the SPL", sink, cancel)
+                .await?
+                .trim()
+                .to_string()
         }
         _ => {
             return Err(Error::Protocol(format!(
@@ -269,36 +274,10 @@ pub async fn uart_boot<S: Serial>(
         .await
 }
 
-/// Read the rest of the line the SPL is printing, and return it trimmed.
-async fn rest_of_line<S: Serial>(
-    serial: &mut S,
-    console: &mut Console,
-    sink: ConsoleSink<'_>,
-    cancel: &Cancel,
-) -> Result<String> {
-    let found = console::look_for_patiently(
-        serial,
-        console,
-        &[Pattern::anywhere(b"\n")],
-        LINE,
-        sink,
-        cancel,
-    )
-    .await?;
-    let Some(found) = found else {
-        return Err(Error::Protocol(format!(
-            "the SPL stopped partway through a line. Recent console output:\n{}",
-            console.tail_text()
-        )));
-    };
-    let line = text(console.before(&found)).trim().to_string();
-    console.consume(&found);
-    Ok(line)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::console::text;
     use crate::codec::splhdr;
     use crate::codec::xmodem::{self, BlockSize};
     use crate::transport::testing::{ScriptedSerial, SerialStep};

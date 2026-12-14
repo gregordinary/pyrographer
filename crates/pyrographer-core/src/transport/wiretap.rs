@@ -88,6 +88,10 @@ impl<S: Serial> Serial for Wiretap<'_, S> {
         (self.sink)(Wire::Break(hold));
         Ok(())
     }
+
+    fn baud(&self) -> Option<u32> {
+        self.line.baud()
+    }
 }
 
 /// A tapped transport's agent line and network are the untapped ones. A wire log

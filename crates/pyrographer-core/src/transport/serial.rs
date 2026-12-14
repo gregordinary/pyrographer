@@ -310,9 +310,9 @@ fn open_error(err: io::Error, path: &str) -> Error {
 
 /// Turn a serial read or write failure into the crate's [`Error`].
 ///
-/// A read that waits out its deadline is [`Error::Timeout`]. The recovery driver
-/// reads that as "the receiver has gone quiet": a retransmit trigger while it
-/// waits for the first `C`, not a fault. A port that has gone away (the USB-serial
+/// A read that waits out its deadline is [`Error::Timeout`], which is silence and
+/// not a fault. The XMODEM sender reads silence after a block as a request to send
+/// it again, and the drivers that wait for a prompt or a receiver count it. A port that has gone away (the USB-serial
 /// adapter unplugged) is [`Error::Disconnected`]. Anything else is
 /// [`Error::Transport`].
 ///
@@ -402,6 +402,10 @@ impl Serial for SerialTransport {
         self.port
             .write_all(data)
             .map_err(|e| io_error(e, "serial write", WRITE_TIMEOUT))
+    }
+
+    fn baud(&self) -> Option<u32> {
+        self.port.get_configuration().ok()?.get_baud_rate().ok()
     }
 
     async fn set_baud(&mut self, baud: u32) -> Result<()> {

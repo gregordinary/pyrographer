@@ -107,3 +107,31 @@ pub(super) fn after(how_long: Duration) -> Result<Promise<JsValue>> {
         }
     }))
 }
+
+/// Await a promise, or give up on it after `deadline`.
+///
+/// A promise the browser never settles would otherwise hold a job forever. This
+/// is for the calls outside a transfer: opening and closing a port, claiming an
+/// interface, setting a control line. A deadline that passes is
+/// [`Error::Timeout`], and a rejection is [`Error::Transport`] naming `what`.
+pub(super) async fn await_within<T>(
+    promise: Promise<T>,
+    deadline: Duration,
+    what: &'static str,
+) -> Result<()>
+where
+    T: wasm_bindgen::convert::FromWasmAbi + 'static,
+{
+    let timer = after(deadline)?;
+    let race = Promise::race(js_sys::Array::of2(promise.as_ref(), timer.as_ref()).as_ref());
+    let settled = JsFuture::from(race)
+        .await
+        .map_err(|e| Error::Transport(format!("{what} failed: {}", describe(&e))))?;
+    if timed_out(&settled) {
+        return Err(Error::Timeout {
+            what,
+            waited: deadline,
+        });
+    }
+    Ok(())
+}

@@ -119,6 +119,19 @@ pub const EOT_QUIET_READS: u32 = 3;
 /// a batch. U-Boot's receiver sends it after two seconds of silence.
 const BATCH_READS: u32 = 10;
 
+/// How long the line has to stay quiet before stale answers are taken to be gone.
+///
+/// Answers are not numbered, so an `ACK` or a `NAK` still on its way when the
+/// sender moves on is read as the answer to the next frame. The line is drained
+/// before the first block, where a request to begin can still be arriving, and
+/// after a frame that was sent more than once, whose earlier copy the receiver can
+/// still be answering. The drain waits this long on top of one frame's time on the
+/// wire. **\[WEAK\]**
+const DRAIN_QUIET: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How many reads a drain takes before it gives up on the line falling quiet.
+const DRAIN_READS: u32 = 32;
+
 /// Who a file is sent to, which decides what a byte that is not an answer means.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Receiver {
@@ -289,14 +302,35 @@ impl<S: Serial> Sender<'_, S> {
     /// `what` names what is being sent, for the error a person reads. On success,
     /// the bytes that followed the receiver's `ACK` are in the console after the
     /// cursor, and the control bytes before it are behind the cursor.
-    async fn send(&mut self, bytes: &[u8], frame: Frame, what: &str) -> Result<()> {
+    ///
+    /// `cancel` is checked before each resend and between the reads that wait for
+    /// an answer. A canceled transfer stops between frames, never inside one.
+    async fn send(
+        &mut self,
+        bytes: &[u8],
+        frame: Frame,
+        what: &str,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        // The time the frame takes on the wire, added to each wait for its answer.
+        let on_the_wire = self.on_the_wire(bytes.len());
         for resend in 0..=MAX_RESENDS {
+            if cancel.is_canceled() {
+                return Err(Error::Canceled);
+            }
             self.serial.write_all(bytes).await?;
             (self.events)(ModemEvent::Sent { frame, resend });
-            match self.reply(frame).await? {
+            match self.reply(frame, on_the_wire, cancel).await? {
                 Reply::Accepted => {
                     (self.events)(ModemEvent::Accepted { frame });
                     self.accepted_any = true;
+                    // A frame sent more than once can be answered more than once,
+                    // and an answer to an earlier copy can still be on its way. Read
+                    // as the answer to the next frame, it would put the sender a
+                    // frame ahead of the receiver. So the line is drained first.
+                    if resend > 0 {
+                        self.drain(on_the_wire + DRAIN_QUIET).await?;
+                    }
                     return Ok(());
                 }
                 // Resend the same bytes. Nothing touches the sequence number or the
@@ -327,11 +361,20 @@ impl<S: Serial> Sender<'_, S> {
     /// `C`s accepts the block, and a burst of `NAK`s is one request. Every byte read
     /// goes into the console's transcript. Bytes up to the deciding one are put
     /// behind the cursor, and bytes after it are left for the caller's next wait.
-    async fn reply(&mut self, frame: Frame) -> Result<Reply> {
+    async fn reply(
+        &mut self,
+        frame: Frame,
+        on_the_wire: std::time::Duration,
+        cancel: &Cancel,
+    ) -> Result<Reply> {
         let mut buf = [0u8; 64];
         let mut quiet = 0u32;
+        let deadline = crate::transport::READ_DEADLINE + on_the_wire;
         for _ in 0..NOISE_READS {
-            let n = match self.serial.read(&mut buf).await {
+            if cancel.is_canceled() {
+                return Err(Error::Canceled);
+            }
+            let n = match self.serial.read_within(&mut buf, deadline).await {
                 Ok(n) => n,
                 // The receiver said nothing in a read's time. In XMODEM that is a
                 // resend trigger, bounded by the caller's resend cap. An `EOT` waits
@@ -347,8 +390,13 @@ impl<S: Serial> Sender<'_, S> {
             };
             let chunk = &buf[..n];
             let accepted_any = self.accepted_any;
-            let asks =
-                |byte: u8| byte == xmodem::NAK || (byte == xmodem::CRC_REQUEST && accepted_any);
+            // A `C` asks for a block again once one has been accepted. It never asks
+            // for an `EOT` again: a receiver that has taken the file and moved on
+            // prints text, and a StarFive agent's banner holds capital `C`s.
+            let asks = |byte: u8| {
+                byte == xmodem::NAK
+                    || (byte == xmodem::CRC_REQUEST && accepted_any && frame != Frame::Eot)
+            };
             for (i, &byte) in chunk.iter().enumerate() {
                 let decided = match byte {
                     xmodem::ACK => Some(Reply::Accepted),
@@ -369,7 +417,7 @@ impl<S: Serial> Sender<'_, S> {
                     }
                     _ if self.receiver.types() => {
                         self.console.push(chunk);
-                        return Err(out_of_step(self.console));
+                        return Err(typed_into_agent(self.console));
                     }
                     // Noise to a receiver that reads only blocks.
                     _ => None,
@@ -386,6 +434,44 @@ impl<S: Serial> Sender<'_, S> {
         Ok(Reply::Again(ModemEvent::Noise { frame }))
     }
 
+    /// How long `len` bytes take on the wire, at the line's rate, or no time where
+    /// the transport cannot say. Ten bits a byte: a start bit, eight data bits and a
+    /// stop bit.
+    fn on_the_wire(&self, len: usize) -> std::time::Duration {
+        match self.serial.baud() {
+            Some(baud) if baud > 0 => {
+                std::time::Duration::from_micros(len as u64 * 10 * 1_000_000 / u64::from(baud))
+            }
+            _ => std::time::Duration::ZERO,
+        }
+    }
+
+    /// Read until the line has been quiet for `quiet`, putting what arrives behind
+    /// the console's cursor.
+    ///
+    /// What it reads is stale: a request to begin, or an answer to a copy of a frame
+    /// already accepted. Against a receiver that reads typing, a byte that is no
+    /// answer means it is not receiving, and the sender stops, as it does after a
+    /// block.
+    async fn drain(&mut self, quiet: std::time::Duration) -> Result<()> {
+        let mut buf = [0u8; 64];
+        for _ in 0..DRAIN_READS {
+            let n = match self.serial.read_within(&mut buf, quiet).await {
+                Ok(n) => n,
+                Err(Error::Timeout { .. }) => return Ok(()),
+                Err(other) => return Err(other),
+            };
+            let chunk = &buf[..n];
+            self.console.push(chunk);
+            self.console.skip_to_end();
+            let answers = [xmodem::ACK, xmodem::NAK, xmodem::CRC_REQUEST];
+            if self.receiver.types() && chunk.iter().any(|byte| !answers.contains(byte)) {
+                return Err(typed_into_agent(self.console));
+            }
+        }
+        Ok(())
+    }
+
     /// Send `data` as numbered blocks of `size`, from block 1, and then `EOT`.
     ///
     /// [`cancel`](Cancel) is checked between blocks, so a canceled transfer stops at
@@ -400,6 +486,11 @@ impl<S: Serial> Sender<'_, S> {
         let total_bytes = data.len() as u64;
         progress(Progress::Started { total_bytes });
 
+        // A request to begin can still be arriving: the receiver repeats it until a
+        // block comes, and a `NAK` left on the line would be read as a request to
+        // send block 1 again.
+        self.drain(DRAIN_QUIET).await?;
+
         let mut seq: u8 = 1;
         let mut done: u64 = 0;
         for (index, chunk) in (1u64..).zip(data.chunks(size.data_len())) {
@@ -411,7 +502,7 @@ impl<S: Serial> Sender<'_, S> {
                 len: chunk.len(),
             };
             let block = xmodem::block_checked(self.check, size, seq, chunk);
-            self.send(&block, frame, "a block").await?;
+            self.send(&block, frame, "a block", cancel).await?;
             seq = seq.wrapping_add(1);
             done += chunk.len() as u64;
             progress(Progress::Advanced {
@@ -420,8 +511,13 @@ impl<S: Serial> Sender<'_, S> {
             });
         }
 
-        self.send(&[xmodem::EOT], Frame::Eot, "the end of the transfer")
-            .await?;
+        self.send(
+            &[xmodem::EOT],
+            Frame::Eot,
+            "the end of the transfer",
+            cancel,
+        )
+        .await?;
         progress(Progress::Finished { done_bytes: done });
         Ok(())
     }
@@ -521,8 +617,9 @@ pub async fn send_ymodem<S: Serial>(
     };
 
     let header = xmodem::ymodem_header(&xmodem::ymodem_name(name), data.len() as u64);
+    sender.drain(DRAIN_QUIET).await?;
     sender
-        .send(&header, Frame::Header, "the file's header block")
+        .send(&header, Frame::Header, "the file's header block", cancel)
         .await?;
     sender.batch_request(cancel).await?;
 
@@ -536,6 +633,7 @@ pub async fn send_ymodem<S: Serial>(
             &xmodem::ymodem_end(),
             Frame::End,
             "the block that ends the batch",
+            cancel,
         )
         .await?;
     sink(unread(sender.console));
@@ -550,14 +648,12 @@ fn unread(console: &Console) -> &[u8] {
     &transcript[transcript.len() - unread.min(transcript.len())..]
 }
 
-/// The error for a receiver that answered a block with text.
-fn out_of_step(console: &Console) -> Error {
-    Error::Protocol(format!(
-        "the recovery agent answered a block with text, so it is reading input rather than \
-         receiving a file. pyrographer stopped sending at once, because the agent reads what it \
-         is sent as typing. Recent console output:\n{}",
-        console.tail_text()
-    ))
+/// The error for a receiver that answered with text: it is reading a line, not a
+/// file, and what was sent last reached it as typing.
+fn typed_into_agent(console: &Console) -> Error {
+    Error::TypedIntoAgent {
+        transcript: console.tail_text(),
+    }
 }
 
 #[cfg(test)]
@@ -921,10 +1017,87 @@ mod tests {
         ];
         let error =
             run_xmodem(&data, Receiver::RecoveryAgent, steps).expect_err("the agent is typing");
+        assert!(matches!(&error, Error::TypedIntoAgent { .. }), "{error:?}");
+        assert!(error.to_string().contains("reading input"), "{error}");
         assert!(
-            matches!(&error, Error::Protocol(m) if m.contains("reading input")),
-            "{error:?}"
+            error
+                .hint()
+                .is_some_and(|hint| hint.contains("power the board off now")),
+            "what the last block typed can reach the fuse menu"
         );
+    }
+
+    /// A late `ACK` for a block's first copy is not taken as the answer to the next
+    /// block. Block 1 goes out, the line stays quiet past its deadline, block 1 goes
+    /// out again, and the receiver answers the first copy. It then answers the
+    /// second copy as well, and the sender drains that answer before block 2 goes
+    /// out. Without the drain, block 2 would be taken as accepted before it was
+    /// sent, and the file would end a block short.
+    #[test]
+    fn a_late_answer_to_an_earlier_copy_is_drained_before_the_next_block() {
+        let data = vec![0x5au8; 256];
+        let steps = vec![
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data[..128])),
+            SerialStep::Timeout,
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data[..128])),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            // The receiver answers the second copy too.
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(xmodem::block(SMALL, 2, &data[128..])),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Rx(vec![xmodem::ACK]),
+        ];
+        run_xmodem(&data, Receiver::BootRom, steps).expect("no block is skipped");
+    }
+
+    /// A `C` after the `EOT` is not a request for it again. A ROM that took the file
+    /// and lost its `ACK` has gone on to the agent, whose banner holds capital
+    /// `C`s, and an `EOT` sent in answer to each would be typed into the agent.
+    #[test]
+    fn a_c_after_the_eot_does_not_ask_for_it_again() {
+        let data = vec![0x11u8; 100];
+        let mut steps = vec![
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data)),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Rx(b"(C)StarFive CCC".to_vec()),
+            SerialStep::Rx(vec![xmodem::ACK]),
+        ];
+        steps.truncate(5);
+        run_xmodem(&data, Receiver::BootRom, steps)
+            .expect("the banner is noise, and the late ACK ends the transfer");
+    }
+
+    /// A canceled transfer stops before the next resend, however many a silent
+    /// receiver would still be owed.
+    #[test]
+    fn a_cancel_stops_a_send_that_is_resending() {
+        let data = vec![0x77u8; 64];
+        let cancel = Cancel::new();
+        let mut serial = ScriptedSerial::new(vec![
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data)),
+            SerialStep::Timeout,
+        ]);
+        let mut console = Console::new();
+        let error = pollster::block_on(send_xmodem(
+            &mut serial,
+            &mut console,
+            &data,
+            Receiver::BootRom,
+            Check::Crc16,
+            &mut |_| {},
+            &mut |event| {
+                if matches!(event, ModemEvent::Silence { .. }) {
+                    cancel.cancel();
+                }
+            },
+            &mut |_| {},
+            &cancel,
+        ))
+        .expect_err("canceled");
+        assert!(matches!(error, Error::Canceled), "{error:?}");
+        serial.assert_drained();
     }
 
     /// The text the agent prints after accepting the `EOT` is the start of its
