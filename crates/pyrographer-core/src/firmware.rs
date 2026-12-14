@@ -258,12 +258,12 @@ pub async fn read(
         total_bytes: archive_end,
     });
 
-    reader.skip_to(loader_range.offset).await?;
+    reader.skip_to(loader_range.offset, cancel).await?;
     let loader_bytes = reader.read_vec(loader_range.len).await?;
     let loader = rkboot::parse(&loader_bytes)?;
     let id_block = idb::build(&loader)?;
 
-    reader.skip_to(archive_range.offset).await?;
+    reader.skip_to(archive_range.offset, cancel).await?;
     let archive_header = reader.read_vec(rkfw::ARCHIVE_HEADER_LEN as u64).await?;
     let archive = rkfw::parse_archive_header(&archive_header, archive_range.len)?;
     if archive.length + rkfw::ARCHIVE_CRC_LEN as u64 > archive_range.len {
@@ -273,6 +273,8 @@ pub async fn read(
             archive.length, archive_range.len
         )));
     }
+
+    entries_apart(&archive.entries)?;
 
     // What the pass keeps as it goes by: the parameter and the `bootloader` entry
     // whole, and the first bytes of every other entry with bytes of its own.
@@ -375,7 +377,7 @@ pub async fn read(
 
     // The trailer, where the file has one.
     let trailer = if archive_end + rkfw::TRAILER_LEN as u64 <= file_bytes {
-        reader.skip_to(archive_end).await?;
+        reader.skip_to(archive_end, cancel).await?;
         Some(reader.read_vec(rkfw::TRAILER_LEN as u64).await?)
     } else {
         None
@@ -402,6 +404,13 @@ pub async fn read(
         if entry.is_self() {
             skipped.push(skip("the entry marks the package itself"));
         } else if entry.name == "parameter" {
+            if parameter.is_some() {
+                return Err(refused(
+                    "the archive carries two parameter entries. Two tables leave no way to say \
+                     which one the package means"
+                        .to_string(),
+                ));
+            }
             let block = captured.unwrap_or_default();
             parameter = Some(rkparam::text(block).map_err(|error| {
                 refused(format!(
@@ -471,6 +480,44 @@ pub async fn read(
     })
 }
 
+/// Refuse an archive whose entries share bytes, or one that puts an entry inside the
+/// archive's own header.
+///
+/// The write streams each partition image from the file, front to back, and cannot go
+/// back for a second one over the same bytes. Found there, that would stop the write
+/// with some partitions already written. Two entries packed from one file are the way
+/// a tool would produce it. An entry inside the header would also be past the pass
+/// before its first bytes were looked at.
+fn entries_apart(entries: &[rkfw::ArchiveEntry]) -> Result<()> {
+    let mut order: Vec<&rkfw::ArchiveEntry> = entries
+        .iter()
+        .filter(|entry| !entry.is_self() && entry.size > 0)
+        .collect();
+    order.sort_by_key(|entry| entry.position);
+    if let Some(first) = order.first()
+        && first.position < rkfw::ARCHIVE_HEADER_LEN as u64
+    {
+        return Err(refused(format!(
+            "entry '{}' begins at byte {} of the archive, inside the archive's own {}-byte header",
+            first.name,
+            first.position,
+            rkfw::ARCHIVE_HEADER_LEN
+        )));
+    }
+    for pair in order.windows(2) {
+        // The parse checked that each entry ends inside the archive, so neither sum
+        // overflows.
+        if pair[1].position < pair[0].position + pair[0].size {
+            return Err(refused(format!(
+                "entries '{}' and '{}' share bytes of the archive, from byte {}. pyrographer reads \
+                 a package front to back, once, so it cannot write both",
+                pair[0].name, pair[1].name, pair[1].position
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A loader read from a file, and where in the file it was found.
 #[derive(Debug, Clone)]
 pub struct FoundLoader {
@@ -513,7 +560,8 @@ pub async fn read_loader(image: &mut dyn ImageReader, file_bytes: u64) -> Result
                 range.len, range.offset
             )));
         }
-        reader.skip_to(range.offset).await?;
+        // At most a loader's offset into the file, so nothing cancels it.
+        reader.skip_to(range.offset, &Cancel::new()).await?;
         let bytes = reader.read_vec(range.len).await?;
         return Ok(FoundLoader {
             loader: rkboot::parse(&bytes)?,
@@ -710,7 +758,10 @@ impl<'a> ForwardReader<'a> {
     ///
     /// An offset behind the reader is an [`Error::InvalidRequest`]: the stream has
     /// already gone past it.
-    pub async fn skip_to(&mut self, offset: u64) -> Result<()> {
+    ///
+    /// It stops between windows once `cancel` is set. The bytes skipped can be a
+    /// partition image of several gibibytes that the write does not lay down.
+    pub async fn skip_to(&mut self, offset: u64, cancel: &Cancel) -> Result<()> {
         if offset < self.at {
             return Err(Error::InvalidRequest(format!(
                 "the image is read front to back, and byte {offset} is behind byte {}, where the \
@@ -718,9 +769,15 @@ impl<'a> ForwardReader<'a> {
                 self.at
             )));
         }
-        let mut discard = vec![0u8; WINDOW_BYTES.min((offset - self.at) as usize)];
+        // The gap is measured in `u64` and cut to a window before it becomes a
+        // `usize`. A gap of a multiple of 4 GiB is no bytes at all in a 32-bit one.
+        let window = |at: u64| (offset - at).min(WINDOW_BYTES as u64) as usize;
+        let mut discard = vec![0u8; window(self.at)];
         while self.at < offset {
-            let n = (offset - self.at).min(discard.len() as u64) as usize;
+            if cancel.is_canceled() {
+                return Err(Error::Canceled);
+            }
+            let n = window(self.at);
             self.read(&mut discard[..n]).await?;
         }
         Ok(())
@@ -868,7 +925,7 @@ pub(crate) mod tests {
         file.extend_from_slice(&image);
         let mut source = SyncReader::new(file.as_slice());
         let mut reader = ForwardReader::new(&mut source);
-        pollster::block_on(reader.skip_to(10)).expect("skips");
+        pollster::block_on(reader.skip_to(10, &Cancel::new())).expect("skips");
         let mut checked = Checked::new(&mut reader, 10, image.len() as u64, &fingerprint);
         let mut served = vec![0u8; image.len()];
         for piece in served.chunks_mut(300_000) {
@@ -880,7 +937,7 @@ pub(crate) mod tests {
         changed[10 + CHECK_BYTES as usize + 3] ^= 1;
         let mut source = SyncReader::new(changed.as_slice());
         let mut reader = ForwardReader::new(&mut source);
-        pollster::block_on(reader.skip_to(10)).expect("skips");
+        pollster::block_on(reader.skip_to(10, &Cancel::new())).expect("skips");
         let mut checked = Checked::new(&mut reader, 10, image.len() as u64, &fingerprint);
         let mut first = vec![0u8; CHECK_BYTES as usize];
         pollster::block_on(checked.read_exact(&mut first)).expect("the first mebibyte matches");
@@ -981,6 +1038,71 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("no parameter"), "{err}");
     }
 
+    /// Entries that share bytes, or that begin inside the archive's header, are
+    /// refused. The write reads the file once, forward, so it could not lay down both.
+    #[test]
+    fn entries_that_share_bytes_are_refused() {
+        let entry = |name: &str, path: &str, position, size| rkfw::ArchiveEntry {
+            name: name.to_string(),
+            path: path.to_string(),
+            nand_size: 0,
+            position,
+            nand_address: 0,
+            padded_size: 0,
+            size,
+        };
+        let header = rkfw::ARCHIVE_HEADER_LEN as u64;
+        let apart = [
+            entry("boot", "Image/boot.img", header + 100, 50),
+            entry("uboot", "Image/uboot.img", header, 100),
+            entry("self", "SELF", 0, 9999),
+            entry("empty", "Image/empty", 0, 0),
+        ];
+        assert!(entries_apart(&apart).is_ok(), "they abut, in either order");
+
+        let shared = [
+            entry("boot_a", "Image/boot.img", header, 100),
+            entry("boot_b", "Image/boot.img", header, 100),
+        ];
+        let why = entries_apart(&shared)
+            .expect_err("one file, twice")
+            .to_string();
+        assert!(why.contains("'boot_a' and 'boot_b' share bytes"), "{why}");
+
+        let inside = [entry("boot", "Image/boot.img", header - 1, 10)];
+        let why = entries_apart(&inside)
+            .expect_err("in the header")
+            .to_string();
+        assert!(why.contains("inside the archive's own"), "{why}");
+    }
+
+    /// A package with two parameters leaves no way to say which table it means.
+    #[test]
+    fn a_package_with_two_parameters_is_refused() {
+        let entry = |data| Entry {
+            name: "parameter",
+            path: "Image/parameter.txt",
+            data,
+        };
+        let loader = a_loader();
+        let file = package(&loader, &[entry(a_parameter()), entry(a_parameter())]);
+        let why = read_package(&file).expect_err("two tables").to_string();
+        assert!(why.contains("two parameter entries"), "{why}");
+    }
+
+    /// A long skip stops between windows once canceled.
+    #[test]
+    fn a_canceled_skip_stops() {
+        let file = vec![0u8; 64];
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let mut source = SyncReader::new(file.as_slice());
+        let mut reader = ForwardReader::new(&mut source);
+        let outcome = pollster::block_on(reader.skip_to(10, &cancel));
+        assert!(matches!(outcome, Err(Error::Canceled)), "{outcome:?}");
+        assert_eq!(reader.position(), 0);
+    }
+
     /// The pass stops between windows once canceled.
     #[test]
     fn a_canceled_read_stops() {
@@ -1046,12 +1168,12 @@ pub(crate) mod tests {
         let bytes: Vec<u8> = (0..=255).collect();
         let mut source = SyncReader::new(bytes.as_slice());
         let mut reader = ForwardReader::new(&mut source);
-        pollster::block_on(reader.skip_to(100)).expect("forward");
+        pollster::block_on(reader.skip_to(100, &Cancel::new())).expect("forward");
         let mut one = [0u8; 1];
         pollster::block_on(reader.read_exact(&mut one)).expect("reads");
         assert_eq!(one[0], 100);
         assert_eq!(reader.position(), 101);
-        assert!(pollster::block_on(reader.skip_to(50)).is_err());
+        assert!(pollster::block_on(reader.skip_to(50, &Cancel::new())).is_err());
     }
 
     /// A loader comes out of a bare container, and out of a package, the same; a

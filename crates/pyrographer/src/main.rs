@@ -701,8 +701,11 @@ damaged primary from the backup in the last sector, or a stale, damaged, or
 missing backup from the primary. repair-param does the same for a Rockchip
 parameter block, which raw NAND keeps several copies of. An eMMC keeps a single
 copy, so a damaged one there has no other copy to rebuild from. Author a fresh
-table instead. Both leave the intact copy untouched, and neither authors a table
-from nothing.
+table instead. Neither authors a table from nothing.
+
+An image written to a larger card leaves its backup GPT short of the card's end.
+repair-table writes one at the end, then rewrites the primary's header sector to
+name it.
 
 author-param writes a fresh Rockchip parameter table from a layout you supply. A
 layout builds a minimal block. --from-block frames an existing parameter's whole
@@ -1032,11 +1035,7 @@ fn render_partitions(table: &PartitionTable, sector_size: u32) -> String {
     // but the device's primary copy is damaged, and a person reading a table off
     // a board they are about to write to should know that before the list.
     if let Some(recovery) = &table.recovery {
-        out.push_str(&format!(
-            "\nWarning: the primary GPT is damaged. These partitions were recovered from\n         \
-             {}.\n         Primary GPT: {}\n",
-            recovery.recovered_from, recovery.primary_detail,
-        ));
+        out.push_str(&format!("\nWarning: {}\n", recovery.describe()));
     }
 
     // The bootable column is drawn only where a partition carries the mark, so a
@@ -1815,11 +1814,20 @@ const PARTITIONS_LISTED: usize = 12;
 /// whose table is damaged, both still get a planned write, and the plan says so
 /// plainly. An empty list of partitions would read as "this write touches
 /// nothing", on a board where it can touch everything.
-fn render_touches(touches: &Touches, unpartitioned: Option<&Unpartitioned>) -> String {
+///
+/// Every stretch of the range outside the partitions gets a line too, up to
+/// [`PARTITIONS_LISTED`] of them. A write that runs out of a partition into a gap is
+/// then not read as a write that ends with the partition.
+fn render_touches(touches: &Touches, unpartitioned: &[Unpartitioned]) -> String {
     let mut lines: Vec<String> = unpartitioned
+        .iter()
+        .take(PARTITIONS_LISTED)
         .map(Unpartitioned::describe)
-        .into_iter()
         .collect();
+    let dropped = unpartitioned.len().saturating_sub(PARTITIONS_LISTED);
+    if dropped > 0 {
+        lines.push(format!("... and {dropped} more stretches outside them"));
+    }
     lines.extend(match touches {
         Touches::NoTable => {
             vec!["nothing that can be named: this device has no partition table".to_string()]
@@ -1832,7 +1840,7 @@ fn render_touches(touches: &Touches, unpartitioned: Option<&Unpartitioned>) -> S
         ],
 
         // The sentence above already says the sectors lie outside every partition.
-        Touches::Partitions(overlaps) if overlaps.is_empty() && unpartitioned.is_some() => {
+        Touches::Partitions(overlaps) if overlaps.is_empty() && !unpartitioned.is_empty() => {
             Vec::new()
         }
         Touches::Partitions(overlaps) if overlaps.is_empty() => {
@@ -1879,9 +1887,16 @@ fn render_touches(touches: &Touches, unpartitioned: Option<&Unpartitioned>) -> S
 /// `render_touches` always prints at least one line, so the FIT's sentences follow
 /// as continuation lines under the same label.
 fn render_write_touches(plan: &WritePlan) -> String {
-    let mut rendered = render_touches(&plan.touches, plan.unpartitioned.as_ref());
+    let mut rendered = render_touches(&plan.touches, &plan.unpartitioned);
     for sentence in plan.describe_fit().unwrap_or_default() {
         rendered.push_str(&format!("               {sentence}\n"));
+    }
+    // The names above came from the copy that survived, which can be the older one.
+    if let Some(recovery) = &plan.recovery {
+        rendered.push_str(&format!(
+            "               Warning: {}\n",
+            recovery.describe()
+        ));
     }
     rendered
 }
@@ -2753,14 +2768,20 @@ fn render_segmented_plan(device: &Chosen, plan: &SegmentedPlan) -> String {
     let format = plan.format.name();
 
     let (verb, seg_label, part_label, head_end, footer_lead) = match &plan.action {
-        TableAction::Repair { source } => (
+        TableAction::Repair { source, leaves } => (
             "repair",
             "rewriting",
             "restores",
             format!(",\nfrom {source}.\n"),
-            "The intact copy is not touched. ",
+            format!("{leaves} "),
         ),
-        TableAction::Author => ("author", "writing", "partitions", ".\n".to_string(), ""),
+        TableAction::Author => (
+            "author",
+            "writing",
+            "partitions",
+            ".\n".to_string(),
+            String::new(),
+        ),
     };
 
     // Each segment as its "what" line and an "at LBA" line beneath it.
@@ -2770,13 +2791,24 @@ fn render_segmented_plan(device: &Chosen, plan: &SegmentedPlan) -> String {
         .flat_map(|segment| {
             let sectors = (segment.bytes.len() as u64).div_ceil(sector_size);
             let last = (segment.lba + sectors).saturating_sub(1);
-            [
+            let mut lines = vec![
                 segment.what.clone(),
                 format!(
                     "LBA {} through {last} ({sectors} sectors of {sector_size} bytes)",
                     segment.lba
                 ),
-            ]
+            ];
+            // A table's own sectors are normally in no partition. Where the table the
+            // device has now says otherwise, the write destroys part of one.
+            if let Touches::Partitions(overlaps) = &segment.touches {
+                lines.extend(overlaps.iter().map(|overlap| {
+                    format!(
+                        "over {} of the {} sectors of partition '{}', as the device is now",
+                        overlap.covered, overlap.total, overlap.name
+                    )
+                }));
+            }
+            lines
         })
         .collect();
 
@@ -6538,13 +6570,13 @@ fn fill_messages(fill: &FillReport) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyrographer_core::agent::FlashInfo;
     use pyrographer_core::agent::ReadBack;
+    use pyrographer_core::agent::{AgentId, FlashInfo};
     use pyrographer_core::codec::contents::{Checksum, Contents, Format};
     use pyrographer_core::codec::splhdr::Origin;
     use pyrographer_core::partition::{Overlap, Partition, TableFormat, TableRecovery};
     use pyrographer_core::recovery::{PlannedStage, StageKind};
-    use pyrographer_core::verbs::Segment;
+    use pyrographer_core::verbs::{Held, Segment};
     use std::ffi::OsString;
 
     /// A command line, as pico-args sees one after the subcommand is taken.
@@ -7428,7 +7460,7 @@ mod tests {
     fn a_fit_the_write_covers_follows_the_partitions() {
         use pyrographer_core::codec::fit::{Extent, Fit, Image};
         use pyrographer_core::verbs::FitInRange;
-        let plan = WritePlan {
+        let mut plan = WritePlan {
             lba: 64,
             image_bytes: (43648 - 64) * 512,
             padding_bytes: 0,
@@ -7451,7 +7483,9 @@ mod tests {
                 holds: None,
             }]),
             read_back: ReadBack::PerWindow,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: Some(FitInRange {
                 lba: 16384,
                 fit: Fit {
@@ -7483,6 +7517,20 @@ mod tests {
                 .all(|line| line.starts_with("               ")),
             "{rendered}"
         );
+
+        // Partitions read from the backup GPT are named with that caution under
+        // them, because the copy that survived can be the older one.
+        assert!(!rendered.contains("Warning"), "{rendered}");
+        plan.recovery = Some(TableRecovery {
+            primary_detail: "the header's CRC is 0x1, and the header says 0x2".to_string(),
+            recovered_from: "the backup GPT in the device's last sector".to_string(),
+        });
+        let rendered = render_write_touches(&plan);
+        assert!(
+            rendered.contains("Warning: The primary GPT is damaged"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("can be older"), "{rendered}");
     }
 
     /// The clone plan names both boards and says which one is about to be
@@ -7497,6 +7545,7 @@ mod tests {
         destination.device_address = 14;
 
         let plan = ClonePlan {
+            source_agent: AgentId::unattached(),
             source: FlashInfo {
                 size_bytes: 8 * 512,
                 sector_size: 512,
@@ -7527,7 +7576,9 @@ mod tests {
                     holds: None,
                 }]),
                 read_back: ReadBack::PerWindow,
-                unpartitioned: None,
+                unpartitioned: Vec::new(),
+                recovery: None,
+                agent: AgentId::unattached(),
                 fit: None,
                 misplaced: None,
             },
@@ -7842,7 +7893,9 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         };
@@ -7920,7 +7973,9 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindowOnBoard,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         };
@@ -7950,6 +8005,7 @@ mod tests {
     #[test]
     fn a_clone_onto_a_disk_names_both_ends() {
         let plan = ClonePlan {
+            source_agent: AgentId::unattached(),
             source: FlashInfo {
                 size_bytes: 8 * 512,
                 sector_size: 512,
@@ -7974,7 +8030,9 @@ mod tests {
                 soc: None,
                 touches: Touches::NoTable,
                 read_back: ReadBack::PerWindow,
-                unpartitioned: None,
+                unpartitioned: Vec::new(),
+                recovery: None,
+                agent: AgentId::unattached(),
                 fit: None,
                 misplaced: None,
             },
@@ -8110,7 +8168,9 @@ mod tests {
                 holds: None,
             }]),
             read_back: ReadBack::PerWindow,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         };
@@ -8175,7 +8235,9 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         };
@@ -8231,7 +8293,9 @@ mod tests {
             soc: soc.map(|name| Soc::parse(name).expect("pinned")),
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         };
@@ -8271,7 +8335,9 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         };
@@ -8314,7 +8380,9 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         };
@@ -8351,7 +8419,9 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         };
@@ -8465,9 +8535,11 @@ mod tests {
     #[test]
     fn the_repair_plan_shows_the_copy_it_rewrites_and_what_it_restores() {
         let plan = SegmentedPlan {
+            agent: AgentId::unattached(),
             format: TableFormat::Gpt,
             action: TableAction::Repair {
                 source: "the backup GPT in the device's last sector".to_string(),
+                leaves: "The intact copy is not touched.",
             },
             partitions: vec![
                 Partition {
@@ -8556,6 +8628,7 @@ mod tests {
         // The same repair over a disk carrying the JH7110 boot ROM's fix-up says
         // it keeps it, in core's words, and where the ROM will look.
         let plan = SegmentedPlan {
+            agent: AgentId::unattached(),
             boot_fixup: Some(pyrographer_core::codec::splhdr::DiskFixup {
                 backup_offset: 0x20_0000,
             }),
@@ -8595,7 +8668,7 @@ mod tests {
             },
         ]);
 
-        let rendered = render_touches(&touches, None);
+        let rendered = render_touches(&touches, &[]);
         assert!(
             rendered.contains("now holds a FIT image holding 3 images"),
             "what the write destroys, under the partition it is in: {rendered}"
@@ -8622,7 +8695,7 @@ mod tests {
     /// meant or a write into a gap, and the plan says it cannot tell which.
     #[test]
     fn a_write_that_lands_in_no_partition_says_so_rather_than_saying_nothing() {
-        let rendered = render_touches(&Touches::Partitions(Vec::new()), None);
+        let rendered = render_touches(&Touches::Partitions(Vec::new()), &[]);
         assert!(rendered.contains("no partition"), "{rendered}");
         assert!(rendered.contains("outside"), "{rendered}");
     }
@@ -8635,9 +8708,15 @@ mod tests {
         let boot0 = Unpartitioned {
             first_lba: 16,
             sectors: 1008,
-            holds: Format::AllwinnerBoot0(Checksum::Intact),
+            holds: Some(Held {
+                lba: 16,
+                format: Format::AllwinnerBoot0(Checksum::Intact),
+            }),
         };
-        let rendered = render_touches(&Touches::Partitions(Vec::new()), Some(&boot0));
+        let rendered = render_touches(
+            &Touches::Partitions(Vec::new()),
+            std::slice::from_ref(&boot0),
+        );
         assert!(
             rendered.contains(
                 "touches      sectors 16-1023 lie outside every partition, and hold an Allwinner \
@@ -8656,7 +8735,7 @@ mod tests {
             total: 100_000,
             holds: Some(Contents::Format(Format::Fat(32))),
         }]);
-        let rendered = render_touches(&touches, Some(&boot0));
+        let rendered = render_touches(&touches, std::slice::from_ref(&boot0));
         let stretch = rendered.find("sectors 16-1023").expect("the stretch");
         let partition = rendered
             .find("100 of its 100000 sectors")
@@ -8670,7 +8749,7 @@ mod tests {
     /// that nothing was there.
     #[test]
     fn a_plan_that_cannot_read_the_table_says_which_kind_of_cannot() {
-        let rendered = render_touches(&Touches::NoTable, None);
+        let rendered = render_touches(&Touches::NoTable, &[]);
         assert!(rendered.contains("no partition table"), "{rendered}");
 
         let rendered = render_touches(
@@ -8678,7 +8757,7 @@ mod tests {
                 format: "GPT",
                 detail: "the header's CRC is 0x1 and the header says 0x2".to_string(),
             },
-            None,
+            &[],
         );
         assert!(rendered.contains("GPT"), "{rendered}");
         assert!(rendered.contains("is damaged"), "{rendered}");
@@ -8703,7 +8782,7 @@ mod tests {
                 .collect(),
         );
 
-        let rendered = render_touches(&touches, None);
+        let rendered = render_touches(&touches, &[]);
         assert!(rendered.contains("part0"), "{rendered}");
         assert!(
             rendered.contains(&format!("part{}", PARTITIONS_LISTED - 1)),
@@ -8830,7 +8909,7 @@ mod tests {
             recovery: Some(TableRecovery {
                 primary_detail: "the header's CRC is 0x00000000, and the header says 0xdeadbeef"
                     .to_string(),
-                recovered_from: "the backup GPT in the device's last sector",
+                recovered_from: "the backup GPT in the device's last sector".to_string(),
             }),
         };
 
@@ -9405,6 +9484,7 @@ mod tests {
             touches: Touches::Partitions(Vec::new()),
         };
         FirmwarePlan {
+            agent: AgentId::unattached(),
             what,
             runs: vec![
                 run(

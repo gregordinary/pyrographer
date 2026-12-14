@@ -106,9 +106,7 @@ lists the backup's partitions:
 ```text
 Device:       2207:350e (loader)
 
-Warning: the primary GPT is damaged. These partitions were recovered from
-         the backup GPT in the device's last sector.
-         Primary GPT: the header's CRC is 0x2ab4f019, and the header says 0x00000000
+Warning: The primary GPT is damaged (the header's CRC is 0x2ab4f019, and the header says 0x00000000). These partitions come from the backup GPT in the device's last sector, which can be older than the table the primary held.
 
 Partition table: GPT (5 partitions)
 
@@ -117,9 +115,14 @@ Partition table: GPT (5 partitions)
   ...
 ```
 
-pyrographer reads the backup from the device's last sector. It ignores the damaged primary's
-record of where the backup is. A primary whose signature is gone entirely reads as no GPT, and
-the backup is not consulted.
+The plan of a write on such a board carries the same warning. A tool can have rewritten only the
+primary, and the backup's partitions are then the old ones.
+
+pyrographer looks for the backup in the device's last sector. An image written to a larger card
+leaves its backup short of the card's end. If the last sector holds no intact backup, the
+primary's header can still say where one is. pyrographer looks there, provided the header itself
+is undamaged. A primary whose signature is gone entirely reads as no GPT, and the backup is
+not consulted.
 
 If neither copy is intact, `partitions` fails with an error rather than printing an empty list.
 The error tells you the table is damaged, for example half-written, before you write to the
@@ -140,6 +143,8 @@ Commands that take a raw LBA still work on such a board. With no intact copy to 
 
 - A damaged primary is rebuilt from the backup, the case `partitions` warns about.
 - A stale, damaged or missing backup is rebuilt from the primary.
+- A primary that names the wrong sector for the backup has its header sector rewritten to name the
+  last one.
 
 Either way, the device ends with two intact copies. A repair is a write like `flash`. It
 overwrites the damaged copy, and cannot be undone. The loader must match the SoC you name with
@@ -179,13 +184,24 @@ Rewrote the primary GPT (sector 1 onward) and read every window of it back.
 ```
 
 The other direction rewrites the backup in the last sectors of the disk. It is the safer of the
-two, because it never writes the primary the board boots from. A stale backup passes its
+two, because the partition entries the board boots from are never written. A stale backup passes its
 checksums but describes an older layout, such as one a tool left behind after rewriting only the
 primary. `repair-table` treats a stale backup as damaged, because the primary is authoritative.
 
+An image written to a larger card needs both the second repair and the third. The card's last
+sector holds no backup, and the primary still names the image's own last sector. `repair-table`
+writes the backup at the end of the card, then the primary's header sector:
+
+```text
+  rewriting    the backup GPT in the device's last sector
+               LBA 16351 through 16383 (33 sectors of 512 bytes)
+               the primary GPT's header at sector 1, to name the backup in the last sector
+               LBA 1 through 1 (1 sectors of 512 bytes)
+```
+
 The rewritten copy is byte-faithful. `repair-table` copies the intact copy's partition entries
-exactly, so every partition keeps its type GUID and unique GUID. It never writes the intact copy,
-so one good copy survives throughout the repair.
+exactly, so every partition keeps its type GUID and unique GUID. The plan says what is left as it
+was. That is the whole intact copy, or its entries where the primary's header sector is rewritten.
 
 If both copies are intact and agree, or the device has no GPT, there is nothing to repair. An
 MBR disk has no GPT. `repair-table` says so and writes nothing:
@@ -288,6 +304,16 @@ it was, as the UEFI specification intends `[DOC]`. A partition's type comes from
 
 A partition with no type token is Linux data.
 
+The plan names each copy and where it goes. Where one lands on a partition of the table the device
+has now, the plan says so. A card partitioned by an MBR to its last sector loses the end of that
+partition to the backup GPT:
+
+```text
+  writing      the backup GPT in the device's last sectors
+               LBA 8159 through 8191 (33 sectors of 512 bytes)
+               over 33 of the 6144 sectors of partition '1', as the device is now
+```
+
 `author-gpt` synthesizes the disk GUID and each partition's unique GUID from the layout.
 Authoring the same layout twice therefore yields the same table, and a re-author verifies
 against an earlier dump. To pin a specific value, add a `disk-guid <GUID>` line or a `uuid=`
@@ -296,6 +322,12 @@ attribute.
 `author-param` writes a Rockchip parameter block, and requires `--medium emmc` or
 `--medium nand`. The medium decides where the copies go and what a layout's offsets count from.
 On eMMC, the block has one copy at sector `0x2000`. On raw NAND, it has several, from sector 0.
+Two choices are refused:
+
+- A medium the loader contradicts. `storage` prints the medium the loader is addressing.
+- A layout with a partition over a sector the medium keeps a copy in. The next write to that
+  partition would destroy the copy.
+
 A GPT's offsets are absolute, so `author-gpt` takes no medium.
 
 `author-param` also takes `--from-block <file>`, the whole text of an existing parameter block.

@@ -108,11 +108,12 @@ impl ReadAt for Vec<u8> {
 
     fn read_at<'a>(&'a mut self, offset: u64, buf: &'a mut [u8]) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let start = usize::try_from(offset).map_err(|_| past_end(offset, buf.len(), 0))?;
+            let size = self.len() as u64;
+            let start = usize::try_from(offset).map_err(|_| past_end(offset, buf.len(), size))?;
             let source = start
                 .checked_add(buf.len())
                 .and_then(|end| self.get(start..end))
-                .ok_or_else(|| past_end(offset, buf.len(), self.len() as u64))?;
+                .ok_or_else(|| past_end(offset, buf.len(), size))?;
             buf.copy_from_slice(source);
             Ok(())
         })

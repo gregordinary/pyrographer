@@ -212,10 +212,10 @@ pub struct Header {
     ///
     /// GPT keeps two copies: the primary near the start of the device, and a backup
     /// in its last sector. When the primary is damaged, [`partition::read`] falls
-    /// back to the backup. It finds the backup by the device's geometry (the last
-    /// sector) and not by this field, because a damaged primary's fields cannot be
-    /// trusted. This field is reported for a caller to cross-check against the
-    /// geometry.
+    /// back to the backup. It looks in the device's last sector first. It looks where
+    /// this field points only after that, and only where the header holding it passed
+    /// its CRC. A repair compares this field with the geometry, and rewrites a
+    /// primary that names another sector ([`point_primary_at`]).
     ///
     /// [`partition::read`]: crate::partition::read
     pub backup_lba: u64,
@@ -631,6 +631,32 @@ pub fn rebuild_primary_from_backup(
     bytes.resize(sector_size + array_sectors * sector_size, 0);
     bytes[sector_size..sector_size + array_len].copy_from_slice(&backup_array[..array_len]);
 
+    Ok(RebuiltGpt {
+        lba: HEADER_LBA,
+        bytes,
+    })
+}
+
+/// Rewrite an intact primary header so that it names the backup at `backup_lba`.
+///
+/// An image written to a card larger than itself carries a primary that names the
+/// image's own last sector. Once a backup is written at the end of the card, this is
+/// the other half of putting the table right. A reader that starts from the primary
+/// then finds the backup.
+///
+/// Two fields of the sector change: the sector the header names for its twin, and
+/// the header's CRC. Every other byte is kept, past the header too. The run is that one sector, at [`HEADER_LBA`].
+///
+/// A header that fails its own checks is an [`Error::CorruptTable`], and nothing is
+/// copied.
+pub fn point_primary_at(primary_header: &[u8], backup_lba: u64) -> Result<RebuiltGpt> {
+    parse_header(primary_header)?;
+    let mut bytes = primary_header.to_vec();
+    let header_len = le_u32(primary_header, 0x0c)? as usize;
+    bytes[0x20..0x28].copy_from_slice(&backup_lba.to_le_bytes());
+    bytes[0x10..0x14].fill(0);
+    let crc = crc32(&bytes[..header_len]);
+    bytes[0x10..0x14].copy_from_slice(&crc.to_le_bytes());
     Ok(RebuiltGpt {
         lba: HEADER_LBA,
         bytes,

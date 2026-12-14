@@ -436,6 +436,38 @@ pub struct RockusbAgent<T: Transport> {
     /// What the loader last said about which medium it addresses, as
     /// [`KnownMedium`] describes.
     medium: KnownMedium,
+    /// Which agent this is, as [`AgentId`] describes.
+    id: AgentId,
+}
+
+/// Which agent a plan was made over, as the plan records it.
+///
+/// An agent holds one open connection to one device, from the moment it is made until
+/// it is dropped.
+///
+/// Every agent has an identity of its own. A plan carries the one it was made over,
+/// and a write refuses a plan made over another. A plan's geometry,
+/// its partitions and its loader's answer are then all answers the device being
+/// written gave. Two boards with the same SoC answer every question alike, so
+/// nothing else tells a clone's two ends apart once they are swapped.
+///
+/// Only an agent makes one, so a plan's fields cannot be filled in by hand outside
+/// this crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentId(u64);
+
+impl AgentId {
+    /// The next one, different from every other in this process.
+    pub(crate) fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// One that belongs to no agent, for a test that draws a plan nobody writes.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn unattached() -> Self {
+        Self::next()
+    }
 }
 
 /// What an agent last learned about which storage medium its loader addresses.
@@ -464,6 +496,7 @@ impl<T: Transport> RockusbAgent<T> {
             tag: 0,
             desynchronized: false,
             medium: KnownMedium::NotAsked,
+            id: AgentId::next(),
         }
     }
 
@@ -1030,6 +1063,8 @@ pub struct DfuAgent<T: Transport> {
     /// What the board's boot ROM said about the chip before the bootstrap, where a
     /// front-end carried it here. `None` otherwise.
     identity: Option<BootRomIdentity>,
+    /// Which agent this is, as [`AgentId`] describes.
+    id: AgentId,
 }
 
 /// Where a DFU sequential read has reached.
@@ -1103,6 +1138,7 @@ impl<T: Transport> DfuAgent<T> {
             write_cursor: None,
             desynchronized: false,
             identity: None,
+            id: AgentId::next(),
         }
     }
 
@@ -1159,7 +1195,7 @@ impl<T: Transport> DfuAgent<T> {
             .iter()
             .filter(|alt| !alt.is_command())
             .filter_map(|alt| alt.size)
-            .sum();
+            .fold(0, u64::saturating_add);
         FlashInfo {
             size_bytes,
             sector_size: u32::from(self.functional.transfer_size),
@@ -2066,6 +2102,16 @@ impl<T: Transport> FlashAgent<T> {
             FlashAgent::UBoot(_) => Err(Error::NotImplemented(
                 "the stock loader's flash command addresses one medium, and has none to switch",
             )),
+        }
+    }
+
+    /// Which agent this is, as [`AgentId`] describes.
+    pub fn id(&self) -> AgentId {
+        match self {
+            FlashAgent::Rockusb(agent) => agent.id,
+            FlashAgent::Dfu(agent) => agent.id,
+            FlashAgent::Block(agent) => agent.id(),
+            FlashAgent::UBoot(agent) => agent.id(),
         }
     }
 

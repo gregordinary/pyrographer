@@ -498,13 +498,15 @@ A GPT and a Rockchip parameter table each keep more than one copy. *Repair GPT..
 parameter...* each rebuild a damaged copy from an intact one:
 
 - A damaged primary GPT is rebuilt from the backup in the last sector, and a stale backup from
-  the primary.
+  the primary. A primary that names the wrong sector for the backup has its header sector
+  rewritten.
 - A damaged parameter copy is rebuilt from one of the several copies raw NAND keeps.
 
 Choose the button for the table's format. A table damaged enough to need repair can be too
 damaged for its format to be detected.
 
-The intact copy is never written. Each button plans first, like every write. If the copies
+The plan says what is left as it was: the intact copy, or its partition entries where the primary's
+header sector is rewritten. Each button plans first, like every write. If the copies
 already agree, or the board has no table of that format, there is nothing to repair. The plan
 says so, and nothing is written. An eMMC keeps a single parameter copy, so a damaged one there
 has no other copy to be rebuilt from. Author a fresh table instead.

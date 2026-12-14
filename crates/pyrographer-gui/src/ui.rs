@@ -23,7 +23,7 @@ use pyrographer_core::codec::rkfw;
 use pyrographer_core::codec::rockusb::{ResetMode, StorageMedium};
 use pyrographer_core::discovery::{DeviceInfo, Mode};
 use pyrographer_core::fill::FillReport;
-use pyrographer_core::partition::{Partition, PartitionTable, TableFormat};
+use pyrographer_core::partition::{Partition, PartitionTable, TableFormat, TableRecovery};
 use pyrographer_core::progress::{Progress, describe_seconds, seconds_left};
 use pyrographer_core::soc::Soc;
 use pyrographer_core::uboot::{Gadget, InterruptAt};
@@ -6485,13 +6485,10 @@ fn success(report: &Report, ui: &mut egui::Ui) {
                 );
             } else {
                 ui.strong(format!(
-                    "Rewrote the damaged {} copy, and read every window of it back.",
+                    "Repaired the {} table, and read every window of it back.",
                     format.name()
                 ));
-                ui.weak(
-                    "The intact copy was left as it was. Read the partition table again to see the \
-                     copies now agree.",
-                );
+                ui.weak("Its copies now agree.");
             }
         }
         Report::FirmwareWritten {
@@ -6868,7 +6865,12 @@ fn write_plan(app: &App, plan: &WritePlan, ui: &mut egui::Ui) {
 
             ui.label("touches");
             ui.vertical(|ui| {
-                touches(&plan.touches, plan.unpartitioned.as_ref(), ui);
+                touches(
+                    &plan.touches,
+                    &plan.unpartitioned,
+                    plan.recovery.as_ref(),
+                    ui,
+                );
                 fit_sentences(plan, ui);
             });
             ui.end_row();
@@ -6993,7 +6995,12 @@ fn clone_plan(app: &App, plan: &ClonePlan, ui: &mut egui::Ui) {
 
             ui.label("touches");
             ui.vertical(|ui| {
-                touches(&write.touches, write.unpartitioned.as_ref(), ui);
+                touches(
+                    &write.touches,
+                    &write.unpartitioned,
+                    write.recovery.as_ref(),
+                    ui,
+                );
                 fit_sentences(write, ui);
             });
             ui.end_row();
@@ -7027,14 +7034,16 @@ fn clone_plan(app: &App, plan: &ClonePlan, ui: &mut egui::Ui) {
 /// ROM's eMMC fix-up, a row says the write keeps it.
 fn table_plan(app: &App, plan: &SegmentedPlan, ui: &mut egui::Ui) {
     let sector_size = u64::from(plan.flash.sector_size);
-    let (seg_label, act) = match &plan.action {
-        TableAction::Repair { source } => (
+    let (seg_label, act, leaves) = match &plan.action {
+        TableAction::Repair { source, leaves } => (
             "rewriting",
             format!("repair the {} table, from {source}", plan.format.name()),
+            Some(*leaves),
         ),
         TableAction::Author => (
             "writing",
             format!("author the {} table", plan.format.name()),
+            None,
         ),
     };
 
@@ -7053,7 +7062,12 @@ fn table_plan(app: &App, plan: &SegmentedPlan, ui: &mut egui::Ui) {
             ui.end_row();
 
             ui.label("act");
-            ui.label(act);
+            ui.vertical(|ui| {
+                ui.label(act);
+                if let Some(leaves) = leaves {
+                    ui.label(leaves);
+                }
+            });
             ui.end_row();
 
             for segment in &plan.segments {
@@ -7066,6 +7080,12 @@ fn table_plan(app: &App, plan: &SegmentedPlan, ui: &mut egui::Ui) {
                         "LBA {} through {last}  ({sectors} sectors)",
                         segment.lba
                     ));
+                    // A table's own sectors are normally in no partition. Where the
+                    // device's present table says otherwise, the write destroys part
+                    // of one.
+                    if matches!(&segment.touches, Touches::Partitions(over) if !over.is_empty()) {
+                        partition_rows(&segment.touches, false, ui);
+                    }
                 });
                 ui.end_row();
             }
@@ -7447,12 +7467,24 @@ fn fit_sentences(plan: &WritePlan, ui: &mut egui::Ui) {
 /// A write that begins outside every partition, on a format the plan recognized
 /// there, leads with core's sentence for it, the one the CLI prints. That is the
 /// bootloader the write replaces.
-fn touches(touches: &Touches, unpartitioned: Option<&Unpartitioned>, ui: &mut egui::Ui) {
+///
+/// Every stretch of the write outside the partitions has a line, so a write that runs
+/// out of a partition into a gap says so. A table read from the backup GPT says that
+/// too. Its names are from the copy that survived, which can be the older one.
+fn touches(
+    touches: &Touches,
+    unpartitioned: &[Unpartitioned],
+    recovery: Option<&TableRecovery>,
+    ui: &mut egui::Ui,
+) {
     ui.vertical(|ui| {
-        if let Some(unpartitioned) = unpartitioned {
-            prose(ui, unpartitioned.describe());
+        for stretch in unpartitioned {
+            prose(ui, stretch.describe());
         }
-        partition_rows(touches, unpartitioned.is_some(), ui);
+        partition_rows(touches, !unpartitioned.is_empty(), ui);
+        if let Some(recovery) = recovery {
+            guard(ui, recovery.describe());
+        }
     });
 }
 
@@ -8194,14 +8226,7 @@ fn partitions(
 
     if let Some(recovery) = &table.recovery {
         column.under(ui, |ui| {
-            guard(
-                ui,
-                format!(
-                    "The primary GPT is damaged. These partitions were recovered from {}.",
-                    recovery.recovered_from
-                ),
-            );
-            ui.weak(format!("Primary GPT: {}", recovery.primary_detail));
+            guard(ui, recovery.describe());
         });
     }
 
@@ -8325,14 +8350,14 @@ fn human_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyrographer_core::agent::FlashInfo;
-    use pyrographer_core::agent::ReadBack;
-    use pyrographer_core::agent::{DfuAgent, FlashAgent};
+    use pyrographer_core::agent::{AgentId, DfuAgent, FlashAgent, FlashInfo, ReadBack};
     use pyrographer_core::codec::contents::{self, Checksum, Contents, Format};
     use pyrographer_core::partition::{Overlap, TableFormat};
     use pyrographer_core::soc::Soc;
     use pyrographer_core::transport::testing::ScriptedTransport;
-    use pyrographer_core::verbs::{ClonePlan, Segment, SegmentedPlan, TableAction, WritePlan};
+    use pyrographer_core::verbs::{
+        ClonePlan, Held, Segment, SegmentedPlan, TableAction, WritePlan,
+    };
 
     use crate::platform::PickedBlob;
     use crate::state::{ConfirmBy, Confirmation, Pending, Plan};
@@ -8840,6 +8865,7 @@ mod tests {
         destination.medium =
             MediumAnswer::Answered(pyrographer_core::codec::rockusb::StorageMedium::Emmc);
         let clone = ClonePlan {
+            source_agent: AgentId::unattached(),
             source: destination.flash.clone(),
             source_medium: MediumAnswer::Answered(
                 pyrographer_core::codec::rockusb::StorageMedium::SpiNor,
@@ -8870,11 +8896,14 @@ mod tests {
         plan.lba = 16;
         plan.sectors = 1008;
         plan.touches = Touches::Partitions(Vec::new());
-        plan.unpartitioned = Some(Unpartitioned {
+        plan.unpartitioned = vec![Unpartitioned {
             first_lba: 16,
             sectors: 1008,
-            holds: Format::AllwinnerBoot0(Checksum::Intact),
-        });
+            holds: Some(Held {
+                lba: 16,
+                format: Format::AllwinnerBoot0(Checksum::Intact),
+            }),
+        }];
 
         let words = drawn(|ui| write_plan(&app, &plan, ui));
         assert!(
@@ -8887,7 +8916,7 @@ mod tests {
         assert!(!words.contains("no partition:"), "{words}");
 
         // With nothing recognized there, the plain line is drawn.
-        plan.unpartitioned = None;
+        plan.unpartitioned.clear();
         let words = drawn(|ui| write_plan(&app, &plan, ui));
         assert!(words.contains("no partition:"), "{words}");
     }
@@ -9223,7 +9252,9 @@ mod tests {
                 },
             ]),
             read_back: ReadBack::PerWindow,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         }
@@ -9235,9 +9266,11 @@ mod tests {
     /// match. Typing the coordinate is the only step left.
     fn a_repair_plan() -> SegmentedPlan {
         SegmentedPlan {
+            agent: AgentId::unattached(),
             format: TableFormat::Gpt,
             action: TableAction::Repair {
                 source: "the backup GPT in the device's last sector".to_string(),
+                leaves: "The intact copy is not touched.",
             },
             partitions: vec![
                 Partition {
@@ -9512,6 +9545,7 @@ mod tests {
         app.session.select_target(a_device(14), a_device(14)); // overwritten
         app.session.pending = Some(Pending {
             plan: Plan::Clone(ClonePlan {
+                source_agent: AgentId::unattached(),
                 source: FlashInfo {
                     size_bytes: 122_142_720 * 512,
                     sector_size: 512,
@@ -10643,6 +10677,7 @@ mod tests {
         let app = an_app();
 
         let clone = ClonePlan {
+            source_agent: AgentId::unattached(),
             source: FlashInfo {
                 size_bytes: 122_142_720 * 512,
                 sector_size: 512,
@@ -10675,6 +10710,7 @@ mod tests {
         assert!(!words.contains("keeps"), "nothing kept: {words}");
 
         let plan = SegmentedPlan {
+            agent: AgentId::unattached(),
             boot_fixup: Some(pyrographer_core::codec::splhdr::DiskFixup {
                 backup_offset: 0x20_0000,
             }),
@@ -10759,7 +10795,7 @@ mod tests {
             authored: false,
         });
         assert!(
-            repaired.contains("Rewrote the damaged Rockchip parameter copy"),
+            repaired.contains("Repaired the Rockchip parameter table"),
             "a repair says it repaired, and in which format: {repaired}"
         );
     }
@@ -10781,6 +10817,7 @@ mod tests {
             touches: Touches::Partitions(Vec::new()),
         };
         FirmwarePlan {
+            agent: AgentId::unattached(),
             what: FirmwareWrite::Package {
                 model: "RK3576".to_string(),
                 manufacturer: "rockchip".to_string(),

@@ -70,7 +70,7 @@
 //! [`ConfirmedSegmentedWrite`], and [`segmented_refusal`] answers for it. Both write
 //! through the same write-then-read-back loop as [`flash`].
 
-use crate::agent::{AddressCeiling, FlashAgent, FlashInfo, KnownMedium, ReadBack};
+use crate::agent::{AddressCeiling, AgentId, FlashAgent, FlashInfo, KnownMedium, ReadBack};
 use crate::bootstrap;
 use crate::bootstrap::ingenic::IngenicLoader;
 use crate::codec::contents::{self, Contents, Format};
@@ -91,8 +91,8 @@ use crate::firmware::{self, ForwardReader, Package};
 use crate::image::{BoxFuture, ImageReader, ImageWriter, SyncReader};
 use crate::layout::Layout;
 use crate::partition::{
-    self, GptRepair, GptRepairDirection, Overlap, ParamRepair, Partition, PartitionTable,
-    TableFormat,
+    self, GptRepair, GptRepairPart, Overlap, ParamRepair, Partition, PartitionTable, TableFormat,
+    TableRecovery,
 };
 use crate::progress::{Cancel, Progress, ProgressSink};
 use crate::soc::Soc;
@@ -486,7 +486,7 @@ pub async fn dump<T: Transport>(
 ///
 /// Only read commands are sent.
 pub async fn partitions<T: Transport>(agent: &mut FlashAgent<T>) -> Result<Option<PartitionTable>> {
-    let flash = agent.info().await?;
+    let flash = geometry(agent).await?;
     partition::read(agent, &flash).await
 }
 
@@ -499,9 +499,27 @@ pub async fn find_partition<T: Transport>(
     agent: &mut FlashAgent<T>,
     name: &str,
 ) -> Result<Partition> {
-    let flash = agent.info().await?;
+    let flash = geometry(agent).await?;
     let table = read_table(agent, &flash).await?;
     Ok(table.require()?.find(name)?.clone())
+}
+
+/// The device's geometry, refusing one whose sectors have no size.
+///
+/// Every plan divides by the sector size, in more places than one. A device
+/// reports a real size, and a DFU board's is its transfer size, which its descriptor
+/// parser refuses at zero. This is asked before the first division, so a zero from
+/// anywhere is an error that names the geometry rather than a panic.
+async fn geometry<T: Transport>(agent: &mut FlashAgent<T>) -> Result<FlashInfo> {
+    let flash = agent.info().await?;
+    if flash.sector_size == 0 {
+        return Err(Error::InvalidRequest(
+            "the device reports a sector size of zero, which is not a geometry anything can be \
+             addressed against"
+                .to_string(),
+        ));
+    }
+    Ok(flash)
 }
 
 /// What the device answered when it was asked for its partition table.
@@ -550,6 +568,20 @@ impl Table {
         }
     }
 
+    /// Whether the table is a DFU board's, whose partitions are separate regions
+    /// rather than ranges of one device.
+    fn is_regions(&self) -> bool {
+        matches!(self, Table::Read(table) if table.format == TableFormat::DfuAltInfo)
+    }
+
+    /// The copy the table was recovered from, where its primary is damaged.
+    fn recovery(&self) -> Option<TableRecovery> {
+        match self {
+            Table::Read(table) => table.recovery.clone(),
+            Table::Absent | Table::Damaged { .. } => None,
+        }
+    }
+
     /// What the table says about the `sectors` sectors starting at `lba`.
     fn touches(&self, lba: u64, sectors: u64) -> Touches {
         match self {
@@ -580,14 +612,31 @@ async fn read_table<T: Transport>(agent: &mut FlashAgent<T>, flash: &FlashInfo) 
     }
 }
 
+/// One past the last sector a plan's reads can reach.
+///
+/// It is the end of the flash, or the backend's address ceiling where that is
+/// lower. A DFU board has no end of the flash in its LBA space. Each region sits in
+/// a slice of its own, far past the sum of their sizes, so only the ceiling bounds
+/// a read there. The region's own length bounds it first.
+fn readable_end<T: Transport>(
+    agent: &FlashAgent<T>,
+    flash: &FlashInfo,
+    ceiling: AddressCeiling,
+) -> u64 {
+    if !agent.caps().can_address_raw_lba {
+        return ceiling.past_last;
+    }
+    (flash.size_bytes / u64::from(flash.sector_size.max(1))).min(ceiling.past_last)
+}
+
 /// Read the start of every partition a planned write lands in, and record what
 /// each holds.
 ///
 /// Each read starts at the partition's first sector and runs for at most
-/// [`contents::PROBE_LEN`] bytes. It stops short at the partition's end, the
-/// flash's end, and the backend's address ceiling. A partition that starts past
-/// the last two is left unread. Only read commands are sent, so this is on the dry
-/// run's path too. A read that fails ends the plan, as a failure in [`survey`] does.
+/// [`contents::PROBE_LEN`] bytes. It stops short at the partition's end and at
+/// [`readable_end`]. A partition that starts past the last is left unread. Only
+/// read commands are sent, so this is on the dry run's path too. A read that fails
+/// ends the plan, as a failure in [`survey`] does.
 ///
 /// A DFU region is read from its start, which is the one place a DFU read can
 /// begin.
@@ -602,7 +651,7 @@ async fn read_holdings<T: Transport>(
     };
     // `plan` refused a zero sector size before any caller reaches this.
     let sector_size = u64::from(flash.sector_size);
-    let readable = (flash.size_bytes / sector_size).min(ceiling.past_last);
+    let readable = readable_end(agent, flash, ceiling);
     let probe_sectors = (contents::PROBE_LEN as u64).div_ceil(sector_size);
     for overlap in overlaps.iter_mut() {
         let sectors = probe_sectors
@@ -638,6 +687,11 @@ async fn read_fit<T: Transport>(
     if plan.flash.sector_size != 512 || !(plan.lba <= at && at < end) {
         return Ok(None);
     }
+    // A DFU region is read from its start alone, so no sector inside one can be
+    // looked at by itself.
+    if !agent.caps().can_address_raw_lba {
+        return Ok(None);
+    }
     let Touches::Partitions(overlaps) = &plan.touches else {
         return Ok(None);
     };
@@ -653,9 +707,11 @@ async fn read_fit<T: Transport>(
     }) else {
         return Ok(None);
     };
-    let readable = (plan.flash.size_bytes / 512).min(ceiling.past_last);
+    let readable = readable_end(agent, &plan.flash, ceiling);
+    // `holder` was found by the same saturating sum, so the difference cannot wrap.
+    // A table's own numbers can reach the end of the sector address.
     let sectors = (contents::PROBE_LEN as u64 / 512)
-        .min(holder.first_lba + holder.total - at)
+        .min(holder.first_lba.saturating_add(holder.total) - at)
         .min(readable.saturating_sub(at));
     if sectors == 0 {
         return Ok(None);
@@ -665,41 +721,55 @@ async fn read_fit<T: Transport>(
     Ok(fit::read(&head).map(|fit| FitInRange { lba: at, fit }))
 }
 
-/// Read what a planned write lands on where it begins outside every partition.
+/// Work out which stretches of a planned write lie outside every partition, and
+/// read what the write begins on where it begins in one.
 ///
-/// It reads from the write's first sector to the next partition, for at most
-/// [`contents::PROBE_LEN`] bytes, and stops short at the flash's end and the
-/// backend's address ceiling, as [`read_holdings`] does. It returns the stretch
-/// when [`contents::identify`] names a format there, and `None` otherwise.
+/// Every such stretch is returned, so a write that runs out of a partition into a
+/// gap says so. Only a stretch the write begins in is read. It is read from the
+/// write's first sector to the next partition, for at most [`contents::PROBE_LEN`]
+/// bytes, and stops short at [`readable_end`], as [`read_holdings`] does. That is
+/// where a bootloader sits, ahead of the first partition.
 ///
-/// A device with no table, or a damaged one, gets no reading, because only a table
-/// says where the partitions begin. Neither does a DFU board, whose regions are its
-/// whole address space.
+/// A device with no table, or a damaged one, has no stretch to report, because only
+/// a table says where the partitions begin. Neither does a DFU board, whose regions
+/// are its whole address space.
 async fn read_unpartitioned<T: Transport>(
     agent: &mut FlashAgent<T>,
     plan: &WritePlan,
     table: &Table,
     ceiling: AddressCeiling,
-) -> Result<Option<Unpartitioned>> {
-    let Table::Read(table) = table else {
-        return Ok(None);
+) -> Result<Vec<Unpartitioned>> {
+    let Table::Read(read) = table else {
+        return Ok(Vec::new());
     };
-    if table.format == TableFormat::DfuAltInfo {
-        return Ok(None);
+    if table.is_regions() {
+        return Ok(Vec::new());
     }
-    let Some(next_partition) = table.unpartitioned_from(plan.lba) else {
-        return Ok(None);
+    let mut stretches: Vec<Unpartitioned> = read
+        .outside(plan.lba, plan.sectors)
+        .into_iter()
+        .map(|(first_lba, sectors)| Unpartitioned {
+            first_lba,
+            sectors,
+            holds: None,
+        })
+        .collect();
+    let Some(next_partition) = read.unpartitioned_from(plan.lba) else {
+        return Ok(stretches);
+    };
+    let Some(leading) = stretches.first_mut() else {
+        return Ok(stretches);
     };
 
     // `plan` refused a zero sector size before any caller reaches this.
     let sector_size = u64::from(plan.flash.sector_size);
-    let readable = (plan.flash.size_bytes / sector_size).min(ceiling.past_last);
+    let readable = readable_end(agent, &plan.flash, ceiling);
     let probe_sectors = (contents::PROBE_LEN as u64).div_ceil(sector_size);
     let sectors = probe_sectors
         .min(next_partition.saturating_sub(plan.lba))
         .min(readable.saturating_sub(plan.lba));
     if sectors == 0 {
-        return Ok(None);
+        return Ok(stretches);
     }
     let mut head = vec![0u8; (sectors * sector_size) as usize];
     agent.read(plan.lba, &mut head).await?;
@@ -708,19 +778,20 @@ async fn read_unpartitioned<T: Transport>(
     // bootloader that begins at a sector the write reaches: a write from sector 0 of
     // an Allwinner card begins on its MBR, and its boot0 is at sector 16, in bytes
     // already read.
-    let end = plan.lba.saturating_add(plan.sectors).min(next_partition);
-    let found = match contents::identify(&head) {
-        Contents::Format(holds) => Some((plan.lba, holds)),
-        _ => (1..sectors.min(end - plan.lba)).find_map(|index| {
+    leading.holds = match contents::identify(&head) {
+        Contents::Format(format) => Some(Held {
+            lba: plan.lba,
+            format,
+        }),
+        _ => (1..sectors.min(leading.sectors)).find_map(|index| {
             let at = (index * sector_size) as usize;
-            contents::boot_stage(&head[at..]).map(|holds| (plan.lba + index, holds))
+            contents::boot_stage(&head[at..]).map(|format| Held {
+                lba: plan.lba + index,
+                format,
+            })
         }),
     };
-    Ok(found.map(|(first_lba, holds)| Unpartitioned {
-        first_lba,
-        sectors: end - first_lba,
-        holds,
-    }))
+    Ok(stretches)
 }
 
 /// What the device's partition table says about the range a write covers.
@@ -790,10 +861,11 @@ pub struct Segment {
     pub bytes: Vec<u8>,
     /// Which of the device's partitions this range lands in, for the plan to show.
     ///
-    /// It is the same [`Touches`] a plain write's plan carries. A table write lands
-    /// in the metadata region outside every partition, so this is usually
-    /// [`Touches::Partitions`] with an empty list. The plan states that explicitly,
-    /// so a person does not have to infer it.
+    /// It is the same [`Touches`] a plain write's plan carries, and it comes from the
+    /// table the device has before the write. A repair restores that table, so it
+    /// lands outside every partition, which is [`Touches::Partitions`] with an empty
+    /// list. An authored table replaces it. A partition of the old table that runs to
+    /// the last sector then loses its tail to a backup GPT, and this names it.
     pub touches: Touches,
 }
 
@@ -866,14 +938,27 @@ pub struct WritePlan {
     /// more than one way and the person chose one, or `None`.
     /// [`FlashAgent::route`] gives it.
     pub route: Option<String>,
-    /// What the write's first sectors hold, where the write begins outside every
-    /// partition and they hold a format pyrographer recognizes, or `None`.
+    /// The agent the plan was made over. A write through any other is refused, as
+    /// [`AgentId`] describes.
+    pub agent: AgentId,
+    /// The stretches of the write that lie outside every partition, in their order
+    /// on the flash.
     ///
     /// [`Touches`] names the partitions a write lands in, and a bootloader lies in
     /// none of them. On an Allwinner card, boot0 sits at sector 16, ahead of
-    /// partition 1. A write there lands outside every partition, and this field
-    /// names the boot0 it destroys. [`plan_write`] describes the reading.
-    pub unpartitioned: Option<Unpartitioned>,
+    /// partition 1. A write there lands outside every partition, and the first
+    /// stretch names the boot0 it destroys. A write that runs out of a partition
+    /// into a gap has a stretch after it. [`plan_write`] describes the reading.
+    pub unpartitioned: Vec<Unpartitioned>,
+    /// Which copy of the partition table the plan was read from, where the primary
+    /// is damaged, or `None`.
+    ///
+    /// [`touches`](Self::touches), and the range of a write aimed by name, come from
+    /// the device's table. A table recovered from its backup can be older than the
+    /// damaged primary, because a tool can have rewritten only the primary. The
+    /// partitions it names can then be somewhere else. A front-end shows
+    /// [`TableRecovery::describe`] where a person confirms the write.
+    pub recovery: Option<TableRecovery>,
     /// The FIT the write covers at [`ROCKCHIP_UBOOT_SECTOR`], inside a partition
     /// that begins with a Rockchip ID block, or `None`.
     ///
@@ -986,16 +1071,27 @@ impl Misplaced {
     }
 }
 
-/// The stretch of a planned write that lies outside every partition, from the
-/// write's first sector, and the format its first sectors hold.
+/// A stretch of a planned write that lies outside every partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unpartitioned {
-    /// The stretch's first sector, which is the write's.
+    /// The stretch's first sector.
     pub first_lba: u64,
-    /// How many of the write's sectors lie before the next partition.
+    /// How many of the write's sectors lie in the stretch.
     pub sectors: u64,
-    /// The format the stretch's first sectors hold.
-    pub holds: Format,
+    /// The format the stretch holds, or `None` where nothing was recognized there.
+    ///
+    /// Only the stretch a write begins in is read, so it is `None` for every other.
+    pub holds: Option<Held>,
+}
+
+/// A format found in an [`Unpartitioned`] stretch, and the sector it begins at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    /// The sector the format begins at. It can be past the stretch's first: an
+    /// Allwinner boot0 sits at sector 16, after the card's MBR.
+    pub lba: u64,
+    /// The format.
+    pub format: Format,
 }
 
 impl Unpartitioned {
@@ -1004,16 +1100,29 @@ impl Unpartitioned {
     /// For example, `sectors 16-1023 lie outside every partition, and hold an
     /// Allwinner boot0 (eGON.BT0, checksum intact)`.
     pub fn describe(&self) -> String {
-        let what = self.holds.describe();
-        match self.sectors {
-            1 => format!(
-                "sector {} lies outside every partition, and holds {what}",
-                self.first_lba
+        let (place, hold) = match self.sectors {
+            1 => (
+                format!("sector {} lies outside every partition", self.first_lba),
+                "holds",
             ),
-            sectors => format!(
-                "sectors {}-{} lie outside every partition, and hold {what}",
-                self.first_lba,
-                self.first_lba.saturating_add(sectors - 1)
+            sectors => (
+                format!(
+                    "sectors {}-{} lie outside every partition",
+                    self.first_lba,
+                    self.first_lba.saturating_add(sectors.saturating_sub(1))
+                ),
+                "hold",
+            ),
+        };
+        match &self.holds {
+            None => place,
+            Some(held) if held.lba == self.first_lba => {
+                format!("{place}, and {hold} {}", held.format.describe())
+            }
+            Some(held) => format!(
+                "{place}, and {hold} {} from sector {}",
+                held.format.describe(),
+                held.lba
             ),
         }
     }
@@ -1276,6 +1385,7 @@ pub async fn plan_write<T: Transport>(
     planned.medium = medium;
     planned.pad_byte = agent.pad_byte();
     planned.route = agent.route();
+    planned.agent = agent.id();
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
     planned.unpartitioned = read_unpartitioned(agent, &planned, &table, ceiling).await?;
     planned.fit = read_fit(agent, &planned, ceiling).await?;
@@ -1318,6 +1428,7 @@ pub async fn plan_write_partition<T: Transport>(
     planned.medium = medium;
     planned.pad_byte = agent.pad_byte();
     planned.route = agent.route();
+    planned.agent = agent.id();
     read_holdings(agent, &mut planned.touches, &planned.flash, ceiling).await?;
     // A partition's first sector lies inside it, so this reads nothing. It is asked
     // all the same, so both ways of aiming a write build the same plan.
@@ -1342,7 +1453,7 @@ pub async fn plan_write_partition<T: Transport>(
 async fn survey<T: Transport>(
     agent: &mut FlashAgent<T>,
 ) -> Result<(FlashInfo, Vec<u8>, MediumAnswer, Table)> {
-    let flash = agent.info().await?;
+    let flash = geometry(agent).await?;
     let chip_version = agent.chip_version().await?;
     let medium = ask_medium(agent).await?;
     let table = read_table(agent, &flash).await?;
@@ -1435,7 +1546,10 @@ fn plan(
         )));
     }
 
-    if end > flash_sectors {
+    // A DFU board's regions share no geometry. Each has a slice of the LBA space,
+    // and the sum of their sizes bounds none of them, so a range there is bounded by
+    // the region it was aimed at. `must_hold` made that check before this.
+    if !table.is_regions() && end > flash_sectors {
         return Err(Error::InvalidRequest(format!(
             "a write of {sectors} sectors from LBA {lba} ends at sector {end}, past the \
              {flash_sectors} sectors the device reports"
@@ -1453,6 +1567,9 @@ fn plan(
         // Set by the caller, which holds the agent. Zero is every backend's but one.
         pad_byte: 0,
         route: None,
+        // Set by the caller too. A run of a larger plan has none of its own, and one
+        // left here by mistake matches no agent.
+        agent: AgentId::next(),
         sectors,
         flash,
         chip_version,
@@ -1463,7 +1580,8 @@ fn plan(
         // this function too, and its plan carries the medium once, not per run.
         medium: MediumAnswer::NotAsked,
         // Read by the caller once the plan has a range, as the holdings are.
-        unpartitioned: None,
+        unpartitioned: Vec::new(),
+        recovery: table.recovery(),
         fit: None,
         // Noted by a front-end, which holds the image's first bytes.
         misplaced: None,
@@ -1926,7 +2044,8 @@ fn table_without_raw_lba<T: Transport>(agent: &FlashAgent<T>) -> Result<()> {
 /// The USB descriptors cannot answer this question. A product ID names a family,
 /// the family list is not exhaustive, and the bcdUSB flag can misreport the mode.
 ///
-/// Once the loader matches, it asks two more things. Whether the loader still
+/// It asks first whether the plan was made over this agent, as [`AgentId`]
+/// describes. Once the loader matches, it asks two more things. Whether the loader still
 /// addresses the medium the plan was made against, which [`Error::MediumChanged`]
 /// answers. And whether the range reaches the sector where that SoC's rockusb
 /// reads stop being served, which [`Soc::read_limit`] gives and
@@ -1937,7 +2056,8 @@ fn table_without_raw_lba<T: Transport>(agent: &FlashAgent<T>) -> Result<()> {
 /// refusal a front-end shows a person and the refusal the write makes therefore
 /// cannot differ. `None` means the write would go ahead.
 pub fn plan_refusal<T: Transport>(agent: &FlashAgent<T>, plan: &WritePlan) -> Option<Error> {
-    loader_refusal(agent, plan.soc, &plan.chip_version)
+    other_agent_refusal(agent, plan.agent)
+        .or_else(|| loader_refusal(agent, plan.soc, &plan.chip_version))
         .or_else(|| medium_refusal(agent, &plan.medium))
         .or_else(|| {
             read_limit_refusal(
@@ -1948,6 +2068,22 @@ pub fn plan_refusal<T: Transport>(agent: &FlashAgent<T>, plan: &WritePlan) -> Op
                 false,
             )
         })
+}
+
+/// Why this agent is not the one a plan was made over, or `None`.
+///
+/// A plan is a set of answers: the geometry, the table, the loader's own account of
+/// itself. They are the answers of the device that was asked. Another device can give
+/// the same ones, so nothing in the plan's answers catches a plan made over one board
+/// and handed to another of the same kind.
+fn other_agent_refusal<T: Transport>(agent: &FlashAgent<T>, planned: AgentId) -> Option<Error> {
+    (agent.id() != planned).then(|| {
+        Error::InvalidRequest(
+            "this plan was made over another connection to a device, so what it describes is not \
+             known to be what this device holds. Plan the write again over this one"
+                .to_string(),
+        )
+    })
 }
 
 /// Why the loader's medium no longer matches the one a plan was made against, or
@@ -1977,8 +2113,8 @@ fn medium_refusal<T: Transport>(agent: &FlashAgent<T>, planned: &MediumAnswer) -
 /// Why a range reaches the sector where the answering loader's reads stop being
 /// served, or `None`.
 ///
-/// `chip_version` is the loader's own answer to which SoC it runs on. Where it
-/// matches a pinned SoC with a [`read_limit`](Soc::read_limit), and the range
+/// `chip_version` is the loader's own answer to which SoC it runs on. Where its
+/// digits name a pinned SoC with a [`read_limit`](Soc::read_limit), and the range
 /// from `lba` reaches that sector, the answer is [`Error::ReadLimit`]. Every
 /// rockusb loader measured on an RK3576 answers a read at or past sector 65536
 /// with constant fill and a success status. A write there lands, and the
@@ -1987,7 +2123,10 @@ fn medium_refusal<T: Transport>(agent: &FlashAgent<T>, planned: &MediumAnswer) -
 /// the two the range is.
 ///
 /// It is keyed on the loader's answer rather than on a SoC a person named,
-/// because the limit belongs to the loader serving the reads. A block device and
+/// because the limit belongs to the loader serving the reads. The digits alone are
+/// compared, where the wrong-loader gate compares every pinned byte. A clone's
+/// source is not gated, and a loader build whose other bytes differ still runs on
+/// the SoC its digits name. A block device and
 /// a DFU board answer with bytes no Rockchip entry matches, so it asks nothing of
 /// them.
 fn read_limit_refusal(
@@ -1997,7 +2136,7 @@ fn read_limit_refusal(
     sectors: u64,
     read: bool,
 ) -> Option<Error> {
-    let soc = crate::soc::by_reply(chip_version)?;
+    let soc = crate::soc::by_digits(chip_version)?;
     let limit = soc.read_limit()?;
     let end = lba.saturating_add(sectors);
     (sectors > 0 && end > limit).then(|| Error::ReadLimit {
@@ -2023,31 +2162,34 @@ fn loader_refusal<T: Transport>(
     soc: Option<Soc>,
     chip_version: &[u8],
 ) -> Option<Error> {
-    // A block device has no loader to be wrong. Comparing its (empty) chip
-    // version against a pinned SoC would refuse every block write for a reason
-    // that does not apply, and naming a SoC for a disk is a category error rather
-    // than a safety measure. What this gate does ask on that backend is whether
-    // the agent in hand can write at all -- an agent opened for reading answers
-    // that here rather than at the first `write_at`, so a front-end can gray the
-    // button and the plan can be refused before anything is confirmed.
-    if let FlashAgent::Block(block) = agent {
-        return block.write_refusal().map(Error::InvalidRequest);
+    // The backend's own answer first, whatever SoC was named: an agent opened for
+    // reading, a DFU device that cannot be read back, a board whose SoC nobody
+    // named. The write path refuses on the same answer, so it is asked here before
+    // anybody is asked to confirm.
+    if let Some(why) = write_refusal(agent, soc) {
+        return Some(Error::InvalidRequest(why));
     }
-    // A U-Boot prompt runs the board's own loader, which is not the one at risk of
-    // being wrong. Its medium is gated on itself, as the write's re-check of the
-    // vendor's tables does.
-    if let FlashAgent::UBoot(uboot) = agent {
-        return uboot.write_refusal().map(Error::InvalidRequest);
-    }
-    match soc {
-        None => write_refusal(agent, None).map(Error::InvalidRequest),
-        Some(soc) if soc.matches(chip_version) => None,
-        Some(soc) => Some(Error::LoaderMismatch {
-            named: soc.name(),
-            expected: soc.pinned().to_vec(),
-            length: soc.reply_length(),
-            answered: chip_version.to_vec(),
-        }),
+    match agent {
+        // A block device has no loader to be wrong. Comparing its (empty) chip
+        // version against a pinned SoC would refuse every block write for a reason
+        // that does not apply, and naming a SoC for a disk is a category error rather
+        // than a safety measure. A U-Boot prompt runs the board's own loader, and its
+        // medium is gated on itself, as the write's re-check of the vendor's tables
+        // does.
+        FlashAgent::Block(_) | FlashAgent::UBoot(_) => None,
+        FlashAgent::Rockusb(_) | FlashAgent::Dfu(_) => match soc {
+            Some(soc) if soc.matches(chip_version) => None,
+            Some(soc) => Some(Error::LoaderMismatch {
+                named: soc.name(),
+                expected: soc.pinned().to_vec(),
+                length: soc.reply_length(),
+                answered: chip_version.to_vec(),
+            }),
+            // `write_refusal` refuses this for both, in words that say what to name.
+            None => Some(Error::InvalidRequest(
+                "a write to a board requires its SoC to be named".to_string(),
+            )),
+        },
     }
 }
 
@@ -2063,18 +2205,15 @@ fn plan_match<T: Transport>(agent: &FlashAgent<T>, plan: &WritePlan) -> Result<(
 /// Ask the loader about to be written through for its SoC again, and gate on that
 /// answer rather than the one the plan recorded.
 ///
-/// [`plan_refusal`] and [`loader_match`] compare [`WritePlan::chip_version`], the
-/// reply [`survey`] read when the plan was made. That binds the gate to the loader
-/// that *planned*. The loader that *writes* is the same one only if the caller
-/// passes the same agent. A call such as
-/// `flash(&mut other_agent, plan_from_this_agent.confirm(), ..)` would pass on the
-/// planning agent's answer and then write through a different one.
+/// [`plan_refusal`] compares [`WritePlan::chip_version`], the reply [`survey`] read
+/// when the plan was made, and checks that this is the agent that read it. That is
+/// an answer from before a person confirmed, and a person can take as long as they
+/// like.
 ///
-/// Before the first window, the write therefore re-issues `chip_version` on the
-/// executing agent. It runs the same byte-exact comparison against the SoC the plan
-/// named. This costs one read command, and proves that the loader that answers is
-/// the loader that will write. It also covers the time between plan and write, in
-/// which a board can re-enumerate or a loader can be swapped.
+/// Before the first window, the write therefore re-issues `chip_version`. It runs
+/// the same byte-exact comparison against the SoC the plan named. This costs one
+/// read command, and proves that the loader that answers now is the one the plan
+/// was made through.
 ///
 /// On a U-Boot prompt, the answer is the medium's identity, read again from the
 /// vendor's tables. It must be the one the plan recorded, or the write is refused.
@@ -2755,6 +2894,10 @@ pub struct ClonePlan {
     ///
     /// No command a clone sends to the source changes it.
     pub source: FlashInfo,
+    /// The agent the source was read over. The destination's is
+    /// [`WritePlan::agent`]. A clone handed its two ends the other way round is
+    /// refused on either.
+    pub source_agent: AgentId,
     /// Which medium is read, in the source loader's words.
     ///
     /// A clone copies whichever medium the source's loader is addressing. A SPI NOR
@@ -2841,13 +2984,14 @@ pub async fn plan_clone<S: Transport, D: Transport>(
         )));
     }
 
-    let source = src.info().await?;
+    let source = geometry(src).await?;
     let source_chip_version = src.chip_version().await?;
     let source_medium = ask_medium(src).await?;
     let destination = plan_write(dst, 0, source.size_bytes, soc).await?;
 
     Ok(ClonePlan {
         source,
+        source_agent: src.id(),
         source_medium,
         source_chip_version,
         destination,
@@ -2919,11 +3063,13 @@ pub async fn clone<S: Transport, D: Transport>(
     let plan = confirmed.plan();
 
     // The destination's loader, because the destination is what gets written.
-    // Nothing gates the source: reading a board cannot hurt it. Checked twice --
-    // against the plan's recorded answer, then against the destination loader in
-    // hand -- so a plan made against one board and confirmed through another (a
-    // swapped `src`/`dst`, say) cannot pass on the wrong loader's answer.
+    // Nothing gates the source's loader: reading a board cannot hurt it. Both ends
+    // are held to the agents the plan was made over, so the two boards passed
+    // the other way round are refused even where they are alike in every answer.
     if let Some(refusal) = clone_refusal(dst, plan) {
+        return Err(refusal);
+    }
+    if let Some(refusal) = other_agent_refusal(src, plan.source_agent) {
         return Err(refusal);
     }
     // The source's medium, which no front-end can reach between the plan and the
@@ -2957,14 +3103,17 @@ pub async fn clone<S: Transport, D: Transport>(
 ///
 /// The plan is a [`SegmentedPlan`], the type a parameter repair and an authoring
 /// also produce. Every table write is therefore gated, confirmed and executed
-/// through one path, [`write_table`]. A GPT repair is a single segment: the one
-/// rebuilt copy, with its [`what`](Segment::what) naming which copy it is.
+/// through one path, [`write_table`]. A GPT repair has a segment for the rebuilt
+/// copy, with its [`what`](Segment::what) naming which copy it is. Where the primary
+/// names another sector as the backup's, a segment for the primary's header sector
+/// follows. An image written to a larger card leaves such a primary.
 ///
 /// It refuses the states it cannot act on, each with its own reason:
 ///
 /// - The device has no device-wide LBA space, so it has no fixed sectors for a
 ///   table, as [`raw_lba_refusal`] describes. Nothing is asked of it.
-/// - Both copies pass validation and agree, so there is nothing to repair.
+/// - Both copies pass validation and agree, and the primary names the last sector
+///   as the backup's, so there is nothing to repair.
 /// - The device has no GPT, so there is no table to repair. Writing a fresh one
 ///   from a layout is authoring.
 /// - The primary is damaged and the backup is gone too, so the device holds no copy
@@ -2984,11 +3133,11 @@ pub async fn plan_repair_table<T: Transport>(
     table_without_raw_lba(agent)?;
     let ceiling = agent.address_ceiling();
     let read_back = agent.read_back();
-    let flash = agent.info().await?;
+    let flash = geometry(agent).await?;
     let chip_version = agent.chip_version().await?;
     let medium = ask_medium(agent).await?;
 
-    let mut source =
+    let source =
         match partition::read_gpt_repair_source(agent, &flash).await? {
             GptRepair::Repairable(source) => source,
             GptRepair::Healthy => return Err(Error::InvalidRequest(
@@ -3014,20 +3163,6 @@ pub async fn plan_repair_table<T: Transport>(
             }
         };
 
-    // Which copy is being rewritten (the segment's own name), and which is the
-    // source (the action's). The source phrase for a primary repair keeps "backup
-    // GPT" so a caller reading the plan sees the same words the read path used.
-    let (rewriting, source_desc) = match source.direction {
-        GptRepairDirection::PrimaryFromBackup => (
-            "the primary GPT (sector 1 onward)",
-            "the backup GPT in the device's last sector",
-        ),
-        GptRepairDirection::BackupFromPrimary => (
-            "the backup GPT in the device's last sector",
-            "the primary GPT at sector 1",
-        ),
-    };
-
     // The write lands in the GPT metadata region, outside every partition, so this
     // table -- the intact copy's -- is what says the write touches no partition,
     // honestly, rather than a `NoTable` that would deny the very table the repair
@@ -3037,29 +3172,50 @@ pub async fn plan_repair_table<T: Transport>(
         partitions: source.partitions.clone(),
         recovery: None,
     });
-    // A rebuilt primary rewrites the sectors after sector 1, where a bootloader
-    // can sit. A rebuilt backup lies at the end of the disk, where none does.
-    if source.direction == GptRepairDirection::PrimaryFromBackup {
-        refuse_overwritten_boot_stage(agent, &source.rebuilt, GptWrite::Repair, &flash, ceiling)
-            .await?;
+    let points_primary = source
+        .runs
+        .iter()
+        .any(|(part, _)| *part == GptRepairPart::PrimaryHeader);
+    let mut segments = Vec::new();
+    let mut boot_fixup = None;
+    for (part, mut run) in source.runs {
+        // A rebuilt primary rewrites the sectors after sector 1, where a bootloader
+        // can sit. A rebuilt backup lies at the end of the disk, where none does, and
+        // the header sector alone is one that held an intact GPT header.
+        if part == GptRepairPart::Primary {
+            refuse_overwritten_boot_stage(agent, &run, GptWrite::Repair, &flash, ceiling).await?;
+        }
+        // A primary's header sector is rewritten past the header too. A rebuilt backup
+        // lies at the end of the disk, and the helper reads nothing for it.
+        let kept = keep_boot_fixup(agent, &mut run, flash.sector_size as usize).await?;
+        boot_fixup = boot_fixup.or(kept);
+        let what = match part {
+            GptRepairPart::Primary => "the primary GPT (sector 1 onward)",
+            GptRepairPart::Backup => "the backup GPT in the device's last sector",
+            GptRepairPart::PrimaryHeader => {
+                "the primary GPT's header at sector 1, to name the backup in the last sector"
+            }
+        };
+        segments.push(table_segment(
+            what.to_string(),
+            run.lba,
+            run.bytes,
+            &flash,
+            &table,
+            ceiling,
+        )?);
     }
-    // A rebuilt primary rewrites sector 1, past its header too. A rebuilt backup
-    // lies at the end of the disk, and the helper reads nothing for it.
-    let boot_fixup =
-        keep_boot_fixup(agent, &mut source.rebuilt, flash.sector_size as usize).await?;
-    let segment = table_segment(
-        rewriting.to_string(),
-        source.rebuilt.lba,
-        source.rebuilt.bytes,
-        &flash,
-        &table,
-        ceiling,
-    )?;
 
     Ok(SegmentedPlan {
         format: TableFormat::Gpt,
         action: TableAction::Repair {
-            source: source_desc.to_string(),
+            source: source.source,
+            leaves: if points_primary {
+                "The primary's partition entries are not touched. Only its header sector is \
+                 rewritten, so that it names the backup where the backup is."
+            } else {
+                INTACT_COPY_LEFT
+            },
         },
         partitions: source.partitions,
         flash,
@@ -3067,10 +3223,14 @@ pub async fn plan_repair_table<T: Transport>(
         chip_version,
         soc,
         read_back,
-        segments: vec![segment],
+        segments,
         boot_fixup,
+        agent: agent.id(),
     })
 }
+
+/// What a repair that writes only damaged copies leaves as it was.
+const INTACT_COPY_LEFT: &str = "The intact copy is not touched.";
 
 /// What a table write would do, in full, before any of it happens.
 ///
@@ -3137,6 +3297,8 @@ pub struct SegmentedPlan {
     /// run covers the fix-up. [`describe_boot_fixup`](Self::describe_boot_fixup)
     /// states it for a plan.
     pub boot_fixup: Option<splhdr::DiskFixup>,
+    /// The agent the plan was made over, as [`WritePlan::agent`] is.
+    pub agent: AgentId,
 }
 
 /// Whether a [`SegmentedPlan`] repairs a table or authors one, with the detail a
@@ -3150,6 +3312,12 @@ pub enum TableAction {
     Repair {
         /// The intact copy the damaged ones are rebuilt from.
         source: String,
+        /// What the repair leaves as it was, as a sentence for a plan.
+        ///
+        /// Mostly it is the whole of the intact copy. A GPT repair that points the
+        /// primary at a backup written somewhere else rewrites the primary's header
+        /// sector, and leaves its partition entries.
+        leaves: &'static str,
     },
     /// Lay down a fresh table from a supplied layout, on a device with no table or
     /// over the table it has.
@@ -3216,7 +3384,8 @@ pub fn segmented_refusal<T: Transport>(
     agent: &FlashAgent<T>,
     plan: &SegmentedPlan,
 ) -> Option<Error> {
-    loader_refusal(agent, plan.soc, &plan.chip_version)
+    other_agent_refusal(agent, plan.agent)
+        .or_else(|| loader_refusal(agent, plan.soc, &plan.chip_version))
         .or_else(|| medium_refusal(agent, &plan.medium))
         .or_else(|| {
             let sector_size = u64::from(plan.flash.sector_size.max(1));
@@ -3258,7 +3427,7 @@ pub async fn plan_repair_param<T: Transport>(
     table_without_raw_lba(agent)?;
     let ceiling = agent.address_ceiling();
     let read_back = agent.read_back();
-    let flash = agent.info().await?;
+    let flash = geometry(agent).await?;
     let chip_version = agent.chip_version().await?;
     let medium = ask_medium(agent).await?;
 
@@ -3316,6 +3485,7 @@ pub async fn plan_repair_param<T: Transport>(
                 "an intact Rockchip parameter copy (offsets counted from sector {:#x})",
                 source.base_lba
             ),
+            leaves: INTACT_COPY_LEFT,
         },
         partitions: source.partitions,
         flash,
@@ -3325,17 +3495,17 @@ pub async fn plan_repair_param<T: Transport>(
         read_back,
         segments,
         boot_fixup: None,
+        agent: agent.id(),
     })
 }
 
 /// Which medium a Rockchip parameter table is authored for.
 ///
 /// It decides both the base the table's offsets are counted from, and where its
-/// copies are written. It is the one fact about a parameter table that pyrographer
-/// cannot read from the device. `K_FW_READ_FLASH_INFO` reports geometry, not the
-/// kind of part. A legacy parameter's offsets count from sector `0x2000` on an
+/// copies are written. A legacy parameter's offsets count from sector `0x2000` on an
 /// eMMC, and from zero on raw NAND. Authoring writes a fresh table, so the person
-/// chooses the medium.
+/// chooses the medium. A loader is not certain to say which medium it addresses. Where
+/// it does, a choice that contradicts it is refused.
 ///
 /// StarFive recovery asks for NOR or eMMC for the same reason: the medium cannot be
 /// inferred.
@@ -3362,11 +3532,56 @@ impl ParamMedium {
         }
     }
 
+    /// Why the device is known not to be on this medium, or `None`.
+    ///
+    /// The loader names the medium it addresses, and a disk is never raw NAND. Where
+    /// that contradicts the choice, the copies and the offsets would both be wrong. A
+    /// NAND layout on an eMMC writes eight copies across the sectors that hold the ID
+    /// block and the loader. A medium that is neither, or a loader that did not say,
+    /// contradicts nothing.
+    fn contradicted_by<T: Transport>(
+        self,
+        agent: &FlashAgent<T>,
+        addressed: &MediumAnswer,
+    ) -> Option<String> {
+        use rockusb::StorageMedium as Medium;
+        let (managed, found) = match (agent, addressed) {
+            (FlashAgent::Block(_), _) => (true, "this device is a disk".to_string()),
+            (_, MediumAnswer::Answered(medium)) => {
+                let managed = match medium {
+                    Medium::Emmc | Medium::Sd0 | Medium::Sd1 => true,
+                    Medium::Nand | Medium::SpiNand | Medium::MtdBlkNand | Medium::MtdBlkSpiNand => {
+                        false
+                    }
+                    _ => return None,
+                };
+                (
+                    managed,
+                    format!("the loader is addressing {}", medium.name()),
+                )
+            }
+            _ => return None,
+        };
+        match (self, managed) {
+            (ParamMedium::Nand, true) => Some(format!(
+                "{found}, and the NAND form of a parameter table writes its copies from sector 0, \
+                 over the sectors that hold the ID block and the loader. Author the eMMC form"
+            )),
+            (ParamMedium::Emmc, false) => Some(format!(
+                "{found}, and the eMMC form of a parameter table keeps one copy at sector \
+                 {:#x}, where nothing on a NAND looks for it. Author the NAND form",
+                rkparam::EMMC_BASE_LBA
+            )),
+            _ => None,
+        }
+    }
+
     /// The base the offsets are counted from, and the sectors each copy is written
     /// to, on a part of `flash_sectors` sectors.
     ///
-    /// A copy that would lie past the end of a small part is dropped, not written
-    /// past the end.
+    /// A copy that would begin past the end of a small part is dropped, because
+    /// there was never room for it. One that begins inside the part and runs past its
+    /// end fails the plan, as any write past the end does.
     fn base_and_copies(self, flash_sectors: u64) -> (u64, Vec<u64>) {
         match self {
             ParamMedium::Emmc => {
@@ -3419,7 +3634,9 @@ pub enum ParamAuthorSource<'a> {
 ///
 /// For either source, the partitions are validated against the geometry first.
 /// Partitions that overlap or run off the end are refused before the write, rather
-/// than found by the device during it.
+/// than found by the device during it. So is a partition that covers a sector the
+/// medium keeps a copy of the block in, and a `medium` the loader's own answer
+/// contradicts.
 ///
 /// From a layout, the offsets are rendered against the medium's base
 /// ([`rkparam::render_mtdparts`]). A partition placed before that base cannot be
@@ -3439,9 +3656,13 @@ pub async fn plan_author_param<T: Transport>(
     table_without_raw_lba(agent)?;
     let ceiling = agent.address_ceiling();
     let read_back = agent.read_back();
-    let flash = agent.info().await?;
+    let flash = geometry(agent).await?;
     let chip_version = agent.chip_version().await?;
     let addressed = ask_medium(agent).await?;
+    if let Some(why) = medium.contradicted_by(agent, &addressed) {
+        return Err(Error::InvalidRequest(why));
+    }
+    let existing = read_table(agent, &flash).await?;
     let flash_sectors = flash.size_bytes / u64::from(flash.sector_size);
 
     let (base_lba, copy_lbas) = medium.base_and_copies(flash_sectors);
@@ -3510,11 +3731,26 @@ pub async fn plan_author_param<T: Transport>(
         }
     };
 
-    let table = Table::Read(PartitionTable {
+    // A copy belongs outside every partition of the table it describes. One inside a
+    // partition is destroyed by the next write to that partition.
+    let block_sectors = (block.len() as u64).div_ceil(u64::from(flash.sector_size));
+    let authored = PartitionTable {
         format: TableFormat::RockchipParam,
         partitions: partitions.clone(),
         recovery: None,
-    });
+    };
+    for &lba in &copy_lbas {
+        if let Some(over) = authored.overlaps(lba, block_sectors).first() {
+            return Err(Error::InvalidRequest(format!(
+                "partition '{}' covers sector {lba:#x}, where this medium keeps a copy of the \
+                 parameter. The next write to '{}' would destroy that copy. Move the partition \
+                 clear of sectors {lba:#x} to {:#x}",
+                over.name,
+                over.name,
+                lba + block_sectors - 1
+            )));
+        }
+    }
 
     let segments = copy_lbas
         .iter()
@@ -3524,7 +3760,7 @@ pub async fn plan_author_param<T: Transport>(
                 lba,
                 block.clone(),
                 &flash,
-                &table,
+                &existing,
                 ceiling,
             )
         })
@@ -3541,6 +3777,7 @@ pub async fn plan_author_param<T: Transport>(
         read_back,
         segments,
         boot_fixup: None,
+        agent: agent.id(),
     })
 }
 
@@ -3667,7 +3904,7 @@ pub async fn plan_author_gpt<T: Transport>(
     table_without_raw_lba(agent)?;
     let ceiling = agent.address_ceiling();
     let read_back = agent.read_back();
-    let flash = agent.info().await?;
+    let flash = geometry(agent).await?;
     let chip_version = agent.chip_version().await?;
     let medium = ask_medium(agent).await?;
     let sector_size = flash.sector_size as usize;
@@ -3675,15 +3912,12 @@ pub async fn plan_author_gpt<T: Transport>(
 
     let mut authored = author_gpt(layout, flash_sectors, sector_size)?;
 
-    // The partitions the authored table holds, in the layout's order -- what a person
-    // recognizes it by, and what each segment reports it lands beside (which, for the
-    // metadata a table write is, is no partition at all).
+    // The partitions the authored table holds, in the layout's order, which is what a
+    // person recognizes it by. What each segment lands on is the table the device has
+    // now: a card partitioned by an MBR to its last sector loses the tail of that
+    // partition to the backup.
     let partitions = layout.as_partitions();
-    let table = Table::Read(PartitionTable {
-        format: TableFormat::Gpt,
-        partitions: partitions.clone(),
-        recovery: None,
-    });
+    let existing = read_table(agent, &flash).await?;
 
     // The primary covers the sectors a BootROM reads a bootloader from, and a GPT
     // written over one destroys it, so a bootloader there refuses the plan.
@@ -3697,7 +3931,7 @@ pub async fn plan_author_gpt<T: Transport>(
         authored.primary.lba,
         authored.primary.bytes,
         &flash,
-        &table,
+        &existing,
         ceiling,
     )?;
     let backup = table_segment(
@@ -3705,7 +3939,7 @@ pub async fn plan_author_gpt<T: Transport>(
         authored.backup.lba,
         authored.backup.bytes,
         &flash,
-        &table,
+        &existing,
         ceiling,
     )?;
 
@@ -3724,6 +3958,7 @@ pub async fn plan_author_gpt<T: Transport>(
         // specification has a reader recover from.
         segments: vec![backup, primary],
         boot_fixup,
+        agent: agent.id(),
     })
 }
 
@@ -3967,6 +4202,8 @@ pub struct FirmwarePlan {
     pub soc: Option<Soc>,
     /// When the write is proved to have landed, in the backend's own words.
     pub read_back: ReadBack,
+    /// The agent the plan was made over, as [`WritePlan::agent`] is.
+    pub agent: AgentId,
 }
 
 /// What a [`FirmwarePlan`] writes.
@@ -4105,7 +4342,7 @@ pub async fn plan_firmware<T: Transport>(
     firmware_needs_512_byte_sectors(agent)?;
     let read_back = agent.read_back();
     let ceiling = agent.address_ceiling();
-    let flash = agent.info().await?;
+    let flash = geometry(agent).await?;
     let chip_version = agent.chip_version().await?;
     let medium = ask_medium(agent).await?;
     let capability = ask_capability(agent).await?;
@@ -4187,6 +4424,7 @@ pub async fn plan_firmware<T: Transport>(
         chip_version,
         soc,
         read_back,
+        agent: agent.id(),
     })
 }
 
@@ -4232,6 +4470,7 @@ pub async fn plan_write_id_block<T: Transport>(
         chip_version,
         soc,
         read_back,
+        agent: agent.id(),
     })
 }
 
@@ -4252,6 +4491,9 @@ pub async fn plan_write_id_block<T: Transport>(
 /// [`write_firmware`] enforces this answer through this function, so the refusal a
 /// person is shown and the refusal the write makes cannot differ.
 pub fn firmware_refusal<T: Transport>(agent: &FlashAgent<T>, plan: &FirmwarePlan) -> Option<Error> {
+    if let Some(refusal) = other_agent_refusal(agent, plan.agent) {
+        return Some(refusal);
+    }
     if let Some(refusal) = loader_refusal(agent, plan.soc, &plan.chip_version) {
         return Some(refusal);
     }
@@ -4355,7 +4597,7 @@ pub async fn write_firmware<T: Transport>(
                 let Some(reader) = reader.as_mut() else {
                     unreachable!("a plan that streams from the package was given one");
                 };
-                reader.skip_to(*offset).await?;
+                reader.skip_to(*offset, cancel).await?;
                 // Every mebibyte is held to the checksum the plan's read gave it
                 // before any of it reaches the board, so a file changed since the
                 // plan is refused rather than written.
@@ -5966,6 +6208,7 @@ mod tests {
                 touches: Touches::NoTable,
             }],
             boot_fixup: None,
+            agent: AgentId::unattached(),
         };
         let mut dfu = dfu_board(4, crate::testing::DFU_FULLY_CAPABLE, Vec::new());
 
@@ -6042,7 +6285,9 @@ mod tests {
             soc: None,
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         }
@@ -7188,36 +7433,234 @@ mod tests {
         assert!(why.contains("32-bit LBA"), "{why}");
     }
 
-    /// The DFU agent packs an alt-setting index into an LBA's high bits, so every
-    /// partition past the first is addressed above 2^40.
-    ///
-    /// Under rockusb's ceiling, none of them could be planned. Under DFU's own, they
-    /// can.
-    #[test]
-    fn a_dfu_alt_setting_past_the_first_is_planned() {
-        let table = Table::Absent;
-        let lba = crate::codec::dfu_alt::alt_base_lba(3);
-        let flash = FlashInfo {
-            size_bytes: u64::MAX / 2,
-            sector_size: 512,
-            chip_id: None,
+    /// A DFU board exposing `boot`, `rootfs` and a region it names without a length.
+    fn a_board_of_dfu_regions(steps: Vec<Step>) -> FlashAgent<ScriptedTransport> {
+        let region = |index, name: &str, blocks: Option<u64>| AltSetting {
+            index,
+            name: name.to_string(),
+            size: blocks.map(|blocks| blocks * u64::from(DFU_XFER)),
         };
+        FlashAgent::Dfu(crate::agent::DfuAgent::new(
+            ScriptedTransport::new(steps),
+            DFU_IFACE,
+            crate::testing::dfu_functional(DFU_XFER, 0x07),
+            vec![
+                region(0, "boot", Some(4)),
+                region(1, "rootfs", Some(2)),
+                region(2, "flash", None),
+            ],
+        ))
+    }
 
-        let planned = plan(
-            lba,
-            4096,
-            flash,
-            Vec::new(),
+    /// The DFU agent packs an alt-setting index into an LBA's high bits, so every
+    /// partition past the first is addressed above 2^40, far past the sum of the
+    /// regions' sizes. Each is bounded by its own region, and what it holds is read
+    /// from its own start.
+    #[test]
+    fn a_dfu_region_past_the_first_is_planned_and_bounded_by_its_own_length() {
+        let steps = vec![
+            crate::testing::dfu_set_interface(DFU_IFACE, 1),
+            crate::testing::dfu_ok(DFU_IFACE, dfu::State::DfuIdle),
+            crate::testing::dfu_in(
+                dfu::upload(DFU_IFACE, 0, DFU_XFER),
+                vec![0x5a; DFU_XFER as usize],
+            ),
+            crate::testing::dfu_in(
+                dfu::upload(DFU_IFACE, 1, DFU_XFER),
+                vec![0x5a; DFU_XFER as usize],
+            ),
+        ];
+        let mut agent = a_board_of_dfu_regions(steps);
+
+        let plan = pollster::block_on(plan_write_partition(
+            &mut agent,
+            "rootfs",
+            2 * u64::from(DFU_XFER),
             None,
-            &table,
-            ReadBack::AfterCommit,
-            AddressCeiling {
-                past_last: crate::codec::dfu_alt::PAST_LAST_LBA,
-                why: "no DFU alt-setting's slice of the packed address space reaches it",
-            },
-        )
-        .expect("alt-setting 3 is inside the packed address space");
-        assert_eq!(planned.lba, lba);
+        ))
+        .expect("the image fills the region");
+        assert_eq!(plan.lba, crate::codec::dfu_alt::alt_base_lba(1));
+        let Touches::Partitions(overlaps) = &plan.touches else {
+            panic!("the board names its regions: {:?}", plan.touches);
+        };
+        assert_eq!(overlaps.len(), 1);
+        assert!(overlaps[0].is_whole());
+        assert_eq!(
+            overlaps[0].holds,
+            Some(Contents::Uniform {
+                byte: 0x5a,
+                len: 2 * usize::from(DFU_XFER)
+            }),
+            "what the region holds is read"
+        );
+
+        // One byte more does not fit, though the board's regions hold it together.
+        let error = pollster::block_on(plan_write_partition(
+            &mut agent,
+            "rootfs",
+            2 * u64::from(DFU_XFER) + 1,
+            None,
+        ))
+        .expect_err("longer than the region");
+        assert!(
+            error.to_string().contains("overrun the end of 'rootfs'"),
+            "{error}"
+        );
+
+        let FlashAgent::Dfu(agent) = &agent else {
+            unreachable!("the test built a DFU agent")
+        };
+        agent.transport().assert_drained();
+    }
+
+    /// A region the board names without its length is refused for that, and not as a
+    /// partition of no sectors.
+    #[test]
+    fn a_dfu_region_of_unknown_length_is_refused_for_that() {
+        let mut agent = a_board_of_dfu_regions(Vec::new());
+        let error = pollster::block_on(plan_write_partition(&mut agent, "flash", 64, None))
+            .expect_err("nothing can say whether the image fits");
+        assert!(
+            error.to_string().contains("without saying how long it is"),
+            "{error}"
+        );
+    }
+
+    /// The gate asks the backend's own refusal whatever SoC was named. A DFU device
+    /// that cannot be read back is refused before a confirmation, with the words the
+    /// write would refuse in.
+    #[test]
+    fn a_dfu_device_that_cannot_be_read_back_is_refused_with_a_soc_named_too() {
+        let agent = dfu_board(4, 0x01, Vec::new()); // DNLOAD, and no UPLOAD
+        let mut plan = plan_at(0, 64);
+        plan.agent = agent.id();
+        plan.soc = Some(Soc::parse("rk3576").expect("pinned"));
+        let refused = plan_refusal(&agent, &plan).expect("nothing could be read back");
+        assert!(
+            refused.to_string().contains("cannot read back"),
+            "{refused}"
+        );
+    }
+
+    /// A plan is refused by every agent but the one it was made over, even one whose
+    /// board answers every question the same way.
+    #[test]
+    fn a_plan_is_refused_over_another_agent() {
+        let one = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(Vec::new())));
+        let mut other = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(Vec::new())));
+        let mut plan = plan_at(64, 512);
+        plan.agent = one.id();
+        plan.soc = Some(Soc::parse("rk3576").expect("pinned"));
+        assert!(plan_refusal(&one, &plan).is_none(), "the gate passes");
+        let refused = plan_refusal(&other, &plan).expect("another agent");
+        assert!(
+            refused.to_string().contains("another connection"),
+            "{refused}"
+        );
+
+        let image = vec![0x5a; 512];
+        let error = pollster::block_on(flash(
+            &mut other,
+            plan.confirm(),
+            &mut SyncReader::new(image.as_slice()),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("and nothing is sent");
+        assert!(error.to_string().contains("another connection"), "{error}");
+    }
+
+    /// A clone handed its two boards the wrong way round is refused, though both are
+    /// the same SoC and give the same answers.
+    #[test]
+    fn a_clone_with_its_ends_swapped_is_refused() {
+        let soc = Soc::parse("rk3588").expect("pinned");
+        let mut source = scripted_info(1);
+        source.extend(scripted_chip_version_of(3, &RK3588_CHIP_VERSION));
+        source.extend(scripted_storage_medium(4));
+        let mut destination = source.clone();
+        destination.extend(scripted_no_table(5));
+        let mut src = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(source)));
+        let mut dst = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(destination)));
+
+        let plan = pollster::block_on(plan_clone(&mut src, &mut dst, Some(soc))).expect("a plan");
+        assert!(clone_refusal(&dst, &plan).is_none());
+        let error = pollster::block_on(clone(
+            &mut dst,
+            &mut src,
+            plan.confirm(),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("the board to copy would be overwritten");
+        assert!(error.to_string().contains("another connection"), "{error}");
+        for agent in [&src, &dst] {
+            let FlashAgent::Rockusb(agent) = agent else {
+                unreachable!("the test built Rockusb agents")
+            };
+            agent.transport().assert_drained();
+        }
+    }
+
+    /// A clone's source whose digits are an RK3576's, and whose other bytes are not
+    /// the pinned ones, still stops serving reads at sector 65536.
+    #[test]
+    fn the_read_limit_follows_the_digits_of_the_reply() {
+        let mut other_tail = CHIP_VERSION;
+        other_tail[14] = 0xef;
+        assert!(read_limit_refusal(&other_tail, "a read", 65535, 2, true).is_some());
+        assert!(read_limit_refusal(&other_tail, "a read", 65535, 1, true).is_none());
+        assert!(read_limit_refusal(&RK3588_CHIP_VERSION, "a read", 65535, 2, true).is_none());
+        assert!(read_limit_refusal(&[], "a read", 65535, 2, true).is_none());
+    }
+
+    /// A write that runs out of a partition into a gap says so, and so does one that
+    /// runs across a gap into the next partition.
+    #[test]
+    fn a_write_that_runs_out_of_its_partition_into_a_gap_names_the_gap() {
+        let entries = vec![
+            gpt_entry(16384, 24575, "uboot"),
+            gpt_entry(32768, 40959, "boot"),
+        ];
+        let mut steps = scripted_plan_with_gpt(1, &entries);
+        let (reads, next) = scripted_holdings(7, 16384, &partition_head(b""));
+        steps.extend(reads);
+        steps.extend(scripted_holdings(next, 32768, &partition_head(b"")).0);
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+
+        let plan =
+            pollster::block_on(plan_write(&mut agent, 16384, 40_000 * 512, None)).expect("a plan");
+        let described: Vec<String> = plan
+            .unpartitioned
+            .iter()
+            .map(Unpartitioned::describe)
+            .collect();
+        assert_eq!(
+            described,
+            [
+                "sectors 24576-32767 lie outside every partition",
+                "sectors 40960-56383 lie outside every partition",
+            ]
+        );
+    }
+
+    /// A table whose last partition claims every sector there is does not overflow
+    /// the reading of a FIT inside it.
+    #[test]
+    fn a_partition_that_claims_every_sector_is_still_planned() {
+        let entries = vec![gpt_entry(64, u64::MAX, "loader")];
+        let mut steps = scripted_plan_with_gpt(1, &entries);
+        let (reads, next) = scripted_holdings(7, 64, &partition_head(b"RKNS"));
+        steps.extend(reads);
+        steps.extend(scripted_holdings(next, ROCKCHIP_UBOOT_SECTOR, &partition_head(b"")).0);
+        let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+        let plan =
+            pollster::block_on(plan_write(&mut agent, 64, 20_000 * 512, None)).expect("a plan");
+        assert_eq!(plan.fit, None);
+        let FlashAgent::Rockusb(agent) = &agent else {
+            unreachable!("the test built a Rockusb agent")
+        };
+        agent.transport().assert_drained();
     }
 
     /// A device with no table is planned for against its geometry alone.
@@ -7410,7 +7853,10 @@ mod tests {
         )));
 
         let plan = pollster::block_on(plan_clone(&mut src, &mut dst, None)).expect("a plan");
-        assert_eq!(plan.destination.unpartitioned, None);
+        assert_eq!(
+            plan.destination.unpartitioned[0].describe(),
+            "sectors 0-16383 lie outside every partition"
+        );
 
         let Touches::Partitions(overlaps) = &plan.destination.touches else {
             panic!("the destination has a table");
@@ -7441,12 +7887,19 @@ mod tests {
             pollster::block_on(plan_write(&mut agent, 64, 8000 * 512, None)).expect("a plan");
 
         assert_eq!(plan.touches, Touches::Partitions(Vec::new()));
-        let unpartitioned = plan.unpartitioned.as_ref().expect("an ID block is there");
-        assert_eq!(unpartitioned.first_lba, 64);
-        assert_eq!(unpartitioned.sectors, 8000);
-        assert_eq!(unpartitioned.holds, Format::RockchipIdBlock);
+        let [stretch] = plan.unpartitioned.as_slice() else {
+            panic!("one stretch: {:?}", plan.unpartitioned);
+        };
+        assert_eq!((stretch.first_lba, stretch.sectors), (64, 8000));
         assert_eq!(
-            unpartitioned.describe(),
+            stretch.holds,
+            Some(Held {
+                lba: 64,
+                format: Format::RockchipIdBlock
+            })
+        );
+        assert_eq!(
+            stretch.describe(),
             "sectors 64-8063 lie outside every partition, and hold a Rockchip ID block (RKNS)"
         );
 
@@ -7477,9 +7930,9 @@ mod tests {
         assert_eq!(overlaps.len(), 1);
         assert_eq!(overlaps[0].name, "uboot");
         assert_eq!(overlaps[0].covered, 64);
-        let unpartitioned = plan.unpartitioned.expect("an ID block is there");
+        assert_eq!(plan.unpartitioned.len(), 1, "{:?}", plan.unpartitioned);
         assert_eq!(
-            unpartitioned.sectors,
+            plan.unpartitioned[0].sectors,
             16384 - 64,
             "the stretch stops where uboot begins"
         );
@@ -7522,7 +7975,7 @@ mod tests {
 
         assert_eq!(plan.touches, Touches::Partitions(Vec::new()));
         assert_eq!(
-            plan.unpartitioned.expect("a boot0 is there").describe(),
+            plan.unpartitioned[0].describe(),
             "sectors 16-1023 lie outside every partition, and hold an Allwinner boot0 \
              (eGON.BT0, checksum intact)"
         );
@@ -8087,6 +8540,7 @@ mod tests {
 
         let mut below = plan_at(65536 - 2048, 1 << 20);
         below.soc = soc;
+        below.agent = agent.id();
         assert!(
             plan_refusal(&agent, &below).is_none(),
             "the last sector is 65535"
@@ -8094,6 +8548,7 @@ mod tests {
 
         let mut reaching = plan_at(65536 - 2048, (1 << 20) + 1);
         reaching.soc = soc;
+        reaching.agent = agent.id();
         let refused = plan_refusal(&agent, &reaching).expect("one sector past the limit");
         assert!(
             matches!(
@@ -8124,6 +8579,7 @@ mod tests {
     fn an_rk3588_write_past_sector_65536_is_not_refused() {
         let agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(Vec::new())));
         let mut plan = plan_at(1 << 20, 1 << 20);
+        plan.agent = agent.id();
         plan.chip_version = RK3588_CHIP_VERSION.to_vec();
         plan.soc = Some(Soc::parse("rk3588").expect("pinned"));
         assert!(plan_refusal(&agent, &plan).is_none());
@@ -8135,6 +8591,7 @@ mod tests {
     fn flash_refuses_an_rk3576_write_past_the_read_limit_with_nothing_sent() {
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(Vec::new())));
         let mut plan = plan_at(65536, 512);
+        plan.agent = agent.id();
         plan.soc = Some(Soc::parse("rk3576").expect("pinned"));
         let image = vec![0x5a; 512];
 
@@ -8167,7 +8624,8 @@ mod tests {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
         steps.extend(scripted_storage_medium(4));
-        let (scan, tag) = crate::testing::scripted_holdings(5, 0, &vec![0u8; contents::PROBE_LEN]);
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
+        let (scan, tag) = crate::testing::scripted_holdings(15, 0, &vec![0u8; contents::PROBE_LEN]);
         steps.extend(scan);
         steps.extend(scripted_read(tag, 0, vec![0u8; 1024]));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
@@ -8292,6 +8750,7 @@ mod tests {
             chip_version: CHIP_VERSION.to_vec(),
             soc: Some(Soc::parse("rk3576").expect("pinned")),
             read_back: ReadBack::PerWindow,
+            agent: agent.id(),
         };
         let refused = firmware_refusal(&agent, &plan).expect("the run starts at 65536");
         assert!(
@@ -8431,11 +8890,12 @@ mod tests {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
         steps.extend(scripted_storage_medium(4)); // the medium
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
         // confirm -> write_table: reverify the loader, then write and read back the
         // one eMMC copy.
-        steps.extend(scripted_chip_version(5));
-        steps.extend(scripted_write(6, rkparam::EMMC_BASE_LBA, sector(&block)));
-        steps.extend(scripted_read(7, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_chip_version(15));
+        steps.extend(scripted_write(16, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_read(17, rkparam::EMMC_BASE_LBA, sector(&block)));
 
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -8480,9 +8940,10 @@ mod tests {
 
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
-        steps.extend(scripted_storage_medium(4)); // the medium
-        steps.extend(scripted_chip_version(5)); // reverify
-        let mut tag = 6;
+        steps.extend(crate::testing::scripted_storage_medium_of(4, &[1, 0, 0, 0])); // raw NAND
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
+        steps.extend(scripted_chip_version(15)); // reverify
+        let mut tag = 16;
         for location in &rkparam::LOCATIONS[1..] {
             steps.extend(scripted_write(tag, location.lba, sector(&block)));
             steps.extend(scripted_read(tag + 1, location.lba, sector(&block)));
@@ -8535,9 +8996,10 @@ mod tests {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
         steps.extend(scripted_storage_medium(4)); // the medium
-        steps.extend(scripted_chip_version(5)); // reverify
-        steps.extend(scripted_write(6, rkparam::EMMC_BASE_LBA, sector(&block)));
-        steps.extend(scripted_read(7, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
+        steps.extend(scripted_chip_version(15)); // reverify
+        steps.extend(scripted_write(16, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_read(17, rkparam::EMMC_BASE_LBA, sector(&block)));
 
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -8634,7 +9096,8 @@ mod tests {
 
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
-        steps.extend(scripted_storage_medium(4)); // the medium
+        steps.extend(crate::testing::scripted_storage_medium_of(4, &[1, 0, 0, 0])); // raw NAND
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let plan = pollster::block_on(plan_author_param(
@@ -8732,9 +9195,10 @@ mod tests {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version_of(3, &RK3588_CHIP_VERSION));
         steps.extend(scripted_storage_medium(4)); // the medium
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
         // The sectors the primary covers, read for a bootloader before the table is
         // planned: blank, so nothing is there.
-        let (scan, tag) = crate::testing::scripted_holdings(5, 0, &vec![0u8; contents::PROBE_LEN]);
+        let (scan, tag) = crate::testing::scripted_holdings(15, 0, &vec![0u8; contents::PROBE_LEN]);
         steps.extend(scan);
         steps.extend(scripted_read(tag, 0, vec![0u8; 1024])); // the disk's front: no fix-up
         // Reverify on the confirmed write.
@@ -9090,6 +9554,167 @@ mod tests {
         disk
     }
 
+    /// A card partitioned by an MBR to its last sector loses the tail of that
+    /// partition to the backup GPT, and the plan names it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn authoring_a_gpt_names_the_old_partition_the_backup_lands_in() {
+        let mut disk = vec![0u8; (FIXUP_DISK_SECTORS * 512) as usize];
+        let rest = (FIXUP_DISK_SECTORS - 2048) as u32;
+        disk[..512].copy_from_slice(&crate::testing::mbr_sector(&[crate::testing::mbr_entry(
+            0, 0x83, 2048, rest,
+        )]));
+        let (path, mut agent) = a_block_agent_holding("author-over-mbr", &disk);
+        let layout =
+            Layout::parse_native("boot 2048 2048\n", FIXUP_DISK_SECTORS).expect("a layout");
+
+        let plan = pollster::block_on(plan_author_gpt(&mut agent, &layout, None)).expect("a plan");
+        let backup = &plan.segments[0];
+        assert!(backup.what.contains("backup"), "{}", backup.what);
+        let Touches::Partitions(overlaps) = &backup.touches else {
+            panic!("the card has a table: {:?}", backup.touches);
+        };
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!((overlaps[0].name.as_str(), overlaps[0].covered), ("1", 33));
+        assert_eq!(
+            plan.segments[1].touches,
+            Touches::Partitions(Vec::new()),
+            "the primary ends before the old partition"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A GPT disk image of `sectors` sectors, holding one 1 MiB partition, `boot`.
+    #[cfg(target_os = "linux")]
+    fn a_gpt_disk(sectors: u64) -> Vec<u8> {
+        let layout = Layout::parse_native("boot 2048 2048\n", sectors).expect("a layout");
+        let table = author_gpt(&layout, sectors, 512).expect("a table");
+        let mut disk = vec![0u8; (sectors * 512) as usize];
+        disk[..table.primary.bytes.len()].copy_from_slice(&table.primary.bytes);
+        let at = (table.backup.lba * 512) as usize;
+        disk[at..at + table.backup.bytes.len()].copy_from_slice(&table.backup.bytes);
+        disk
+    }
+
+    /// An image written to a larger card leaves its backup short of the card's end,
+    /// and a primary that names it there. The repair writes a backup at the end and
+    /// points the primary at it, in that order, and a second run finds nothing left
+    /// to do.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repair_on_a_larger_card_moves_the_backup_and_points_the_primary_at_it() {
+        let mut disk = a_gpt_disk(8192);
+        disk.resize((FIXUP_DISK_SECTORS * 2 * 512) as usize, 0);
+        let last = FIXUP_DISK_SECTORS * 2 - 1;
+        let (path, mut agent) = a_block_agent_holding("repair-larger", &disk);
+
+        let plan = pollster::block_on(plan_repair_table(&mut agent, None)).expect("a plan");
+        let [backup, header] = plan.segments.as_slice() else {
+            panic!("two runs: {:?}", plan.segments);
+        };
+        assert!(backup.what.contains("backup GPT in"), "{}", backup.what);
+        let TableAction::Repair { leaves, .. } = &plan.action else {
+            panic!("a repair: {:?}", plan.action);
+        };
+        assert!(leaves.contains("header sector is rewritten"), "{leaves}");
+        assert!(
+            header.what.contains("header at sector 1"),
+            "{}",
+            header.what
+        );
+        assert_eq!((header.lba, header.bytes.len()), (1, 512));
+        pollster::block_on(write_table(
+            &mut agent,
+            plan.confirm(),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("written and read back");
+
+        let error = pollster::block_on(plan_repair_table(&mut agent, None))
+            .expect_err("nothing is left to repair");
+        assert!(error.to_string().contains("nothing to repair"), "{error}");
+        drop(agent);
+        let written = std::fs::read(&path).expect("the disk");
+        let primary = gpt::parse_header(&written[512..1024]).expect("the primary checks");
+        assert_eq!(primary.backup_lba, last);
+        assert_eq!(
+            &written[1024..34 * 512],
+            &disk[1024..34 * 512],
+            "its array is untouched"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A primary whose entry array is damaged and whose header is intact still says
+    /// where the backup is. On a card larger than its image, that is where it is
+    /// found, and a write planned from it says which copy the names came from.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_aimed_by_a_recovered_table_says_so() {
+        let mut disk = a_gpt_disk(8192);
+        disk[1024 + 0x38] ^= 0xff; // the first entry's name, in the primary's array
+        disk.resize((FIXUP_DISK_SECTORS * 2 * 512) as usize, 0);
+        let (path, mut agent) = a_block_agent_holding("recovered-elsewhere", &disk);
+
+        let plan = pollster::block_on(plan_write_partition(&mut agent, "boot", 512, None))
+            .expect("the backup names it");
+        let said = plan.recovery.as_ref().expect("the plan says so").describe();
+        assert!(said.contains("at sector 8191"), "{said}");
+        assert!(said.contains("can be older"), "{said}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A header whose CRC holds can still name an entry array past the end of the
+    /// device. That is damage, and damage does not end the plan of a raw write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_entry_array_past_the_end_is_damage_and_not_a_failed_plan() {
+        let mut disk = vec![0u8; (FIXUP_DISK_SECTORS * 512) as usize];
+        let (header, _) =
+            crate::testing::gpt_copy(&[gpt_entry(2048, 4095, "boot")], 1, FIXUP_DISK_SECTORS + 9);
+        disk[512..1024].copy_from_slice(&header);
+        let (path, mut agent) = a_block_agent_holding("array-past-the-end", &disk);
+        let plan = pollster::block_on(plan_write(&mut agent, 0, 512, None)).expect("a plan");
+        let Touches::UnreadableTable { detail, .. } = &plan.touches else {
+            panic!("{:?}", plan.touches);
+        };
+        assert!(detail.contains("entry array at sector"), "{detail}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A parameter layout whose partition covers a sector the medium keeps a copy in
+    /// is refused, and so is a medium the loader's answer contradicts.
+    #[test]
+    fn a_parameter_is_not_authored_under_a_partition_or_on_the_wrong_medium() {
+        let author = |medium_reply: &[u8; 4], scanned: bool, text: &str, medium| {
+            let mut steps = scripted_info(1);
+            steps.extend(scripted_chip_version(3));
+            steps.extend(crate::testing::scripted_storage_medium_of(4, medium_reply));
+            if scanned {
+                steps.extend(scripted_no_table(5));
+            }
+            let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
+            let layout = Layout::parse_native(text, FLASH_SECTORS).expect("a layout");
+            let error = pollster::block_on(plan_author_param(
+                &mut agent,
+                ParamAuthorSource::Layout(&layout),
+                medium,
+                None,
+            ))
+            .expect_err("refused");
+            error.to_string()
+        };
+        let (emmc, nand) = ([2, 0, 0, 0], [1, 0, 0, 0]);
+
+        let why = author(&emmc, true, "uboot 0x2000 0x2000\n", ParamMedium::Emmc);
+        assert!(why.contains("'uboot' covers sector 0x2000"), "{why}");
+        let why = author(&emmc, false, "uboot 0x4000 0x2000\n", ParamMedium::Nand);
+        assert!(why.contains("the loader is addressing eMMC"), "{why}");
+        let why = author(&nand, false, "uboot 0x4000 0x2000\n", ParamMedium::Emmc);
+        assert!(why.contains("Author the NAND form"), "{why}");
+    }
+
     /// Authoring a GPT over an Allwinner boot0 would destroy the bootloader the
     /// board reads from sector 16, so the plan refuses, and nothing is written.
     #[cfg(target_os = "linux")]
@@ -9131,14 +9756,17 @@ mod tests {
 
         let plan = pollster::block_on(plan_write(&mut agent, 0, 1024 * 512, None)).expect("a plan");
         assert_eq!(
-            plan.unpartitioned.expect("the boot0 is reached").describe(),
-            "sectors 16-1023 lie outside every partition, and hold an Allwinner boot0 \
-             (eGON.BT0, checksum intact)"
+            plan.unpartitioned[0].describe(),
+            "sectors 0-1023 lie outside every partition, and hold an Allwinner boot0 \
+             (eGON.BT0, checksum intact) from sector 16"
         );
 
         // A write that ends before sector 16 does not reach it, and names nothing.
         let short = pollster::block_on(plan_write(&mut agent, 0, 8 * 512, None)).expect("a plan");
-        assert_eq!(short.unpartitioned, None);
+        assert_eq!(
+            short.unpartitioned[0].describe(),
+            "sectors 0-7 lie outside every partition"
+        );
         drop(agent);
         let _ = std::fs::remove_file(&path);
     }

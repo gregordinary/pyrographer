@@ -11,7 +11,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 use pyrographer_core::Error;
-use pyrographer_core::agent::{DfuAgent, FlashAgent, FlashInfo, ReadBack, RockusbAgent};
+use pyrographer_core::agent::{AgentId, DfuAgent, FlashAgent, FlashInfo, ReadBack, RockusbAgent};
 use pyrographer_core::codec::bot::Direction;
 use pyrographer_core::codec::dfu_alt::AltSetting;
 use pyrographer_core::codec::rkboot::{self, CHUNK_SIZE, CodeBlob, LoaderImage};
@@ -24,8 +24,8 @@ use pyrographer_core::partition::TableFormat;
 use pyrographer_core::testing::{
     CHIP_VERSION, FLASH_SECTORS, RK3588_CHIP_VERSION, a_boards_partitions, cbw, cbw_with_subcode,
     gpt_copy, gpt_table, partition_head, scripted_chip_version, scripted_chip_version_of,
-    scripted_gpt, scripted_holdings, scripted_info, scripted_info_of, scripted_plan,
-    scripted_plan_with_gpt, scripted_read, scripted_storage_medium, sector,
+    scripted_gpt, scripted_holdings, scripted_info, scripted_info_of, scripted_no_table,
+    scripted_plan, scripted_plan_with_gpt, scripted_read, scripted_storage_medium, sector,
 };
 use pyrographer_core::transport::testing::{
     ScriptedNetwork, ScriptedSerial, ScriptedTransport, SerialStep, Step, typed_line,
@@ -701,7 +701,7 @@ fn planning_a_repair_on_a_healthy_table_fails_rather_than_waiting() {
 fn authoring_a_gpt_parses_the_layout_and_leaves_a_plan_waiting() {
     // `execute` reads the geometry to parse the layout, then `plan_author_gpt` reads
     // the geometry and the loader's two answers: info is two commands, chip_version
-    // and the medium one each. It
+    // and the medium one each. It looks for the table the disk has now, and
     // reads the sectors its primary covers for a bootloader, and then the disk's
     // first two sectors for the JH7110 boot ROM's fix-up. The board is an RK3588,
     // whose loader serves reads at the end of the disk, where the backup goes.
@@ -709,8 +709,9 @@ fn authoring_a_gpt_parses_the_layout_and_leaves_a_plan_waiting() {
     steps.extend(scripted_info(3)); // the verb's info: tags 3, 4
     steps.extend(scripted_chip_version_of(5, &RK3588_CHIP_VERSION)); // the loader: tag 5
     steps.extend(scripted_storage_medium(6)); // the medium
+    steps.extend(scripted_no_table(7)); // the table the disk has: none, tags 7-16
     let (scan, tag) = pyrographer_core::testing::scripted_holdings(
-        7,
+        17,
         0,
         &vec![0u8; pyrographer_core::codec::contents::PROBE_LEN],
     );
@@ -782,7 +783,9 @@ fn a_plan_awaiting_a_coordinate(destination: &DeviceInfo) -> Pending {
             touches: Touches::NoTable,
             read_back: ReadBack::PerWindow,
             route: None,
-            unpartitioned: None,
+            unpartitioned: Vec::new(),
+            recovery: None,
+            agent: AgentId::unattached(),
             fit: None,
             misplaced: None,
         }),
@@ -1209,6 +1212,7 @@ fn a_clone_asks_for_the_board_it_overwrites() {
     let pending = session
         .awaiting(Plan::Clone(pyrographer_core::verbs::ClonePlan {
             source: write.flash.clone(),
+            source_agent: AgentId::unattached(),
             source_medium: MediumAnswer::NotAsked,
             source_chip_version: CHIP_VERSION.to_vec(),
             destination: write,

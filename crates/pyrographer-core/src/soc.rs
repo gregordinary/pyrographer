@@ -252,15 +252,23 @@ pub fn by_container_chip(chip: &[u8]) -> Option<Soc> {
         .find(|soc| soc.container_chip == Some(chip))
 }
 
-/// The pinned SoC a loader's chip-version reply matches, or `None`.
+/// The pinned SoC whose digits a chip-version reply begins with, or `None`.
 ///
-/// It is the reverse lookup of [`Soc::matches`], for a loader nobody named a SoC
-/// for. A clone's source is one. The gate names the destination, and the source is
-/// only read. The source's own answer then says whether its reads can be trusted.
-/// `None` means no pinned SoC matches the reply.
-pub fn by_reply(answered: &[u8]) -> Option<Soc> {
-    PINNED.iter().copied().find(|soc| soc.matches(answered))
+/// It asks less than [`Soc::matches`], and it is not the wrong-loader gate. It is for
+/// a loader nobody named a SoC for, such as a clone's source, which is only read. The
+/// first four bytes of a reply are the SoC's digits, and the rest has changed between
+/// boots of one board. A caution that applies to a SoC whatever its loader build,
+/// such as [`Soc::read_limit`], is keyed on this.
+pub fn by_digits(answered: &[u8]) -> Option<Soc> {
+    PINNED.iter().copied().find(|soc| {
+        soc.pinned
+            .get(..DIGITS)
+            .is_some_and(|digits| answered.starts_with(digits))
+    })
 }
+
+/// How many bytes at the start of a chip-version reply are the SoC's digits.
+const DIGITS: usize = 4;
 
 /// The pinned names, comma-separated, for a message that lists them.
 fn names() -> String {
@@ -387,24 +395,25 @@ mod tests {
         assert_eq!(Soc::parse("rk3588").expect("pinned").read_limit(), None);
     }
 
-    /// A reply is matched against every entry, exactly as the gate matches it.
+    /// A reply's first four bytes name the SoC, whatever the rest of it is.
     #[test]
-    fn a_reply_names_the_pinned_soc_it_matches_or_nothing() {
+    fn a_reply_names_the_pinned_soc_its_digits_are_or_nothing() {
         let rk3576 = [0x36, 0x37, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(by_reply(&rk3576).map(|soc| soc.name()), Some("rk3576"));
+        assert_eq!(by_digits(&rk3576).map(|soc| soc.name()), Some("rk3576"));
         let mut rk3588 = vec![0x38, 0x38, 0x35, 0x33];
         rk3588.extend([0xff; 12]);
-        assert_eq!(by_reply(&rk3588).map(|soc| soc.name()), Some("rk3588"));
+        assert_eq!(by_digits(&rk3588).map(|soc| soc.name()), Some("rk3588"));
         assert_eq!(
-            by_reply(&[]).map(|soc| soc.name()),
+            by_digits(&[]).map(|soc| soc.name()),
             None,
             "a disk's empty reply"
         );
         assert_eq!(
-            by_reply(&rk3576[..4]).map(|soc| soc.name()),
-            None,
-            "the right digits at a length nobody measured"
+            by_digits(&rk3576[..4]).map(|soc| soc.name()),
+            Some("rk3576"),
+            "the digits alone are enough to say which SoC it is"
         );
+        assert_eq!(by_digits(&rk3576[..3]).map(|soc| soc.name()), None);
     }
 
     /// A SoC nobody has measured cannot be named. The refusal lists the pinned

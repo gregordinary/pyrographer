@@ -280,6 +280,12 @@ impl Layout {
                          partitions"
                     ))
                 })?;
+            if partition.unique_guid.is_some() {
+                return Err(Error::InvalidRequest(format!(
+                    "the parameter pins a GUID for '{name}' twice, and which one is meant cannot \
+                     be told"
+                )));
+            }
             partition.unique_guid = Some(guid.to_string());
         }
 
@@ -952,6 +958,15 @@ mod tests {
             layout.partitions[2].unique_guid.as_deref(),
             Some("614e0000-0000-4b53-8000-1d28000054a9")
         );
+
+        // A second pin for the same partition leaves no way to say which is meant.
+        let twice = format!(
+            "{}uuid:rootfs=0FC63DAF-8483-4772-8E79-3D69D8477DE4\n",
+            a_parameter_file("TYPE: GPT\n")
+        );
+        let error = Layout::parse_mtdparts(&twice, ListTarget::Gpt { grow_end }, FLASH_SECTORS)
+            .expect_err("two GUIDs for one partition");
+        assert!(error.to_string().contains("'rootfs' twice"), "{error}");
     }
 
     /// A parameter's `TYPE` decides what its offsets count from, and a list read

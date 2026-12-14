@@ -226,9 +226,16 @@ pub struct BlockAgent {
     /// and its descriptor. Its length is what changes. A write to a medium that
     /// changed is refused, and the agent refuses everything after it.
     length_at_open: Option<u64>,
+    /// Which agent this is, as [`AgentId`](crate::agent::AgentId) describes.
+    id: crate::agent::AgentId,
 }
 
 impl BlockAgent {
+    /// Which agent this is.
+    pub(crate) fn id(&self) -> crate::agent::AgentId {
+        self.id
+    }
+
     /// The device this agent was opened on.
     pub fn device(&self) -> &BlockDevice {
         &self.device
@@ -1204,6 +1211,7 @@ mod linux {
             bounce: AlignedBuf::new(DEFAULT_WINDOW, block),
             device: Box::new(device.clone()),
             desynchronized: false,
+            id: crate::agent::AgentId::next(),
             access,
             uf2_drive: false,
             length_at_open: Some(length),
@@ -1379,6 +1387,7 @@ mod linux {
             bounce: AlignedBuf::new(DEFAULT_WINDOW, logical_block.max(1) as usize),
             device: Box::new(device),
             desynchronized: false,
+            id: crate::agent::AgentId::next(),
             access,
             uf2_drive: false,
             length_at_open: None,

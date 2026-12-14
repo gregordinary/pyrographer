@@ -161,7 +161,7 @@ pyrographer flash --soc rk3588 60620767 zero-33.bin
 The plan for this write reports that the range lies in no partition:
 
 ```text
-  touches      no partition: these sectors lie outside every one of them
+  touches      sectors 60620767-60620799 lie outside every partition
 ```
 
 pyrographer reads a disk whose primary GPT signature is gone as having no GPT. It reads the

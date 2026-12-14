@@ -427,6 +427,14 @@ pub fn gpt_copy(entries: &[Vec<u8>], current_lba: u64, array_lba: u64) -> (Vec<u
     header[0x08..0x0c].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // revision 1.0
     header[0x0c..0x10].copy_from_slice(&(gpt::HEADER_LEN as u32).to_le_bytes());
     header[0x18..0x20].copy_from_slice(&current_lba.to_le_bytes()); // this header's sector
+    // The other copy's sector: the last one of the eMMC `scripted_info` describes
+    // for a primary, and sector 1 for a backup.
+    let other = if current_lba == gpt::HEADER_LBA {
+        FLASH_SECTORS - 1
+    } else {
+        gpt::HEADER_LBA
+    };
+    header[0x20..0x28].copy_from_slice(&other.to_le_bytes());
     header[0x28..0x30].copy_from_slice(&34u64.to_le_bytes()); // first usable
     header[0x48..0x50].copy_from_slice(&array_lba.to_le_bytes()); // the entry array's sector
     header[0x50..0x54].copy_from_slice(&(entries.len() as u32).to_le_bytes());

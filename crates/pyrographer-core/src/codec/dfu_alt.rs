@@ -147,11 +147,17 @@ impl AltSetting {
     /// unknown", not "the partition is empty". The count rounds up, because a region
     /// that does not end on a sector boundary still occupies the whole of its last
     /// sector.
+    ///
+    /// It is at most the slice of the LBA space the region has, 2^[`ALT_LBA_SHIFT`]
+    /// sectors. The length is the device's own claim, and one past the slice would run
+    /// into the next region's. No flash a DFU board exposes is near that size.
     pub fn sectors(&self, sector_size: u32) -> u64 {
         match self.size {
             // A sector of no bytes counts nothing, rather than dividing by zero.
             Some(_) if sector_size == 0 => 0,
-            Some(bytes) => bytes.div_ceil(u64::from(sector_size)),
+            Some(bytes) => bytes
+                .div_ceil(u64::from(sector_size))
+                .min(1u64 << ALT_LBA_SHIFT),
             None => 0,
         }
     }
@@ -165,8 +171,10 @@ impl AltSetting {
 /// it came from the device. A partition with no name is a device fault, not a
 /// caller mistake.
 ///
-/// A size is read only from U-Boot's `raw <addr> <len>` form, where `<len>` is an
-/// unambiguous byte count. Any other string is taken as names-only. This is the one
+/// A size is read only from U-Boot's `raw <addr> <len>` form, where `<len>` carries
+/// a `0x` prefix or a size suffix. U-Boot's flash backends parse those fields as
+/// hexadecimal with or without the prefix **\[DOC\]**. Bare digits can therefore be
+/// read two ways, and they leave the length unknown. Any other string is taken as names-only. This is the one
 /// size-bearing shape the parser recognizes, and it is **\[UNVERIFIED\]**. No
 /// Ingenic board has been read yet to confirm what its alt-settings say.
 ///
@@ -198,8 +206,11 @@ pub fn parse_alt(index: u8, descriptor: &str) -> Result<AltSetting> {
     })
 }
 
-/// Parse a byte count the way U-Boot writes one: hex with a `0x` prefix or plain
-/// decimal, and an optional single `k`/`m`/`g` binary-multiple suffix.
+/// Parse a byte count that can be read one way: hex with a `0x` prefix, or decimal
+/// with a `k`/`m`/`g` binary-multiple suffix.
+///
+/// Bare digits are not one. `100000` is 100,000 bytes or 1 MiB, depending on who
+/// wrote it.
 ///
 /// Returns `None` for anything it does not recognize, so a token that is not a
 /// size leaves the alt-setting names-only rather than guessing a length. `k` is
@@ -219,7 +230,7 @@ fn parse_byte_count(token: &str) -> Option<u64> {
         .or_else(|| digits.strip_prefix("0X"));
     let value = match base {
         Some(hex) => super::hex_u64(hex)?,
-        None if super::is_decimal(digits) => digits.parse::<u64>().ok()?,
+        None if multiplier > 1 && super::is_decimal(digits) => digits.parse::<u64>().ok()?,
         None => return None,
     };
 

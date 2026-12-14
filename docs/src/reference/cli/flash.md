@@ -289,9 +289,16 @@ bootloader the write replaces, such as the boot0 an Allwinner card keeps at sect
 
 The sentence names the stretch from the write's first sector to the next partition. A write from
 sector 0 begins on the card's MBR. So the plan also looks for a bootloader at each sector the
-write reaches in its first 68 KiB. It names the first one it finds, by the sector it begins at. Where the
+write reaches in its first 68 KiB. It names the first one it finds, and the sector it begins at. Where the
 write runs on into a partition, the partition follows on the next line. Where the sectors hold
-data in no format pyrographer recognizes, the plan names nothing there.
+data in no format pyrographer recognizes, the plan names the stretch alone.
+
+Every other stretch of the write outside the partitions has a line too. A write that runs out of
+its partition into unpartitioned space then says where it goes.
+
+If the primary GPT is damaged and the partitions were read from its backup, a warning follows
+them, as [Damaged tables](partition-tables.md#damaged-tables) describes. The backup can be older
+than the table the primary held, so a name can stand for a range it no longer has.
 
 Where one partition holds a Rockchip board's whole boot chain, the plan reads further. The
 partition has to begin with a Rockchip ID block, and the write has to cover sector 16384. The

@@ -535,9 +535,16 @@ pub struct UBootAgent<S: Serial, N: Datagram> {
     buffers: Buffers,
     commands: Vec<String>,
     network: Option<Network<N>>,
+    id: crate::agent::AgentId,
 }
 
 impl<S: Serial, N: Datagram> UBootAgent<S, N> {
+    /// Which agent this is, as [`AgentId`](crate::agent::AgentId)
+    /// describes.
+    pub(crate) fn id(&self) -> crate::agent::AgentId {
+        self.id
+    }
+
     /// Open the vendor flash behind the stock loader on `serial`, from a power-on.
     ///
     /// The person powers the board on while this waits, as the
@@ -668,6 +675,7 @@ impl<S: Serial, N: Datagram> UBootAgent<S, N> {
         };
 
         Ok(Self {
+            id: crate::agent::AgentId::next(),
             prompt,
             flash: VendorFlash {
                 banner,
