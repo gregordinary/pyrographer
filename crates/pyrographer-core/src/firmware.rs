@@ -22,6 +22,12 @@
 //!
 //! The write reads the file again, forward, through [`ForwardReader`]: each
 //! partition image streamed from where it sits, in the order the file holds them.
+//!
+//! **What the write streams is what the pass checked.** The pass records a
+//! checksum of every mebibyte of each partition image, its [`Fingerprint`].
+//! [`Checked`] compares each mebibyte the write reads with it before handing any of
+//! it on. A file replaced or still downloading after the plan is refused at the
+//! first mebibyte that differs. Nothing at or after that mebibyte is written.
 //! [`verbs::plan_firmware`](crate::verbs::plan_firmware) makes the plan, and
 //! [`codec::rkfw`](crate::codec::rkfw) documents the format and its evidence.
 
@@ -38,6 +44,12 @@ use crate::{Error, Result};
 
 /// How much the pass reads between progress events and cancellation checks.
 const WINDOW_BYTES: usize = 1 << 20;
+
+/// How many bytes of a partition image each checksum in a [`Fingerprint`] covers.
+///
+/// A mebibyte keeps a fingerprint small (16 KiB of checksums for a 4 GiB image)
+/// while bounding what [`Checked`] holds before it hands bytes on.
+pub const CHECK_BYTES: u64 = 1 << 20;
 
 /// The largest loader container the pass holds in memory.
 ///
@@ -90,6 +102,35 @@ pub struct PartitionImage {
     pub offset: u64,
     /// How many bytes it holds.
     pub bytes: u64,
+    /// The checksum of every [`CHECK_BYTES`] of it, as the pass read them.
+    pub fingerprint: Fingerprint,
+}
+
+/// The checksum of every [`CHECK_BYTES`] of a partition image, in order, as
+/// [`read`] saw them.
+///
+/// A plan is made from one read of the package and the write streams it again.
+/// The fingerprint is what binds the second read to the first: [`Checked`] refuses
+/// a mebibyte whose checksum differs from the one recorded here. The checksum is
+/// Rockchip's CRC-32, the table-driven one the archive's own checksum uses, so
+/// recording it costs the pass little.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Fingerprint {
+    /// One checksum per [`CHECK_BYTES`], the last covering what is left.
+    pub sums: Vec<u32>,
+}
+
+impl Fingerprint {
+    /// The fingerprint of `bytes`, taken in one piece. The pass builds its own a
+    /// window at a time, and this is the same answer for bytes already in memory.
+    pub fn of(bytes: &[u8]) -> Self {
+        Self {
+            sums: bytes
+                .chunks(CHECK_BYTES as usize)
+                .map(|chunk| crc32_rockchip_update(0, chunk))
+                .collect(),
+        }
+    }
 }
 
 /// An entry a package carries that is not written, and why.
@@ -272,6 +313,26 @@ pub async fn read(
         });
     }
 
+    // And a fingerprint of every entry that could be a partition image, so the
+    // write can be held to the bytes this pass checked.
+    let mut fingerprints: Vec<Fingerprinting> = archive
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.is_self() && entry.size > 0)
+        .map(|(index, entry)| Fingerprinting {
+            entry: index,
+            start: entry.position,
+            len: entry.size,
+            crc: 0,
+            filled: 0,
+            sums: Vec::new(),
+        })
+        .collect();
+    for fingerprint in &mut fingerprints {
+        fingerprint.observe(0, &archive_header);
+    }
+
     // The archive, into its checksum: the header already read, then the rest.
     let mut crc = crc32_rockchip_update(0, &archive_header);
     let mut at = rkfw::ARCHIVE_HEADER_LEN as u64;
@@ -286,6 +347,9 @@ pub async fn read(
         crc = crc32_rockchip_update(crc, chunk);
         for capture in &mut captures {
             capture.observe(at, chunk);
+        }
+        for fingerprint in &mut fingerprints {
+            fingerprint.observe(at, chunk);
         }
         at += n as u64;
         progress(Progress::Advanced {
@@ -372,11 +436,19 @@ pub async fn read(
                     entry.name
                 )));
             }
+            let fingerprint = fingerprints
+                .iter_mut()
+                .find(|fingerprint| fingerprint.entry == index)
+                .map(|fingerprint| Fingerprint {
+                    sums: std::mem::take(&mut fingerprint.sums),
+                })
+                .unwrap_or_default();
             images.push(PartitionImage {
                 name: entry.name.clone(),
                 path: entry.path.clone(),
                 offset: archive_range.offset + entry.position,
                 bytes: entry.size,
+                fingerprint,
             });
         }
     }
@@ -487,6 +559,129 @@ impl Capture {
             self.bytes
                 .extend_from_slice(&chunk[(from - at) as usize..(to - at) as usize]);
         }
+    }
+}
+
+/// A partition image's [`Fingerprint`], built as the pass goes by.
+struct Fingerprinting {
+    /// The entry it belongs to, by index.
+    entry: usize,
+    /// Where the image begins, counted from the start of the archive.
+    start: u64,
+    /// How many bytes it holds.
+    len: u64,
+    /// The checksum of the mebibyte being read.
+    crc: u32,
+    /// How many bytes of that mebibyte have gone by.
+    filled: u64,
+    /// The checksums finished so far.
+    sums: Vec<u32>,
+}
+
+impl Fingerprinting {
+    /// Take whatever part of `chunk`, which begins `at` bytes into the archive, the
+    /// image covers.
+    fn observe(&mut self, at: u64, chunk: &[u8]) {
+        let end = self.start + self.len;
+        let chunk_end = at + chunk.len() as u64;
+        let mut from = self.start.max(at);
+        let to = end.min(chunk_end);
+        while from < to {
+            let take = (CHECK_BYTES - self.filled).min(to - from);
+            let piece = &chunk[(from - at) as usize..(from - at + take) as usize];
+            self.crc = crc32_rockchip_update(self.crc, piece);
+            self.filled += take;
+            from += take;
+            if self.filled == CHECK_BYTES || from == end {
+                self.sums.push(self.crc);
+                self.crc = 0;
+                self.filled = 0;
+            }
+        }
+    }
+}
+
+/// A partition image read again for a write, each mebibyte checked against the
+/// [`Fingerprint`] the plan recorded before any of it is handed on.
+///
+/// It reads a whole mebibyte ahead into memory, checks it, and serves the write
+/// from there. A window the write asks for is therefore made only of bytes already
+/// checked, whatever the backend's window size. A mebibyte that differs is
+/// [`Error::ImageChanged`], naming the byte of the file where it begins.
+pub struct Checked<'r, 'a> {
+    reader: &'r mut ForwardReader<'a>,
+    fingerprint: &'r Fingerprint,
+    /// Where the image begins in the file, for the error.
+    offset: u64,
+    /// How many bytes the image holds.
+    len: u64,
+    /// How many bytes of the image have been read into `held` so far.
+    read: u64,
+    /// The mebibyte being served, already checked.
+    held: Vec<u8>,
+    /// How much of `held` has been served.
+    served: usize,
+}
+
+impl<'r, 'a> Checked<'r, 'a> {
+    /// Serve the `len` bytes `reader` is positioned at, which begin at byte
+    /// `offset` of the file, against `fingerprint`.
+    pub fn new(
+        reader: &'r mut ForwardReader<'a>,
+        offset: u64,
+        len: u64,
+        fingerprint: &'r Fingerprint,
+    ) -> Self {
+        Self {
+            reader,
+            fingerprint,
+            offset,
+            len,
+            read: 0,
+            held: Vec::new(),
+            served: 0,
+        }
+    }
+
+    /// Read the next mebibyte and check it.
+    async fn refill(&mut self) -> Result<()> {
+        let index = (self.read / CHECK_BYTES) as usize;
+        let at = self.offset + self.read;
+        let n = (self.len - self.read).min(CHECK_BYTES) as usize;
+        if n == 0 {
+            return Err(Error::Io(format!(
+                "the write asked for more of the partition image at byte {} than its {} bytes",
+                self.offset, self.len
+            )));
+        }
+        self.held.resize(n, 0);
+        self.reader.read(&mut self.held).await?;
+        let expected = self.fingerprint.sums.get(index).copied();
+        if expected != Some(crc32_rockchip_update(0, &self.held)) {
+            return Err(Error::ImageChanged { offset: at });
+        }
+        self.read += n as u64;
+        self.served = 0;
+        Ok(())
+    }
+}
+
+impl ImageReader for Checked<'_, '_> {
+    fn read_exact<'b>(&'b mut self, buf: &'b mut [u8]) -> BoxFuture<'b, Result<()>> {
+        Box::pin(async move {
+            let mut filled = 0;
+            while filled < buf.len() {
+                if self.served == self.held.len() {
+                    self.refill().await?;
+                }
+                let take = (buf.len() - filled).min(self.held.len() - self.served);
+                buf[filled..filled + take]
+                    .copy_from_slice(&self.held[self.served..self.served + take]);
+                filled += take;
+                self.served += take;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -621,6 +816,81 @@ pub(crate) mod tests {
             package.trailer_text(),
             Some("0123456789abcdef0123456789abcdef")
         );
+    }
+
+    /// The pass's fingerprint of each image is the checksum of every mebibyte of the
+    /// image's own bytes, for an image smaller than a mebibyte and for one that
+    /// spans several windows and ends inside one.
+    #[test]
+    fn the_pass_fingerprints_each_image_by_the_mebibyte() {
+        let big: Vec<u8> = (0..(CHECK_BYTES as usize * 2 + 12_345))
+            .map(|i| (i * 7 % 251) as u8)
+            .collect();
+        let file = package(
+            &a_loader(),
+            &[
+                Entry {
+                    name: "parameter",
+                    path: "parameter.txt",
+                    data: a_parameter(),
+                },
+                Entry {
+                    name: "uboot",
+                    path: "Image/uboot.img",
+                    data: vec![0x55; 5000],
+                },
+                Entry {
+                    name: "boot",
+                    path: "Image/boot.img",
+                    data: big.clone(),
+                },
+            ],
+        );
+        let read = read_package(&file).expect("the package is intact");
+        let uboot = &read.images[0];
+        assert_eq!(uboot.fingerprint, Fingerprint::of(&[0x55; 5000]));
+        let boot = &read.images[1];
+        assert_eq!(boot.fingerprint.sums.len(), 3);
+        assert_eq!(boot.fingerprint, Fingerprint::of(&big));
+    }
+
+    /// The checked reader serves an image whose bytes match its fingerprint, in
+    /// whatever sizes the write asks for, and refuses one whose bytes do not before
+    /// handing on any byte of the mebibyte that differs.
+    #[test]
+    fn the_checked_reader_refuses_a_mebibyte_that_differs() {
+        let image: Vec<u8> = (0..(CHECK_BYTES as usize + 100))
+            .map(|i| (i % 253) as u8)
+            .collect();
+        let fingerprint = Fingerprint::of(&image);
+
+        let mut file = vec![0u8; 10];
+        file.extend_from_slice(&image);
+        let mut source = SyncReader::new(file.as_slice());
+        let mut reader = ForwardReader::new(&mut source);
+        pollster::block_on(reader.skip_to(10)).expect("skips");
+        let mut checked = Checked::new(&mut reader, 10, image.len() as u64, &fingerprint);
+        let mut served = vec![0u8; image.len()];
+        for piece in served.chunks_mut(300_000) {
+            pollster::block_on(checked.read_exact(piece)).expect("the bytes match");
+        }
+        assert_eq!(served, image);
+
+        let mut changed = file.clone();
+        changed[10 + CHECK_BYTES as usize + 3] ^= 1;
+        let mut source = SyncReader::new(changed.as_slice());
+        let mut reader = ForwardReader::new(&mut source);
+        pollster::block_on(reader.skip_to(10)).expect("skips");
+        let mut checked = Checked::new(&mut reader, 10, image.len() as u64, &fingerprint);
+        let mut first = vec![0u8; CHECK_BYTES as usize];
+        pollster::block_on(checked.read_exact(&mut first)).expect("the first mebibyte matches");
+        let mut rest = vec![0u8; 1];
+        let error = pollster::block_on(checked.read_exact(&mut rest)).expect_err("changed");
+        assert!(
+            matches!(error, Error::ImageChanged { offset } if offset == 10 + CHECK_BYTES),
+            "{error}"
+        );
+        assert_eq!(rest, [0], "no byte of the changed mebibyte was handed on");
     }
 
     /// One flipped byte anywhere in the archive fails its checksum, and the

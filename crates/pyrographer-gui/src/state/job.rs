@@ -324,6 +324,16 @@ impl Task {
         }
     }
 
+    /// Whether this task is a plan that reads a file a person picked: an image, a
+    /// firmware package, or a loader. Its answer describes that file, and is
+    /// dropped if the file is chosen again before the answer comes back.
+    pub fn reads_a_picked_file(&self) -> bool {
+        matches!(
+            self,
+            Task::PlanWrite { .. } | Task::PlanFirmware { .. } | Task::PlanIdBlock { .. }
+        )
+    }
+
     /// Whether this task needs the source board as well as the target one.
     pub fn needs_source(&self) -> bool {
         matches!(self, Task::PlanClone { .. } | Task::Clone { .. })

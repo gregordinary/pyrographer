@@ -442,6 +442,18 @@ pub enum Error {
         held: u32,
     },
 
+    /// An image read for a write is not the bytes its plan was made from.
+    ///
+    /// A plan describes the image it read, and a write streams the image again. A
+    /// file replaced, still being downloaded, or chosen again between the two
+    /// would otherwise go out under a plan made for other bytes. The write checks
+    /// each piece against the plan before the piece is written, so nothing at or
+    /// after `offset` was written. What the plan put down before it, was.
+    ImageChanged {
+        /// Where the piece that differs begins, in bytes from the start of the file.
+        offset: u64,
+    },
+
     /// The caller asked for something the backend cannot address.
     ///
     /// Examples are a read that is not a whole number of sectors, and a range that
@@ -691,6 +703,12 @@ impl Error {
                 "the board received other bytes than the file holds. U-Boot checks neither a TFTP \
                  load nor a YMODEM one end to end, so damage on the way arrives unnoticed. Nothing \
                  was written to the board's storage. Send the file again."
+                    .to_string(),
+            ),
+            Error::ImageChanged { .. } => Some(
+                "nothing at or after that byte was written, and what the write laid down before \
+                 it was read back. The file changed after the plan read it. Wait until it is \
+                 complete, check it, and plan the write again."
                     .to_string(),
             ),
             Error::ResumeMismatch { .. } => Some(
@@ -974,6 +992,10 @@ impl fmt::Display for Error {
                 f,
                 "the board's RAM at {address:#x} has a CRC-32 of {board:08x} over {bytes} bytes, \
                  and the bytes held from an earlier capture have {held:08x}"
+            ),
+            Error::ImageChanged { offset } => write!(
+                f,
+                "the file's bytes at byte {offset} are not the ones the plan was made from"
             ),
             Error::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             Error::Io(m) => write!(f, "I/O error: {m}"),

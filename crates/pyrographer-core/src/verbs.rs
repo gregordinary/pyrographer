@@ -2121,13 +2121,20 @@ impl<'a, S: Transport> ImageSource<'a, S> {
 
         match self {
             ImageSource::Local(image) => {
-                image.read_exact(&mut buf[..wanted]).await.map_err(|e| {
-                    Error::Io(format!(
-                        "cannot read the image at byte {taken}: {}. It is shorter than the \
-                         {total} bytes the plan was made against",
-                        cause(e)
-                    ))
-                })?;
+                // An image that differs from the one its plan read says so in its own
+                // error, which names the byte. Any other failure is the image running
+                // out, or the file failing to read.
+                image
+                    .read_exact(&mut buf[..wanted])
+                    .await
+                    .map_err(|e| match e {
+                        Error::ImageChanged { .. } => e,
+                        e => Error::Io(format!(
+                            "cannot read the image at byte {taken}: {}. It is shorter than the \
+                             {total} bytes the plan was made against",
+                            cause(e)
+                        )),
+                    })?;
             }
             ImageSource::Device { agent, at, scanner } => {
                 // A clone's plan refuses a sector-size mismatch, so a window is a
@@ -3949,6 +3956,9 @@ pub enum RunSource {
     Package {
         /// Where the range begins, counted from the start of the file.
         offset: u64,
+        /// The checksums the plan's read of the range gave. [`write_firmware`]
+        /// refuses a range whose bytes no longer give them, before writing them.
+        fingerprint: firmware::Fingerprint,
     },
 }
 
@@ -4068,6 +4078,7 @@ pub async fn plan_firmware<T: Transport>(
             image.bytes,
             RunSource::Package {
                 offset: image.offset,
+                fingerprint: image.fingerprint.clone(),
             },
             &flash,
             &table,
@@ -4220,9 +4231,14 @@ pub fn firmware_refusal<T: Transport>(agent: &FlashAgent<T>, plan: &FirmwarePlan
 /// rolled back, as [`flash`] explains.
 ///
 /// `package` is the firmware package the plan was made from, read again from its
-/// first byte. The partition images stream from it, forward. A plan that writes an
-/// ID block alone needs none, and takes `None`. Progress covers every run as one
-/// write.
+/// first byte. The partition images stream from it, forward.
+///
+/// Each mebibyte is compared with the checksum the plan's read recorded, before any
+/// of it is written ([`firmware::Checked`]). A file that changed since the plan is
+/// [`Error::ImageChanged`]. Nothing at or after the first differing mebibyte is
+/// written. The partition table and the ID block go last, so neither is written. A
+/// plan that writes an ID block alone needs no package, and takes `None`. Progress
+/// covers every run as one write.
 pub async fn write_firmware<T: Transport>(
     agent: &mut FlashAgent<T>,
     confirmed: ConfirmedFirmwareWrite,
@@ -4270,18 +4286,25 @@ pub async fn write_firmware<T: Transport>(
                 )
                 .await?;
             }
-            RunSource::Package { offset } => {
+            RunSource::Package {
+                offset,
+                fingerprint,
+            } => {
                 // Checked before the gate; the plan's runs are its own.
                 let Some(reader) = reader.as_mut() else {
                     unreachable!("a plan that streams from the package was given one");
                 };
                 reader.skip_to(*offset).await?;
+                // Every mebibyte is held to the checksum the plan's read gave it
+                // before any of it reaches the board, so a file changed since the
+                // plan is refused rather than written.
+                let mut checked = firmware::Checked::new(reader, *offset, run.bytes, fingerprint);
                 write_windows::<T, T>(
                     agent,
                     run.lba,
                     run.bytes,
                     run.sectors,
-                    ImageSource::Local(reader),
+                    ImageSource::Local(&mut checked),
                     &mut advanced,
                     cancel,
                 )
@@ -9134,6 +9157,7 @@ mod tests {
             path: "Image/rootfs.img".to_string(),
             offset,
             bytes,
+            fingerprint: crate::firmware::Fingerprint::default(),
         });
 
         let plan = pollster::block_on(plan_firmware(&mut agent, &package, None))
@@ -9143,12 +9167,63 @@ mod tests {
             .iter()
             .find(|run| run.what.contains("'rootfs'"))
             .expect("a run for rootfs");
-        assert_eq!(rootfs.source, RunSource::Package { offset });
+        assert!(
+            matches!(rootfs.source, RunSource::Package { offset: at, .. } if at == offset),
+            "{:?}",
+            rootfs.source
+        );
         assert_eq!(
             (rootfs.lba, rootfs.bytes, rootfs.sectors),
             (0x1000, bytes, bytes.div_ceil(512))
         );
         drop(agent);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A package that changed between the plan and the write is refused at the
+    /// first mebibyte that differs, before that mebibyte is written. The image
+    /// before it landed and read back; the partition table and the ID block, which
+    /// go last, were never written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_package_changed_since_its_plan_is_refused_before_the_change_is_written() {
+        let (path, mut agent) = a_block_agent("firmware-changed", FIRMWARE_DISK_SECTORS);
+        let bytes = a_small_package();
+        let package = crate::firmware::tests::read_package(&bytes).expect("intact");
+        let plan = pollster::block_on(plan_firmware(&mut agent, &package, None)).expect("plan");
+
+        let second = &package.images[1];
+        let mut changed = bytes.clone();
+        changed[second.offset as usize + 7] ^= 0xff;
+        let mut source = SyncReader::new(changed.as_slice());
+        let error = pollster::block_on(write_firmware(
+            &mut agent,
+            plan.confirm(),
+            Some(&mut source),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("the second image is not the one planned");
+        assert!(
+            matches!(error, Error::ImageChanged { offset } if offset == second.offset),
+            "{error}"
+        );
+        drop(agent);
+
+        let disk = std::fs::read(&path).expect("the disk");
+        let at = |lba: u64| (lba * 512) as usize;
+        assert!(
+            disk[at(0x800)..at(0x800) + 5000].iter().all(|&b| b == 0x55),
+            "the first image was written"
+        );
+        assert!(
+            disk[at(0xc00)..].iter().all(|&b| b == 0),
+            "nothing of the second image, and no backup GPT"
+        );
+        assert!(
+            disk[..at(0x800)].iter().all(|&b| b == 0),
+            "no primary GPT and no ID block"
+        );
         let _ = std::fs::remove_file(&path);
     }
 

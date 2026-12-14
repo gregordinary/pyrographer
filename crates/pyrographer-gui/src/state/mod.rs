@@ -1125,6 +1125,17 @@ pub struct Session<T: Transport> {
     pub console: Console,
     /// The image a write would write, or a verify would compare against.
     pub image: Option<PickedImage>,
+    /// How many times a file a plan reads has been chosen or forgotten: the image,
+    /// or a file of the firmware section.
+    ///
+    /// A plan job reads its file on its own thread, and a person can choose another
+    /// before the plan comes back. [`set_image`](Self::set_image) and
+    /// [`files_changed`](Self::files_changed) count each change, and a plan that
+    /// comes back made against an earlier count is dropped.
+    picks: u64,
+    /// The count of [`picks`](Self::picks) when the plan job in flight started, for
+    /// a plan that reads a picked file.
+    planned_at: Option<u64>,
     /// What the last job produced, or what went wrong.
     pub last: Option<Outcome>,
     /// How this build asks a person to confirm a write.
@@ -1153,6 +1164,8 @@ impl<T: Transport> Session<T> {
             recovery: Recovery::default(),
             console: Console::default(),
             image: None,
+            picks: 0,
+            planned_at: None,
             last: None,
             how,
             scanned_at: 0.0,
@@ -1361,9 +1374,29 @@ impl<T: Transport> Session<T> {
     /// another would write the wrong length of the wrong file. It would land in
     /// sectors a person approved for something else. The plan and the image are
     /// agreed to together, or not at all.
+    ///
+    /// A plan still being made when the image changes is dropped when it comes back,
+    /// for the same reason.
     pub fn set_image(&mut self, image: Option<PickedImage>) {
         self.image = image;
+        self.files_changed();
+    }
+
+    /// Say that a file a plan reads was chosen or forgotten.
+    ///
+    /// The firmware section's package and loader are held by the window, not here,
+    /// so the window calls this when either changes. A plan on screen is thrown
+    /// away, and a plan job in flight has its answer dropped when it lands, as
+    /// [`set_image`](Self::set_image) says.
+    pub fn files_changed(&mut self) {
+        self.picks = self.picks.wrapping_add(1);
         self.pending = None;
+    }
+
+    /// Whether a plan job is reading a picked file. The rows that choose those
+    /// files are greyed meanwhile.
+    pub fn is_planning_from_a_file(&self) -> bool {
+        self.job.is_some() && self.planned_at.is_some()
     }
 
     /// Take the recovery agent, or take it away.
@@ -1799,6 +1832,7 @@ impl<T: Transport> Session<T> {
             None
         };
 
+        self.planned_at = task.reads_a_picked_file().then_some(self.picks);
         let (work, job) = Work::new(target, source, task, now, wake);
         self.job = Some(job);
         Some(work)
@@ -1971,6 +2005,7 @@ impl<T: Transport> Session<T> {
             return false;
         };
         self.job = None;
+        let planned_at = self.planned_at.take();
 
         match ended {
             Ended::Returned {
@@ -1982,6 +2017,21 @@ impl<T: Transport> Session<T> {
                 if let Some(source) = source {
                     self.source.connection.restore(source);
                 }
+                // A plan made from a file chosen again before it came back describes
+                // that earlier file. Put on screen, its sizes and checks would stand
+                // over the file chosen since.
+                let outcome = match outcome {
+                    Ok(Report::Planned(_) | Report::PlannedFirmware(_))
+                        if planned_at.is_some_and(|at| at != self.picks) =>
+                    {
+                        Err(Error::InvalidRequest(
+                            "the file was chosen again while the plan was being made, so the \
+                             plan described the earlier file. Plan the write again"
+                                .to_string(),
+                        ))
+                    }
+                    outcome => outcome,
+                };
                 self.remember(&outcome);
                 self.last = Some(outcome);
             }

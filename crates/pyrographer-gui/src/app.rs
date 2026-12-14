@@ -468,15 +468,16 @@ pub enum Saved {
     WireLog,
 }
 
-/// Which of a recovery's three files a pick is for.
-///
 /// What has been picked into the board's firmware section.
 ///
 /// Both files are streamed rather than held, because a firmware package is
 /// gigabytes, and a loader can be given as the package that carries it. The package
 /// is read twice: once on the job thread to check it and plan, and again from its
-/// first byte when the write streams its partition images. Nothing can change
-/// between the two, because the plan screen takes the whole window.
+/// first byte when the write streams its partition images. Choosing or forgetting
+/// either file tells the session ([`Session::files_changed`]), which throws away a
+/// plan on screen and drops one still being made. The rows are greyed while a plan
+/// reads them. And core holds the write to the checksums the plan's read recorded,
+/// so a file changed on disk between the two is refused before it is written.
 #[derive(Default)]
 pub struct FirmwareForm {
     /// The firmware package (`update.img`) to write whole.
@@ -1284,10 +1285,13 @@ impl App {
         self.picking_firmware = None;
 
         match picked {
-            Ok(Some(file)) => match self.picking_firmware_which {
-                FirmwareFileKind::Package => self.firmware.package = Some(file),
-                FirmwareFileKind::Loader => self.firmware.loader = Some(file),
-            },
+            Ok(Some(file)) => {
+                match self.picking_firmware_which {
+                    FirmwareFileKind::Package => self.firmware.package = Some(file),
+                    FirmwareFileKind::Loader => self.firmware.loader = Some(file),
+                }
+                self.session.files_changed();
+            }
             Ok(None) => {}
             Err(error) => self.failed(error),
         }
@@ -1682,7 +1686,7 @@ impl App {
 
     /// Ask for an image to write, or to compare the flash against.
     pub fn pick_image(&mut self) {
-        if self.is_picking() {
+        if self.is_picking() || self.session.is_planning_from_a_file() {
             return;
         }
         let slot: Slot<Picked<PickedImage>> = share(None);
@@ -1694,7 +1698,16 @@ impl App {
 
     /// Forget the image, and with it any plan made against it.
     pub fn forget_image(&mut self) {
+        if self.session.is_planning_from_a_file() {
+            return;
+        }
         self.session.set_image(None);
+    }
+
+    /// Whether the rows that choose a plan's files are locked: a dialog is up, or a
+    /// plan job is reading one of them.
+    pub fn files_locked(&self) -> bool {
+        self.is_picking() || self.session.is_planning_from_a_file()
     }
 
     /// Ask for a layout or block-text file to author a fresh table from.
@@ -1786,7 +1799,7 @@ impl App {
     /// It uses the streamed image picker, because a package is gigabytes. A loader
     /// given as a package is read only as far as its loader.
     pub fn pick_firmware_file(&mut self, which: FirmwareFileKind) {
-        if self.is_picking() {
+        if self.is_picking() || self.session.is_planning_from_a_file() {
             return;
         }
         let slot: Slot<Picked<PickedImage>> = share(None);
@@ -1804,10 +1817,14 @@ impl App {
 
     /// Forget a file of the firmware section.
     pub fn forget_firmware_file(&mut self, which: FirmwareFileKind) {
+        if self.session.is_planning_from_a_file() {
+            return;
+        }
         match which {
             FirmwareFileKind::Package => self.firmware.package = None,
             FirmwareFileKind::Loader => self.firmware.loader = None,
         }
+        self.session.files_changed();
     }
 
     /// Plan writing the picked firmware package: the dry run.
@@ -2383,7 +2400,14 @@ impl App {
     /// the plan stays on the screen.
     ///
     /// [`ConfirmedWrite`]: pyrographer_core::verbs::ConfirmedWrite
+    ///
+    /// A file dialog still open holds the confirmation back. The one the plan
+    /// screen opens chooses where a copy of what the write replaces goes, and a
+    /// write that started before it answered would run with no copy.
     pub fn confirm(&mut self, now: f64) {
+        if self.is_picking() {
+            return;
+        }
         let Some(confirmed) = self.session.confirm() else {
             return;
         };
@@ -3622,10 +3646,11 @@ impl App {
             PortField::Console => {
                 self.console.port = name;
                 self.console_port = Some(port);
-                // A boot override is planned against a line, so one planned over
-                // the port nobody chose any more is agreed to about the wrong
-                // board. `planned_port` rests on this.
+                // A boot override and a Linux reboot are each planned against a
+                // line, so one planned over the port nobody chose any more is
+                // agreed to about the wrong board. `planned_port` rests on this.
                 self.session.dismiss_boot_plan();
+                self.session.dismiss_reboot();
             }
             PortField::Flash => {
                 self.ecnt.port = name;
@@ -3666,9 +3691,17 @@ impl App {
         self.choosing = None;
 
         match picked {
-            // The board slot is refused if a job holds it (`select_*` returns
-            // false); the chooser is gated on `job.is_none()`, so in normal use it
-            // is free, and the dropped device on the rare race is the safe outcome.
+            // A slot whose open is in flight or whose agent is out on a job is not
+            // re-pointed. The chooser's buttons ask `can_select` too, and the open
+            // can begin while the chooser is up, so the pick is asked again here.
+            // The agent that lands would otherwise go under the board picked now.
+            Ok(Some(_)) if !self.can_select(self.choosing_for) => {
+                self.failed(Error::Busy(
+                    "the board slot was still opening or working when the choice came back, so \
+                     the choice was not taken. Choose the board again once it is free"
+                        .to_string(),
+                ));
+            }
             Ok(Some((handle, device))) => {
                 match self.choosing_for {
                     Which::Target => self.session.select_target(handle, device),

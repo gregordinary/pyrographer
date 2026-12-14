@@ -650,10 +650,11 @@ mod native {
         /// How many bytes it holds, measured at pick time.
         ///
         /// A plan is made against this number, and the write that plan authorizes
-        /// streams exactly this many bytes. A file that shrank after it was picked
-        /// comes up short, and the write stops with an error where the file ends.
-        /// A file that grew, or changed in place at the same size, raises no error.
-        /// The write streams the file's first `bytes` bytes as they stand then.
+        /// streams exactly this many bytes. Every open compares the file's length
+        /// now with this one, and refuses a file that grew or shrank since it was
+        /// picked. A file changed in place at the same length is not caught here.
+        /// A firmware package is held to the checksums its plan recorded, which
+        /// does catch it.
         pub bytes: u64,
         /// Where it is.
         pub path: PathBuf,
@@ -664,12 +665,33 @@ mod native {
         pub fn reader(&self) -> Result<BoxedReader> {
             let file = File::open(&self.path)
                 .map_err(|e| Error::Io(format!("cannot open {}: {e}", self.path.display())))?;
+            self.same_length(&file)?;
             Ok(Box::new(SyncReader::new(BufReader::new(file))))
         }
 
         /// The image, read at any offset.
         pub fn read_at(&self) -> Result<BoxedReadAt> {
-            Ok(Box::new(pyrographer_core::image::FileAt::open(&self.path)?))
+            let file = File::open(&self.path)
+                .map_err(|e| Error::Io(format!("cannot open {}: {e}", self.path.display())))?;
+            self.same_length(&file)?;
+            Ok(Box::new(pyrographer_core::image::FileAt::new(file)?))
+        }
+
+        /// Refuse the file if its length is not the one measured when it was picked.
+        fn same_length(&self, file: &File) -> Result<()> {
+            let now = file
+                .metadata()
+                .map_err(|e| Error::Io(format!("cannot read {}: {e}", self.path.display())))?
+                .len();
+            if now != self.bytes {
+                return Err(Error::Io(format!(
+                    "{} is {now} bytes now, and was {} bytes when it was chosen. It changed after \
+                     it was chosen. Choose it again",
+                    self.path.display(),
+                    self.bytes
+                )));
+            }
+            Ok(())
         }
     }
 

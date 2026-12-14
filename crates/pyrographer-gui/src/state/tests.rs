@@ -927,6 +927,79 @@ fn changing_the_image_throws_away_the_plan_that_was_made_against_it() {
     assert!(session.pending.is_none());
 }
 
+/// A plan still being made when the image is chosen again is dropped when it comes
+/// back, with a report that says why.
+///
+/// The plan read the earlier file on the job thread: its size, its first bytes, its
+/// fit. Put on screen under the file chosen since, it would describe one file and
+/// the write would stream the other.
+#[test]
+fn a_plan_that_comes_back_after_its_image_changed_is_dropped() {
+    let mut session = a_session(scripted_plan(1));
+    session.set_image(Some(an_image("first.img", 4096)));
+
+    let work = session
+        .start(
+            Task::PlanWrite {
+                aim: Aim::Lba(0),
+                image_bytes: 4096,
+                image: a_reader(vec![0x5a; 4096]),
+                soc: None,
+            },
+            0.0,
+            no_wake(),
+        )
+        .expect("the board is idle");
+    assert!(
+        session.is_planning_from_a_file(),
+        "the rows that choose the file lock while the plan reads it"
+    );
+
+    // Chosen again while the plan runs.
+    session.set_image(Some(an_image("second.img", 4096)));
+    pollster::block_on(work.run());
+    assert!(session.harvest());
+
+    assert!(
+        session.pending.is_none(),
+        "the plan described the first image, so it is not put on screen"
+    );
+    let error = session
+        .last
+        .as_ref()
+        .and_then(|last| last.as_ref().err())
+        .expect("the dropped plan is reported");
+    assert!(error.to_string().contains("chosen again"), "{error}");
+    assert!(
+        !session.is_planning_from_a_file(),
+        "and the rows unlock once it ends"
+    );
+
+    // With nothing chosen in between, the same plan does land.
+    let mut session = a_session(scripted_plan(1));
+    session.set_image(Some(an_image("first.img", 4096)));
+    run(
+        &mut session,
+        Task::PlanWrite {
+            aim: Aim::Lba(0),
+            image_bytes: 4096,
+            image: a_reader(vec![0x5a; 4096]),
+            soc: None,
+        },
+    );
+    assert!(session.pending.is_some());
+}
+
+/// A firmware file chosen or forgotten throws away the plan on screen, as the image
+/// does.
+#[test]
+fn a_firmware_file_changing_throws_away_the_plan() {
+    let mut session = a_session(vec![]);
+    session.pending = Some(a_plan_awaiting_a_coordinate(&a_device("003", 12)));
+    session.files_changed();
+    assert!(session.pending.is_none());
+}
+
 /// A board whose agent is out on a job cannot be re-pointed at a different device.
 ///
 /// The agent returns to the board it left, not to a board selected while it was out.

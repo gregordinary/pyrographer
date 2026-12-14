@@ -1738,16 +1738,25 @@ fn devices(app: &mut App, ui: &mut egui::Ui) {
          use. To add another, use the browser's own chooser, which only you can open.",
     );
 
+    // A slot whose open is in flight, or whose agent is out on a job, is not
+    // re-pointed: the agent that lands would go under the board chosen since.
+    // `App::can_select` is the rule the native rows follow too.
     let free = !app.is_choosing() && app.session.job.is_none();
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(free, egui::Button::new("Choose a board..."))
+            .add_enabled(
+                free && app.can_select(Which::Target),
+                egui::Button::new("Choose a board..."),
+            )
             .clicked()
         {
             app.choose(Which::Target);
         }
         if ui
-            .add_enabled(free, egui::Button::new("Choose a board to copy..."))
+            .add_enabled(
+                free && app.can_select(Which::Source),
+                egui::Button::new("Choose a board to copy..."),
+            )
             .clicked()
         {
             app.choose(Which::Source);
@@ -3091,7 +3100,7 @@ fn image_row(app: &mut App, ui: &mut egui::Ui, column: Column) {
         "Image",
         "an image file",
         chosen,
-        app.is_picking(),
+        app.files_locked(),
         "none chosen",
     );
     if pressed.choose {
@@ -3489,7 +3498,7 @@ fn firmware_tools(app: &mut App, ui: &mut egui::Ui, idle: bool, now: f64) {
         "Package",
         "a firmware package",
         chosen,
-        picking,
+        app.files_locked(),
         "none chosen",
     );
     if pressed.choose {
@@ -3538,7 +3547,7 @@ fn firmware_tools(app: &mut App, ui: &mut egui::Ui, idle: bool, now: f64) {
         "Loader",
         "a loader for the ID block",
         chosen,
-        picking,
+        app.files_locked(),
         "none chosen",
     );
     if pressed.choose {
@@ -4754,15 +4763,17 @@ fn file_row(
     label: &str,
     what: &str,
     chosen: Option<(String, u64)>,
-    picking: bool,
+    locked: bool,
     empty: &str,
 ) -> FileRowPressed {
     let mut pressed = FileRowPressed::default();
     column.row(ui, label, |ui| {
         // Disabled while a dialog is up: a file dialog is off-frame, and a second
-        // one opened behind the first answers into the same slot.
+        // one opened behind the first answers into the same slot. A row whose file
+        // a plan is reading is locked too, so the file a plan describes is the file
+        // the row shows when the plan comes back.
         pressed.choose = ui
-            .add_enabled(!picking, egui::Button::new("Choose..."))
+            .add_enabled(!locked, egui::Button::new("Choose..."))
             .named(format!("Choose... {what}"))
             .clicked();
 
@@ -4771,7 +4782,7 @@ fn file_row(
                 ui.monospace(name);
                 ui.weak(human_bytes(bytes));
                 pressed.forget = ui
-                    .button("Forget")
+                    .add_enabled(!locked, egui::Button::new("Forget"))
                     .named(format!("Forget {what}"))
                     .clicked();
             }
@@ -7416,11 +7427,14 @@ fn confirmation(app: &mut App, ui: &mut egui::Ui, now: f64) {
     }
     let _ = repick;
 
-    let can_confirm = app
-        .session
-        .pending
-        .as_ref()
-        .is_some_and(|pending| pending.can_confirm());
+    // A dialog still open is the copy of what the write replaces being chosen.
+    // The write takes the copy it has when it starts, so it waits for the answer.
+    let can_confirm = !app.is_picking()
+        && app
+            .session
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.can_confirm());
 
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -7457,6 +7471,11 @@ fn confirmation(app: &mut App, ui: &mut egui::Ui, now: f64) {
 /// device is an object and not a place, a person picks the destination from the
 /// chooser a second time.
 fn disabled_confirm_reason(app: &App, what: &str) -> String {
+    if app.is_picking() {
+        return "Answer the open file dialog first. The write starts with the copy it has, so it \
+                waits until you have chosen where the copy goes, or closed the dialog."
+            .to_string();
+    }
     let repick = matches!(
         app.session.pending.as_ref().map(|p| &p.confirmation),
         Some(Confirmation::Repicked { .. })
@@ -10589,7 +10608,10 @@ mod tests {
                     "partition 'boot' from Image/boot.img",
                     0xa000,
                     2048,
-                    RunSource::Package { offset: 4096 },
+                    RunSource::Package {
+                        offset: 4096,
+                        fingerprint: Default::default(),
+                    },
                 ),
                 run(
                     "the primary GPT (protective MBR, header, and entry array from sector 0)",

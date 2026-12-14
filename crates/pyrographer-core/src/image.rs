@@ -120,9 +120,14 @@ impl ReadAt for Vec<u8> {
 }
 
 /// A file read at any offset, with std's positioned reads. Native only.
+///
+/// Its [`size`](ReadAt::size) is the file's length when it is asked, not when the
+/// file was opened. A caller that planned against one length asks again when it
+/// acts. A file that grew or shrank in between answers with its new length.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct FileAt {
     file: std::fs::File,
+    /// The length at the open, answered when the file cannot be asked again.
     size: u64,
 }
 
@@ -149,16 +154,20 @@ impl FileAt {
 #[cfg(not(target_arch = "wasm32"))]
 impl ReadAt for FileAt {
     fn size(&self) -> u64 {
-        self.size
+        self.file
+            .metadata()
+            .map(|metadata| metadata.len())
+            .unwrap_or(self.size)
     }
 
     fn read_at<'a>(&'a mut self, offset: u64, buf: &'a mut [u8]) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
+            let size = self.size();
             if offset
                 .checked_add(buf.len() as u64)
-                .is_none_or(|end| end > self.size)
+                .is_none_or(|end| end > size)
             {
-                return Err(past_end(offset, buf.len(), self.size));
+                return Err(past_end(offset, buf.len(), size));
             }
             read_exact_at(&self.file, buf, offset).map_err(|e| Error::Io(e.to_string()))
         })
@@ -339,6 +348,21 @@ mod tests {
         pollster::block_on(file.read_at(1, &mut buf)).unwrap();
         assert_eq!(buf, [1, 2, 3]);
         assert!(pollster::block_on(file.read_at(255, &mut buf)).is_err());
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A file's length is asked when it is wanted, so a caller that planned against
+    /// one length and acts later sees a file that grew since.
+    #[test]
+    fn a_files_length_is_the_length_now() {
+        let path =
+            std::env::temp_dir().join(format!("pyrographer-grows-{}.bin", std::process::id()));
+        std::fs::write(&path, [0u8; 100]).unwrap();
+        let file = FileAt::open(&path).unwrap();
+        assert_eq!(file.size(), 100);
+        std::fs::write(&path, [0u8; 300]).unwrap();
+        assert_eq!(file.size(), 300, "the file as it stands");
         drop(file);
         let _ = std::fs::remove_file(&path);
     }

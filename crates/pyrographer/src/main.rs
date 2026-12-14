@@ -9290,7 +9290,10 @@ mod tests {
                     "partition 'boot' from Image/boot.img",
                     0xa000,
                     2048,
-                    RunSource::Package { offset: 4096 },
+                    RunSource::Package {
+                        offset: 4096,
+                        fingerprint: Default::default(),
+                    },
                 ),
                 run("the primary GPT", 0, 34, RunSource::Held(vec![0; 34 * 512])),
                 run(
