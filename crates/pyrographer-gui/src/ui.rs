@@ -32,7 +32,7 @@ use pyrographer_core::verbs::{
     SegmentedPlan, TableAction, Touches, Unpartitioned, WritePlan,
 };
 
-use crate::app::{App, AuthorSourceKind, FirmwareFileKind, Tab, Which};
+use crate::app::{App, AuthorSourceKind, Closing, FirmwareFileKind, Tab, Which};
 use crate::platform;
 use crate::state::{
     self, Aim, AndroidJob, AndroidPlan, AndroidReport, AndroidTask, Chosen, Confirmation, Measured,
@@ -69,6 +69,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
         // still running behind it and Cancel is the only control anybody has over
         // a job already under way.
         job_strip(app, ui);
+        closing_bar(app, ui);
 
         // The gate. A plan waiting for an answer is the only thing on the
         // screen, because a plan somebody scrolled past is a plan somebody did
@@ -718,9 +719,57 @@ fn main_screen(app: &mut App, ui: &mut egui::Ui) {
         // one flow whose answers a person can read. It is the answer to the last
         // thing they did, and which tab they are looking at now does not change
         // what that was.
-        if let Some(outcome) = &app.session.last {
-            report(outcome, ui);
+        let drawn = ui.scope(|ui| {
+            for outcome in app.session.earlier.iter().chain(&app.session.last) {
+                report(outcome, ui);
+            }
+        });
+        // It is drawn below the form that started the job, which is often past the
+        // bottom of the window, so a new one is brought into view once.
+        if app.session.outcome_drawn() {
+            drawn.response.scroll_to_me(Some(egui::Align::TOP));
         }
+    });
+}
+
+/// What to do about work in flight, when the window was asked to close.
+///
+/// It takes the top of the window, above a gate as well. The process takes every
+/// job with it, so a close is not an answer to a plan and cannot wait for one.
+fn closing_bar(app: &mut App, ui: &mut egui::Ui) {
+    let Some(closing) = app.closing else {
+        return;
+    };
+    egui::Panel::top("pyrographer_closing").show(ui, |ui| {
+        ui.add_space(4.0);
+        guard(
+            ui,
+            match closing {
+                Closing::Asking => {
+                    "Work is still running. Closing the window now ends it where it stands, and \
+                     a write stopped partway leaves its part of the flash unfinished."
+                }
+                Closing::Stopping => {
+                    "Stopping at the next safe point. The window closes once the work has stopped."
+                }
+            },
+        );
+        ui.horizontal(|ui| {
+            if closing == Closing::Asking && ui.button("Stop the work, then close").clicked() {
+                app.stop_and_close();
+            }
+            if ui.button("Keep the window open").clicked() {
+                app.stay_open();
+            }
+            if ui
+                .button("Close now")
+                .explain("End the work where it stands, and close.")
+                .clicked()
+            {
+                app.close_now();
+            }
+        });
+        ui.add_space(4.0);
     });
 }
 
@@ -3287,7 +3336,7 @@ fn actions(app: &mut App, ui: &mut egui::Ui, column: Column, idle: bool, now: f6
                             now,
                         );
                     }
-                    Some(Err(error)) => app.session.last = Some(Err(error)),
+                    Some(Err(error)) => app.session.conclude(Err(error)),
                     None => {}
                 }
             }
@@ -3800,7 +3849,7 @@ fn start_verify(app: &mut App, now: f64) {
     let reader = match image.reader() {
         Ok(reader) => reader,
         Err(error) => {
-            app.session.last = Some(Err(error));
+            app.session.conclude(Err(error));
             return;
         }
     };
@@ -3814,7 +3863,7 @@ fn start_verify(app: &mut App, now: f64) {
         Aim::Partition(name) => match resolve(app, &name, image_bytes) {
             Ok(lba) => lba,
             Err(error) => {
-                app.session.last = Some(Err(error));
+                app.session.conclude(Err(error));
                 return;
             }
         },

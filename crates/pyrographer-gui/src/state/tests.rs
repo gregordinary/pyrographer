@@ -1800,6 +1800,18 @@ fn a_bootstrap_carries_its_identity_to_the_gadget_on_its_port() {
     session.carry_into(&mut other, Some(&elsewhere));
     assert!(pollster::block_on(other.chip_version()).unwrap().is_empty());
 
+    // A second board swapped onto the same port, while a job held off the scan,
+    // comes up at another address. The port is right, and the gadget is not the one
+    // the boot ROM was asked about.
+    let mut swapped = gadget.clone();
+    swapped.device_address += 1;
+    let mut other = dfu();
+    session.carry_into(&mut other, Some(&swapped));
+    assert!(
+        pollster::block_on(other.chip_version()).unwrap().is_empty(),
+        "a board that took the gadget's port inherits nothing"
+    );
+
     // Once the gadget has left the bus, the identity is gone with it.
     session.devices_seen(Vec::new(), 20.0);
     assert!(
@@ -1824,7 +1836,7 @@ fn a_carried_identity_with_no_gadget_is_dropped_in_time() {
     session.carried = Some(crate::state::Carried {
         identity: CarriedIdentity::bind(&bootrom, identity).unwrap(),
         since: 0.0,
-        seen: false,
+        gadget: None,
     });
 
     session.devices_seen(Vec::new(), 30.0);

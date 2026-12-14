@@ -62,7 +62,7 @@ use crate::platform::{self, Handle, PickedBlob, PickedImage, Wake};
 ///
 /// Often enough that a board appears promptly when it is plugged in, and rarely
 /// enough that the scan does not run constantly.
-const RESCAN_SECONDS: f64 = 1.0;
+pub(crate) const RESCAN_SECONDS: f64 = 1.0;
 
 /// A tab's bounded re-asking of the browser for its boards, after a maskrom
 /// upload.
@@ -423,7 +423,13 @@ impl<T: Transport> Board<T> {
     ///
     /// The board is still chosen, as the row a person clicked, so what it takes to
     /// reopen it stays. What the board reported is forgotten.
+    ///
+    /// A board whose agent is out on a job is left alone. The agent comes back to
+    /// this slot, and a slot closed meanwhile would take it in as something else.
     pub fn close(&mut self) {
+        if self.connection.is_busy() {
+            return;
+        }
         *self = Board {
             handle: self.handle.clone(),
             port: self.port.clone(),
@@ -1065,8 +1071,24 @@ pub struct Carried {
     pub identity: CarriedIdentity,
     /// When the bootstrap that read it ended, on the frame clock.
     pub since: f64,
-    /// Whether the gadget has been seen on the bus.
-    pub seen: bool,
+    /// The gadget, once it has been seen on the bus.
+    ///
+    /// It is kept as the device and not as a yes, because a port is not a board. A
+    /// second board plugged into the same port while a job holds off the scan comes
+    /// up at another address, and inherits nothing.
+    pub gadget: Option<Handle>,
+}
+
+impl Carried {
+    /// Whether `board` is the gadget the identity is for: the first one seen on the
+    /// bootstrapped board's port, or one that fits while none has been seen.
+    fn fits(&self, board: &Handle) -> bool {
+        platform::carried_fits(&self.identity, board)
+            && self
+                .gadget
+                .as_ref()
+                .is_none_or(|gadget| platform::same_board(gadget, board))
+    }
 }
 
 /// Everything one window knows.
@@ -1136,8 +1158,18 @@ pub struct Session<T: Transport> {
     /// The count of [`picks`](Self::picks) when the plan job in flight started, for
     /// a plan that reads a picked file.
     planned_at: Option<u64>,
-    /// What the last job produced, or what went wrong.
+    /// What the last job produced, or what went wrong. Set through
+    /// [`conclude`](Self::conclude).
     pub last: Option<Outcome>,
+    /// Failures that came before [`last`](Self::last) and were not on screen yet
+    /// when it arrived.
+    ///
+    /// Jobs on different flows run at once, and every one of them ends here. A
+    /// write that ends in a mismatch while a recovery's plan holds the window would
+    /// otherwise be replaced by the recovery's outcome before anybody saw it.
+    pub earlier: Vec<Outcome>,
+    /// Whether [`last`](Self::last) has been drawn.
+    last_drawn: bool,
     /// How this build asks a person to confirm a write.
     how: ConfirmBy,
     /// When the bus was last scanned, on the frame clock.
@@ -1167,6 +1199,8 @@ impl<T: Transport> Session<T> {
             picks: 0,
             planned_at: None,
             last: None,
+            earlier: Vec::new(),
+            last_drawn: true,
             how,
             scanned_at: 0.0,
             scanned: false,
@@ -1223,11 +1257,14 @@ impl<T: Transport> Session<T> {
             let present = self
                 .devices
                 .iter()
-                .any(|seen| platform::carried_fits(&carried.identity, &platform::handle_of(seen)));
-            if present {
-                carried.seen = true;
-            } else if carried.seen || now - carried.since >= CARRY_WAIT_SECONDS {
-                self.carried = None;
+                .map(platform::handle_of)
+                .find(|seen| carried.fits(seen));
+            match present {
+                Some(gadget) => carried.gadget = Some(gadget),
+                None if carried.gadget.is_some() || now - carried.since >= CARRY_WAIT_SECONDS => {
+                    self.carried = None;
+                }
+                None => {}
             }
         }
 
@@ -1248,8 +1285,10 @@ impl<T: Transport> Session<T> {
                 _ => false,
             };
 
+            // The whole slot, handle included: a handle left behind would name a
+            // device that is not there to anything that asks the slot for one.
             if gone && matches!(board.connection, Connection::Disconnected) {
-                board.device = None;
+                *board = Board::default();
             }
         }
     }
@@ -1364,6 +1403,60 @@ impl<T: Transport> Session<T> {
     /// confirmation would be worse than a row that is briefly wrong.
     pub fn disks_seen(&mut self, listed: Result<Vec<BlockDevice>, Error>) {
         self.disks.seen(listed);
+    }
+
+    /// Put a finished job's outcome where the next frame shows it.
+    ///
+    /// A failure that has not been drawn yet is kept beside it, in
+    /// [`earlier`](Self::earlier).
+    pub fn conclude(&mut self, outcome: Outcome) {
+        if self.last_drawn {
+            self.earlier.clear();
+        } else if matches!(self.last, Some(Err(_)))
+            && let Some(unseen) = self.last.take()
+        {
+            self.earlier.push(unseen);
+        }
+        self.last = Some(outcome);
+        self.last_drawn = false;
+    }
+
+    /// Say the outcomes were drawn, and whether this is the first frame that drew
+    /// them. The page scrolls to them then, because they are drawn below the form
+    /// that started the job.
+    pub fn outcome_drawn(&mut self) -> bool {
+        !std::mem::replace(&mut self.last_drawn, true)
+    }
+
+    /// Whether closing the window now would stop work partway: a job on a board, a
+    /// bootstrap, an act on a phone, or a BootROM job. A console session and a
+    /// terminal lose nothing by it.
+    pub fn closing_stops_work(&self) -> bool {
+        self.job.is_some()
+            || self.bootstrap.is_some()
+            || self.ingenic_bootstrap.is_some()
+            || self.android.is_some()
+            || self.recovery.job.is_some()
+    }
+
+    /// Ask every job [`closing_stops_work`](Self::closing_stops_work) counts to stop
+    /// at its next safe point.
+    pub fn cancel_work(&self) {
+        if let Some(job) = &self.job {
+            job.cancel();
+        }
+        if let Some(job) = &self.bootstrap {
+            job.cancel();
+        }
+        if let Some(job) = &self.ingenic_bootstrap {
+            job.cancel();
+        }
+        if let Some(job) = &self.android {
+            job.cancel();
+        }
+        if let Some(job) = &self.recovery.job {
+            job.cancel();
+        }
     }
 
     /// Take an image, or take it away.
@@ -1706,11 +1799,15 @@ impl<T: Transport> Session<T> {
 
         match outcome {
             Ok(ConsoleReport::BootPlanned(plan)) => {
-                // The dry run's answer is a screen, not a report.
-                self.last = None;
+                // The dry run's answer is a screen, not a report. A failure nobody has
+                // seen yet stays, to be read once the plan is answered.
+                if self.last_drawn {
+                    self.last = None;
+                    self.earlier.clear();
+                }
                 self.console.pending = line.map(|line| BootPending { plan, line });
             }
-            outcome => self.last = Some(outcome.map(Report::Console)),
+            outcome => self.conclude(outcome.map(Report::Console)),
         }
         true
     }
@@ -1936,7 +2033,7 @@ impl<T: Transport> Session<T> {
             Ok(AndroidReport::FlashPlanned(plan)) => {
                 self.awaiting_android(AndroidPlan::Flash(plan), board.as_ref())
             }
-            other => self.last = Some(other.map(Report::Android)),
+            other => self.conclude(other.map(Report::Android)),
         }
         true
     }
@@ -1954,8 +2051,8 @@ impl<T: Transport> Session<T> {
         };
         let device = self.target.device.as_ref().and_then(Chosen::usb).cloned();
         let (true, Some(device), Some(handle)) = (still, device, self.target.handle.clone()) else {
-            self.last = Some(Err(Error::InvalidRequest(
-                "the device was changed while its plan was read, so the plan is not shown. Plan                  again for the device you mean"
+            self.conclude(Err(Error::InvalidRequest(
+                "the device was changed while its plan was read, so the plan is not shown. Plan again for the device you mean"
                     .to_string(),
             )));
             return;
@@ -2004,8 +2101,15 @@ impl<T: Transport> Session<T> {
         let Some(ended) = job.take_ended() else {
             return false;
         };
+        // A job that writes flash can have rewritten the table, whole or in part,
+        // whether it finished or not. A dump and a verify aim by the names this slot
+        // holds, so the table is read again before either can.
+        let wrote = job.read_back.is_some();
         self.job = None;
         let planned_at = self.planned_at.take();
+        if wrote {
+            self.target.table = Table::Unknown;
+        }
 
         match ended {
             Ended::Returned {
@@ -2033,14 +2137,14 @@ impl<T: Transport> Session<T> {
                     outcome => outcome,
                 };
                 self.remember(&outcome);
-                self.last = Some(outcome);
+                self.conclude(outcome);
             }
             Ended::Died { had_source } => {
                 self.target.connection = Connection::Desynchronized;
                 if had_source {
                     self.source.connection = Connection::Desynchronized;
                 }
-                self.last = Some(Err(Error::Internal(
+                self.conclude(Err(Error::Internal(
                     "the job ended unexpectedly, and the board's connection was lost. Reopen the board"
                         .to_string(),
                 )));
@@ -2075,7 +2179,7 @@ impl<T: Transport> Session<T> {
 
         self.forget_bootstrapped_board(uploaded_to.as_ref());
 
-        self.last = Some(outcome.map(|()| Report::Bootstrapped { chip, sign_flag }));
+        self.conclude(outcome.map(|()| Report::Bootstrapped { chip, sign_flag }));
         true
     }
 
@@ -2146,11 +2250,11 @@ impl<T: Transport> Session<T> {
             self.carried = platform::carry(board, identity.clone()).map(|identity| Carried {
                 identity,
                 since: now,
-                seen: false,
+                gadget: None,
             });
         }
 
-        self.last = Some(outcome.map(Report::IngenicBootstrapped));
+        self.conclude(outcome.map(Report::IngenicBootstrapped));
         true
     }
 
@@ -2163,7 +2267,7 @@ impl<T: Transport> Session<T> {
     pub fn carry_into(&self, agent: &mut FlashAgent<T>, board: Option<&Handle>) {
         if let (Some(carried), Some(board), FlashAgent::Dfu(dfu)) =
             (self.carried.as_ref(), board, agent)
-            && platform::carried_fits(&carried.identity, board)
+            && carried.fits(board)
         {
             dfu.carry_identity(carried.identity.identity().clone());
         }
@@ -2189,7 +2293,7 @@ impl<T: Transport> Session<T> {
         self.recovery.transcript = job.transcript();
         self.recovery.transfer = job.transfer();
         self.recovery.job = None;
-        self.last = Some(outcome);
+        self.conclude(outcome);
         true
     }
 

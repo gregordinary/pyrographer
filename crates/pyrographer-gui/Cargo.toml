@@ -41,6 +41,7 @@ js-sys.workspace = true
 web-sys = { workspace = true, features = [
     "Blob",
     "Document",
+    "Event",
     "File",
     "FileSystemFileHandle",
     "FileSystemHandle",

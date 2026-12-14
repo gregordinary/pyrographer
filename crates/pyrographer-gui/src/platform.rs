@@ -1087,6 +1087,7 @@ mod web {
     use pyrographer_core::transport::{self, WebSerialTransport, WebUsbTransport};
     use pyrographer_core::uboot::Resume;
     use pyrographer_core::{Error, Result, verbs};
+    use wasm_bindgen::closure::Closure;
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{
@@ -1698,6 +1699,42 @@ mod web {
         ask_for_sink(suggested).await
     }
 
+    /// A listener a browser event calls.
+    type Listener = Closure<dyn FnMut(web_sys::Event)>;
+
+    thread_local! {
+        /// The listener that asks before the page is left, while it is installed.
+        static LEAVING: std::cell::RefCell<Option<Listener>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Have the browser ask before the page is closed or reloaded, or stop asking.
+    ///
+    /// A tab that closes takes its jobs with it, as a window does. A page cannot
+    /// hold its own close, but it can ask the browser to put the question. The
+    /// browser words it. **\[UNVERIFIED\]**
+    pub fn ask_before_leaving(working: bool) {
+        LEAVING.with(|leaving| {
+            let mut leaving = leaving.borrow_mut();
+            if working == leaving.is_some() {
+                return;
+            }
+            let Some(window) = web_sys::window() else {
+                return;
+            };
+            if working {
+                let ask = Listener::new(|event: web_sys::Event| {
+                    event.prevent_default();
+                });
+                window.set_onbeforeunload(Some(ask.as_ref().unchecked_ref()));
+                *leaving = Some(ask);
+            } else {
+                window.set_onbeforeunload(None);
+                *leaving = None;
+            }
+        });
+    }
+
     /// What a JavaScript exception says, in as much detail as it will give.
     fn describe(error: &JsValue) -> String {
         error
@@ -1710,10 +1747,10 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 pub use web::{
-    PickedCapture, PickedImage, PickedLoader, PickedSink, ask_for_backup, ask_for_blob,
-    ask_for_board, ask_for_capture, ask_for_image, ask_for_loader, ask_for_port, ask_for_sink,
-    carried_fits, carry, clock, handle_of, list_permitted, open, open_android, open_bootrom,
-    open_maskrom, open_serial_at, port_name, reopen_serial, same_board, same_port,
+    PickedCapture, PickedImage, PickedLoader, PickedSink, ask_before_leaving, ask_for_backup,
+    ask_for_blob, ask_for_board, ask_for_capture, ask_for_image, ask_for_loader, ask_for_port,
+    ask_for_sink, carried_fits, carry, clock, handle_of, list_permitted, open, open_android,
+    open_bootrom, open_maskrom, open_serial_at, port_name, reopen_serial, same_board, same_port,
 };
 
 #[cfg(test)]

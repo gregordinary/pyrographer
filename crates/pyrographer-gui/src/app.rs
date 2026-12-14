@@ -191,7 +191,8 @@ impl Default for Form {
         Self {
             by_name: true,
             partition: String::new(),
-            lba: "0".to_string(),
+            // Empty, so that aiming by number takes a number somebody typed.
+            lba: String::new(),
             sectors: String::new(),
             soc: String::new(),
             reset_mode: ResetMode::default(),
@@ -730,6 +731,15 @@ pub enum PortField {
     Flash,
 }
 
+/// Where a close held back by running work stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closing {
+    /// The person is being asked what to do with the work.
+    Asking,
+    /// The work was asked to stop, and the window closes when it has.
+    Stopping,
+}
+
 /// The application.
 pub struct App {
     /// Everything the GUI knows.
@@ -805,6 +815,12 @@ pub struct App {
     pub show_console: bool,
     /// egui's context, kept so a job elsewhere can ask for a repaint.
     ctx: egui::Context,
+
+    /// A close held back while work runs.
+    pub closing: Option<Closing>,
+    /// Whether a close goes through whatever is running.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    close_anyway: bool,
 
     opening_target: Option<Slot<Result<FlashAgent<Wire>>>>,
     opening_source: Option<Slot<Result<FlashAgent<Wire>>>>,
@@ -1000,6 +1016,8 @@ impl App {
             show_recovery: false,
             show_console: false,
             ctx,
+            closing: None,
+            close_anyway: false,
             opening_target: None,
             opening_source: None,
             ecnt_opening: None,
@@ -1138,7 +1156,7 @@ impl App {
 
     /// Report a failure where the next frame will show it.
     fn failed(&mut self, error: Error) {
-        self.session.last = Some(Err(error));
+        self.session.conclude(Err(error));
     }
 
     /// One turn of the frame loop's collection, for a test that has no frame loop.
@@ -1410,9 +1428,16 @@ impl App {
     ///
     /// Native only. A browser cannot scan a bus. It is handed the one device
     /// somebody picked, so there is nothing to poll.
+    ///
+    /// Not while a board is being opened either. An opening board's slot is empty
+    /// until its agent arrives, and a scan that missed the board in that moment
+    /// would forget the slot the agent is on its way to.
     #[cfg(not(target_arch = "wasm32"))]
     fn rescan(&mut self, now: f64) {
-        if !self.session.wants_rescan(now) {
+        if !self.session.wants_rescan(now)
+            || self.is_opening(Which::Target)
+            || self.is_opening(Which::Source)
+        {
             return;
         }
 
@@ -2233,12 +2258,16 @@ impl App {
     }
 
     /// Where the form says a write or a verify is aimed.
+    ///
+    /// A name aims only at a table this board has reported, and only where the
+    /// table holds it. The field keeps the name when the board is changed or its
+    /// table is rewritten, and a name nothing on screen offers would aim at a
+    /// partition nobody chose on this board.
     pub fn aim(&self) -> Option<Aim> {
         if self.form.by_name {
             let name = self.form.partition.trim();
-            if name.is_empty() {
-                return None;
-            }
+            let table = self.session.target.table.get()?;
+            table.find(name).ok()?;
             return Some(Aim::Partition(name.to_string()));
         }
         self.form.lba.trim().parse().ok().map(Aim::Lba)
@@ -3935,6 +3964,64 @@ impl App {
     }
 }
 
+/// Closing the window while work runs.
+///
+/// A job runs on a thread the process takes down with it. Closed under a write, the
+/// flash is left wherever that write stood: a block erased and not programmed, or a
+/// DFU download left open. So a close asked for while one runs is held, and the
+/// person is offered the choice.
+impl App {
+    /// Hold a close asked for while a job runs, and close once it has stopped.
+    ///
+    /// In a tab, the browser asks instead: it shows its own "leave site?" question
+    /// while work runs.
+    fn guard_close(&mut self, ctx: &egui::Context) {
+        let working = self.session.closing_stops_work();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = ctx;
+            platform::ask_before_leaving(working);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if working
+                && !self.close_anyway
+                && ctx.input(|input| input.viewport().close_requested())
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.closing.get_or_insert(Closing::Asking);
+            }
+            match self.closing {
+                // The work ended on its own while the question was up.
+                Some(Closing::Asking) if !working => self.closing = None,
+                Some(Closing::Stopping) if !working => {
+                    self.closing = None;
+                    self.close_anyway = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Stop the work at its next safe point, and close the window once it has.
+    pub fn stop_and_close(&mut self) {
+        self.session.cancel_work();
+        self.closing = Some(Closing::Stopping);
+    }
+
+    /// Keep the window, and the work in it.
+    pub fn stay_open(&mut self) {
+        self.closing = None;
+    }
+
+    /// Close now, whatever is running.
+    pub fn close_now(&mut self) {
+        self.close_anyway = true;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
 impl eframe::App for App {
     /// The window's background, tracking the theme.
     ///
@@ -3948,12 +4035,20 @@ impl eframe::App for App {
     }
 
     /// Everything that is not drawing.
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = self.now();
         self.collect(now);
+        self.guard_close(ctx);
 
         #[cfg(not(target_arch = "wasm32"))]
-        self.rescan(now);
+        {
+            self.rescan(now);
+            // A frame is drawn when something asks for one. A board plugged in
+            // while the pointer rests asks for nothing, so the next scan does.
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                crate::state::RESCAN_SECONDS,
+            ));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
