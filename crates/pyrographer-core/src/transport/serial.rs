@@ -126,10 +126,25 @@ impl SerialTransport {
     ///
     /// A port another program holds is refused with [`Error::Busy`], as
     /// [`SerialTransport`] describes.
+    ///
+    /// **Nothing about the line changes until the port is claimed.** A terminal's
+    /// settings belong to the device, not to one program's handle on it. Opened at
+    /// a rate, the port would be switched to that rate before the lock was asked.
+    /// A refusal as busy would then leave the program holding the lock running at
+    /// another rate. So the port is opened keeping its settings, claimed, and only
+    /// then made raw at `baud`.
     pub fn open_at(path: &str, baud: u32) -> Result<Self> {
-        let mut port = SerialPort::open(path, baud).map_err(|e| open_error(e, path))?;
+        let mut port =
+            SerialPort::open(path, serial2::KeepSettings).map_err(|e| open_error(e, path))?;
         #[cfg(unix)]
         let claim = claim(&port, path)?;
+        let mut settings = port.get_configuration().map_err(|e| open_error(e, path))?;
+        settings.set_raw();
+        settings
+            .set_baud_rate(baud)
+            .map_err(|e| open_error(e, path))?;
+        port.set_configuration(&settings)
+            .map_err(|e| open_error(e, path))?;
         port.set_read_timeout(READ_DEADLINE)
             .map_err(|e| open_error(e, path))?;
         port.set_write_timeout(WRITE_TIMEOUT)
@@ -597,6 +612,28 @@ mod tests {
 
         drop(first);
         SerialTransport::open(&path).expect("the claim ended with the transport");
+    }
+
+    /// An open refused as busy leaves the line as the program holding it set it.
+    /// The rate belongs to the device, so a refused open that had already set its
+    /// own would have changed the other program's.
+    #[test]
+    fn a_refused_open_leaves_the_holders_rate_alone() {
+        let (_near, path) = pty();
+        let first = SerialTransport::open_at(&path, 38_400).expect("the first open claims it");
+        let rate = |line: &SerialTransport| {
+            line.port
+                .get_configuration()
+                .and_then(|settings| settings.get_baud_rate())
+                .expect("the line's rate")
+        };
+        assert_eq!(rate(&first), 38_400);
+
+        assert!(matches!(
+            SerialTransport::open_at(&path, 115_200),
+            Err(Error::Busy(_))
+        ));
+        assert_eq!(rate(&first), 38_400, "the holder's line is as it set it");
     }
 
     /// The claim is the same lock tio and picocom take, so a lock another program

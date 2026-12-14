@@ -414,7 +414,9 @@ pub enum Error {
     /// was sent.
     ///
     /// The board computed its checksum with U-Boot's `crc32`, over the address and
-    /// length the transfer reported. Nothing was written to the board's storage.
+    /// length the transfer reported. The load is checked before anything that
+    /// writes storage runs, so this load reached no storage. In a vendor flash
+    /// write, the blocks before it were written and read back.
     LoadMismatch {
         /// Where the board holds what it loaded.
         address: u64,
@@ -440,6 +442,25 @@ pub enum Error {
         board: u32,
         /// The CRC-32 of the bytes held.
         held: u32,
+    },
+
+    /// A vendor flash block was erased, and the write that follows the erase did
+    /// not finish.
+    ///
+    /// The stock loader's `flash write` does not erase, so each block is erased
+    /// first. The block's bytes were in the board's RAM, checked by the board's own
+    /// `crc32`, before the erase ran. A failure after it leaves the block erased
+    /// and unwritten. A board whose loader is the only route to its flash can then
+    /// fail to boot after a power cycle. Only a programmer brings it back. One `flash write` typed at the prompt finishes the block.
+    BlockErased {
+        /// Where on the flash the block begins.
+        flash: u64,
+        /// How many bytes it holds.
+        len: u64,
+        /// The line that writes the checked bytes from RAM into the block.
+        write: String,
+        /// What stopped the write.
+        cause: Box<Error>,
     },
 
     /// An image read for a write is not the bytes its plan was made from.
@@ -701,10 +722,29 @@ impl Error {
             ),
             Error::LoadMismatch { .. } => Some(
                 "the board received other bytes than the file holds. U-Boot checks neither a TFTP \
-                 load nor a YMODEM one end to end, so damage on the way arrives unnoticed. Nothing \
-                 was written to the board's storage. Send the file again."
+                 load nor a YMODEM one end to end, so damage on the way arrives unnoticed. This \
+                 load reached no storage: it is checked before anything is written from it. In a \
+                 vendor flash write, the blocks before this one were written and read back. Send \
+                 the file again."
                     .to_string(),
             ),
+            Error::BlockErased { write, cause, .. } => {
+                let remapped = if matches!(**cause, Error::FlashRemapped { .. }) {
+                    " The vendor's flash layer also retired a block during this write, so it moved \
+                     data on its own. Verify the whole range afterwards, not this block alone."
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "do not power-cycle the board. The block reads as erased now, and the loader \
+                     that can write it again starts only from a flash that boots. Its bytes are \
+                     still in the board's RAM, checked. Close pyrographer's hold on the port, open \
+                     a terminal on the console (pyrographer term), press Ctrl-C until the prompt \
+                     answers, and type:\n\
+                     \n    {write}\n\n\
+                     Then open the board again and verify the range.{remapped}"
+                ))
+            }
             Error::ImageChanged { .. } => Some(
                 "nothing at or after that byte was written, and what the write laid down before \
                  it was read back. The file changed after the plan read it. Wait until it is \
@@ -992,6 +1032,13 @@ impl fmt::Display for Error {
                 f,
                 "the board's RAM at {address:#x} has a CRC-32 of {board:08x} over {bytes} bytes, \
                  and the bytes held from an earlier capture have {held:08x}"
+            ),
+            Error::BlockErased {
+                flash, len, cause, ..
+            } => write!(
+                f,
+                "the flash at {flash:#x} ({len:#x} bytes) was erased, and its write did not \
+                 finish: {cause}"
             ),
             Error::ImageChanged { offset } => write!(
                 f,

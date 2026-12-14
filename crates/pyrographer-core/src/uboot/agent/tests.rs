@@ -467,6 +467,36 @@ fn a_worn_page_stops_the_agent_and_every_command_after_it() {
     assert_eq!(board.commands().len(), typed, "nothing more was typed");
 }
 
+/// A write that fails after its block was erased says the block is erased and
+/// unwritten, and gives the line that finishes it, rather than advising a power
+/// cycle that could leave the board unable to boot.
+#[test]
+fn a_write_that_fails_after_the_erase_says_the_block_is_erased() {
+    let board = EcntBoard::unit1().with_faults(Faults {
+        failed_program: Some(0x60_0000),
+        ..Faults::default()
+    });
+    let mut agent = agent(&board);
+
+    let error = write(&mut agent, CHAINLOADER, &chainloader()).unwrap_err();
+    let Error::BlockErased {
+        flash,
+        len,
+        write,
+        cause,
+    } = &error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!((*flash, *len), (0x60_0000, 0x4_0000));
+    assert_eq!(write, "flash write 0x600000 0x40000 0x81800000");
+    assert!(matches!(**cause, Error::FlashRemapped { .. }), "{cause:?}");
+    let hint = error.hint().expect("a hint");
+    assert!(hint.contains("do not power-cycle"), "{hint}");
+    assert!(hint.contains(write.as_str()), "{hint}");
+    assert!(agent.is_desynchronized());
+}
+
 #[test]
 fn verify_compares_on_the_board_and_brings_no_block_back() {
     let image = chainloader();

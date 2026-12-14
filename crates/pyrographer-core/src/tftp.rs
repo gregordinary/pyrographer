@@ -723,6 +723,29 @@ pub struct UBootPull {
     pub bytes: u64,
 }
 
+/// Refuse a file name that cannot be typed into `tftpboot` as one argument.
+///
+/// The name goes onto U-Boot's command line, and U-Boot's shell reads it as a
+/// shell would. A `;` ends the command and starts another, so a file named
+/// `fw.bin;saveenv` would run `saveenv`. A space splits it into two arguments, a
+/// `:` makes the part before it a server address, and a `$` expands a variable.
+/// So the name is letters, digits, `.`, `_`, `-` and `/`, and nothing else. A
+/// name outside that set is served with `tftp serve` and loaded by typing the
+/// command by hand.
+fn typable_name(name: &str) -> Result<()> {
+    if let Some(bad) = name
+        .chars()
+        .find(|&c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')))
+    {
+        return Err(Error::InvalidRequest(format!(
+            "the file is named {name:?}, and {bad:?} cannot be typed into U-Boot's tftpboot as \
+             part of one name: U-Boot's shell would read it as more than a name. Serve it under \
+             a name of letters, digits, '.', '_', '-' and '/'"
+        )));
+    }
+    Ok(())
+}
+
 /// Load `file` into a board's RAM by its own `tftpboot`, served from `listener`,
 /// and check what landed.
 ///
@@ -775,6 +798,7 @@ pub async fn pull_through_uboot<S: Serial, N: Datagram>(
             listener.local.port()
         )));
     }
+    typable_name(&listener.name)?;
 
     let board = match request.board {
         Some(board) => {
@@ -3307,6 +3331,30 @@ mod tests {
         }));
         line.assert_drained();
         net.assert_drained();
+    }
+
+    /// A name U-Boot's shell would read as more than a name is refused before a
+    /// byte goes to the board: a `;` would run a second command, a space split the
+    /// name, a `:` name a server, and a `$` expand a variable.
+    #[test]
+    fn a_name_the_shell_would_split_is_never_typed() {
+        for name in [
+            "fw.bin;saveenv",
+            "two words.bin",
+            "host:fw.bin",
+            "$file",
+            "a\\b",
+        ] {
+            let error = typable_name(name).expect_err(name);
+            assert!(error.to_string().contains("tftpboot"), "{error}");
+        }
+        for name in [
+            "payload.bin",
+            "openwrt/sysupgrade-v25.12_6.bin",
+            "a-b_c.img",
+        ] {
+            typable_name(name).expect(name);
+        }
     }
 
     /// A request for another name is refused from a socket bound for the answer, and

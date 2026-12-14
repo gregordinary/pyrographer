@@ -938,9 +938,18 @@ impl<S: Serial, N: Datagram> UBootAgent<S, N> {
         self.prompt
             .flash(FlashCommand::Erase { flash, len })
             .await?;
+        // From here the block is erased and its bytes are only in RAM. A failure
+        // says so, and gives the line that finishes the block.
+        let write = FlashCommand::Write { flash, len, ram };
         self.prompt
-            .flash(FlashCommand::Write { flash, len, ram })
+            .flash(write)
             .await
+            .map_err(|cause| Error::BlockErased {
+                flash,
+                len,
+                write: write.command(),
+                cause: Box::new(cause),
+            })
     }
 
     /// Read the blocks from `lba` into RAM on the board, and compare them there with

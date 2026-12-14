@@ -139,6 +139,9 @@ pub struct Faults {
     pub worn_block: Option<u64>,
     /// A flash offset a write programs one bit wrong.
     pub bad_program: Option<u64>,
+    /// A flash offset whose block's write fails, with the vendor's `write fail at
+    /// page` line, after the block was erased.
+    pub failed_program: Option<u64>,
     /// How many `loady` transfers land with one byte wrong.
     pub garbled_loads: u32,
     /// A command `help` does not list.
@@ -626,6 +629,17 @@ impl Board {
                 self.say(&format!(
                     "write: src={ram:#x}, len={len:#x}, dst={flash:#x}\r\n"
                 ));
+                if let Some(at) = self.faults.failed_program
+                    && (flash..flash + len).contains(&at)
+                {
+                    self.faults.failed_program = None;
+                    self.say(&format!(
+                        "write fail at page {:#x}\r\nUpdate BMT success\r\n",
+                        at / self.chip.page
+                    ));
+                    self.say("ECNT> ");
+                    return;
+                }
                 let mut bytes = self.ram_mut(ram, len).to_vec();
                 if let Some(at) = self.faults.bad_program
                     && (flash..flash + len).contains(&at)
