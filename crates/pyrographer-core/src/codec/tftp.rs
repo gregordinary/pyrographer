@@ -191,9 +191,10 @@ pub struct Request<'a> {
 }
 
 impl Request<'_> {
-    /// The name as text, for a person to read.
+    /// The name as text, for a person to read, with each control character
+    /// replaced through [`printable`](super::printable).
     pub fn name_text(&self) -> String {
-        String::from_utf8_lossy(self.name).into_owned()
+        super::printable(&String::from_utf8_lossy(self.name))
     }
 
     /// Whether the mode is `octet`, the bytes as they are. RFC 1350 matches modes

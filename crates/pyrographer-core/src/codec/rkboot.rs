@@ -413,7 +413,8 @@ pub fn download_payload(data: &[u8]) -> Vec<u8> {
 ///
 /// The rule matches the GPT partition name's. Whatever follows the first NUL is
 /// padding. A malformed unit becomes the replacement character, not an error,
-/// because the name is only a label.
+/// because the name is only a label. A control character becomes one too, through
+/// [`printable`](super::printable), because the name is shown on a plan.
 fn utf16_name(bytes: &[u8]) -> String {
     let units = bytes
         .as_chunks::<2>()
@@ -422,9 +423,10 @@ fn utf16_name(bytes: &[u8]) -> String {
         .map(|&pair| u16::from_le_bytes(pair))
         .take_while(|&unit| unit != 0);
 
-    char::decode_utf16(units)
+    let name: String = char::decode_utf16(units)
         .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
-        .collect()
+        .collect();
+    super::printable(&name)
 }
 
 /// Read one byte at `offset`, or a malformed-file error.
@@ -606,6 +608,17 @@ mod tests {
             .collect();
         assert_eq!(names, ["FlashHead", "FlashData"]);
         assert_eq!(loader.flash_stages[0].data, [0x33, 0x34]);
+    }
+
+    /// A stage name is a label the container's author wrote, and it reaches a plan.
+    /// An escape sequence in one comes back with no control character left in it.
+    #[test]
+    fn a_stage_name_carries_no_control_character() {
+        let bytes = build(TAG_LDR, &[("Usb\x1b[2J\u{9b}A", &[1], 0)], &[], 0);
+        let loader = parse(&bytes).expect("parses");
+        let name = &loader.code_471[0].name;
+        assert!(!name.chars().any(char::is_control), "{name:?}");
+        assert_eq!(name, "Usb\u{fffd}[2J\u{fffd}A");
     }
 
     /// A container with no flash stages has an empty table, whatever stride its

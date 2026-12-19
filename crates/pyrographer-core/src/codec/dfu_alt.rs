@@ -198,7 +198,8 @@ pub fn parse_alts(
 /// the device gave it. The name is the first whitespace-separated token, and is
 /// required. An empty or all-whitespace string returns [`Error::Protocol`], because
 /// it came from the device. A partition with no name is a device fault, not a
-/// caller mistake.
+/// caller mistake. The name is shown to a person, so each control character in it
+/// is replaced, through [`printable`](crate::codec::printable).
 ///
 /// A size is read only from U-Boot's `raw <addr> <len>` form, where `<len>` carries
 /// a `0x` prefix or a size suffix. U-Boot's flash backends parse those fields as
@@ -230,7 +231,7 @@ pub fn parse_alt(index: u8, descriptor: &str) -> Result<AltSetting> {
 
     Ok(AltSetting {
         index,
-        name: (*name).to_string(),
+        name: crate::codec::printable(name),
         size,
     })
 }
@@ -296,6 +297,16 @@ mod tests {
         assert_eq!(alt.size, None);
         // Names-only reports no sector count, which a caller reads as "unknown".
         assert_eq!(alt.sectors(512), 0);
+    }
+
+    /// The device wrote the name, and a person reads it on a plan. An escape
+    /// sequence in it comes back with no control character left.
+    #[test]
+    fn a_name_carries_no_control_character() {
+        let alt = parse_alt(0, "boot\x1b[2J\u{9b}A raw 0x0 0x1000").expect("parses");
+        assert!(!alt.name.chars().any(char::is_control), "{:?}", alt.name);
+        assert_eq!(alt.name, "boot\u{fffd}[2J\u{fffd}A");
+        assert_eq!(alt.size, Some(0x1000));
     }
 
     /// The `raw <addr> <len>` form carries a byte length, and it is read as the

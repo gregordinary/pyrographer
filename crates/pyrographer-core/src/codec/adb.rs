@@ -172,18 +172,22 @@ pub struct Banner {
 
 impl Banner {
     /// Parse a banner.
+    ///
+    /// The device wrote every field, and the state and properties are shown to a
+    /// person, so each control character in them is replaced, through
+    /// [`printable`](crate::codec::printable).
     pub fn parse(bytes: &[u8]) -> Banner {
         let text = String::from_utf8_lossy(bytes);
         let text = text.trim_end_matches('\0');
         let mut fields = text.splitn(3, ':');
-        let state = fields.next().unwrap_or_default().to_string();
+        let state = crate::codec::printable(fields.next().unwrap_or_default());
         let _serial = fields.next();
         let properties = fields
             .next()
             .unwrap_or_default()
             .split(';')
             .filter_map(|pair| pair.split_once('='))
-            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .map(|(key, value)| (crate::codec::printable(key), crate::codec::printable(value)))
             .collect();
         Banner { state, properties }
     }
@@ -322,6 +326,22 @@ mod tests {
         let bare = Banner::parse(b"sideload::");
         assert_eq!(bare.state, "sideload");
         assert_eq!(bare.device(), None);
+    }
+
+    /// The device wrote the banner, and a person reads its state and its device on
+    /// a plan. An escape sequence in either comes back with no control character.
+    #[test]
+    fn a_banner_carries_no_control_character() {
+        let banner = Banner::parse(
+            b"side\x1b[2Jload::ro.product.device=dump\x1b]0x\x07ling;ro.product.mo\x9bdel=A\0",
+        );
+        let clean = |text: &str| !text.chars().any(char::is_control);
+        assert!(clean(&banner.state), "{:?}", banner.state);
+        for (key, value) in &banner.properties {
+            assert!(clean(key) && clean(value), "{key:?}={value:?}");
+        }
+        assert_eq!(banner.state, "side\u{fffd}[2Jload");
+        assert_eq!(banner.device(), Some("dump\u{fffd}]0x\u{fffd}ling"));
     }
 
     #[test]

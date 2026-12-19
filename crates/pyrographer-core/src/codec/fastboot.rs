@@ -109,8 +109,11 @@ impl Reply {
 /// Parse one reply packet.
 ///
 /// The text after the prefix is decoded as UTF-8, with any bytes that are not
-/// replaced, and with trailing NUL bytes removed. `TEXT` is NUL-terminated by the
-/// README, and some bootloaders pad other replies the same way **\[COMMUNITY\]**.
+/// replaced, and with trailing NUL bytes and line breaks removed. `TEXT` is
+/// NUL-terminated by the README, and some bootloaders pad other replies the same
+/// way **\[COMMUNITY\]**. Every reply's text is shown as one line, so each control
+/// character left in it but a tab is replaced, as [`shown`] says. A device's
+/// escape sequence then cannot rewrite a plan on the terminal that shows it.
 ///
 /// Four packets are a [`Protocol`](Error::Protocol) error:
 ///
@@ -135,9 +138,7 @@ pub fn parse_reply(bytes: &[u8]) -> Result<Reply> {
         )));
     }
     let (prefix, rest) = bytes.split_at(4);
-    let text = String::from_utf8_lossy(rest)
-        .trim_end_matches('\0')
-        .to_string();
+    let text = shown(String::from_utf8_lossy(rest).trim_end_matches(['\0', '\r', '\n']));
     match prefix {
         b"OKAY" => Ok(Reply::Okay(text)),
         b"FAIL" => Ok(Reply::Fail(text)),
@@ -160,6 +161,18 @@ pub fn parse_reply(bytes: &[u8]) -> Result<Reply> {
             String::from_utf8_lossy(other).escape_debug()
         ))),
     }
+}
+
+/// `text` with each control character but a tab replaced, through
+/// [`printable`](super::printable).
+///
+/// A bootloader can indent a line with a tab. A tab moves the cursor forward and
+/// rewrites nothing, so it is kept.
+pub fn shown(text: &str) -> String {
+    text.split('\t')
+        .map(super::printable)
+        .collect::<Vec<_>>()
+        .join("\t")
 }
 
 /// Read a number the way fastboot variables write one: `0x` and hex, or decimal.
@@ -227,6 +240,10 @@ pub struct PartitionVariable {
 impl Variables {
     /// Split one `getvar:all` line into a name and a value, or `None` for a line
     /// that names nothing.
+    ///
+    /// The device wrote both, so each control character in them but a tab is
+    /// replaced, as [`shown`] does. A line from [`parse_reply`] has none left
+    /// already.
     pub fn parse_line(line: &str) -> Option<(String, String)> {
         let line = line.trim();
         let (name, value) = match line.split_once(": ") {
@@ -237,7 +254,7 @@ impl Variables {
         if name.is_empty() || name.contains(char::is_whitespace) {
             return None;
         }
-        Some((name.to_string(), value.trim().to_string()))
+        Some((shown(name), shown(value.trim())))
     }
 
     /// The variables in `lines`, skipping any line that names nothing.
@@ -470,6 +487,39 @@ mod tests {
             Reply::Text("waiting for confirmation".to_string())
         );
         assert_eq!(parse_reply(b"DATA00001000").unwrap(), Reply::Data(0x1000));
+    }
+
+    /// A device writes every reply, and each is shown as a line. An escape sequence
+    /// in any of them comes back with no control character, and a trailing line
+    /// break is dropped rather than shown as a replacement character.
+    #[test]
+    fn a_reply_carries_no_control_character() {
+        for packet in [
+            &b"OKAYham\x1b[2Jmerhead"[..],
+            b"FAILno\x1b]0;x\x07pe\r\n",
+            b"INFOserialno: AB\x9bC\n",
+            b"TEXTwaiting\x08\x08\x08 for you\0",
+        ] {
+            let text = match parse_reply(packet).expect("parses") {
+                Reply::Okay(text) | Reply::Fail(text) | Reply::Info(text) | Reply::Text(text) => {
+                    text
+                }
+                Reply::Data(_) => unreachable!(),
+            };
+            assert!(!text.chars().any(char::is_control), "{text:?}");
+        }
+        assert_eq!(
+            parse_reply(b"FAILnope\r\n").unwrap(),
+            Reply::Fail("nope".to_string())
+        );
+        assert_eq!(
+            Variables::parse_line("serial\u{1b}no: AB\u{9b}C"),
+            Some(("serial\u{fffd}no".to_string(), "AB\u{fffd}C".to_string()))
+        );
+        assert_eq!(
+            parse_reply(b"INFO\tDevice tampered: false").unwrap(),
+            Reply::Info("\tDevice tampered: false".to_string())
+        );
     }
 
     #[test]
