@@ -247,6 +247,17 @@ pub trait Transport {
     /// wait has to be asked for up front.
     async fn read_bulk_within(&mut self, len: usize, deadline: Duration) -> Result<Vec<u8>>;
 
+    /// The serial-number string of the device this transport is open on, where
+    /// it presents one, as [`DeviceInfo::serial`](crate::discovery::DeviceInfo::serial)
+    /// holds it.
+    ///
+    /// It is how a driver names the device it is talking to when the protocol
+    /// itself carries no name. ADB is one: adbd leaves its banner's serial field
+    /// empty, and a phone's serial number reaches the host in this string. Every
+    /// implementation answers for itself, and a wrapper answers for the device it
+    /// wraps.
+    fn serial_number(&self) -> Option<&str>;
+
     /// Select an alt-setting on an interface, so the next transfer addresses
     /// what that alt-setting names.
     ///
@@ -305,6 +316,10 @@ impl<T: Transport + ?Sized> Transport for &mut T {
 
     async fn read_bulk_within(&mut self, len: usize, deadline: Duration) -> Result<Vec<u8>> {
         (**self).read_bulk_within(len, deadline).await
+    }
+
+    fn serial_number(&self) -> Option<&str> {
+        (**self).serial_number()
     }
 
     async fn select_alt_setting(&mut self, interface: u16, alt: u8) -> Result<()> {
@@ -790,6 +805,7 @@ pub mod testing {
         steps: VecDeque<Step>,
         control_deadlines: Vec<Duration>,
         may_stop_early: bool,
+        serial: Option<String>,
     }
 
     impl Drop for ScriptedTransport {
@@ -808,6 +824,7 @@ pub mod testing {
                 steps: steps.into(),
                 control_deadlines: Vec::new(),
                 may_stop_early: false,
+                serial: None,
             }
         }
 
@@ -815,6 +832,14 @@ pub mod testing {
         /// partway through what a device would go on to say.
         pub fn may_stop_early(mut self) -> Self {
             self.may_stop_early = true;
+            self
+        }
+
+        /// Present `serial` as the device's serial-number string, which
+        /// [`Transport::serial_number`] reports. A script presents none until
+        /// given one.
+        pub fn with_serial(mut self, serial: &str) -> Self {
+            self.serial = Some(serial.to_string());
             self
         }
 
@@ -844,6 +869,10 @@ pub mod testing {
     impl Transport for ScriptedTransport {
         type Line = ScriptedSerial;
         type Net = ScriptedNetwork;
+
+        fn serial_number(&self) -> Option<&str> {
+            self.serial.as_deref()
+        }
 
         async fn control_within(
             &mut self,

@@ -162,6 +162,13 @@ pub fn sideload_service(size: u64) -> String {
 /// The banner reads `<state>:<serial>:<properties>`, the properties being
 /// `key=value` pairs separated by `;` **\[DOC\]** (`adb.cpp`). The state is
 /// `device` for a running phone, `recovery`, `sideload` or `rescue`.
+///
+/// adbd writes the serial field empty, as `<state>::<properties>` **\[DOC\]**
+/// (`get_connection_string`). A phone's serial number reaches the host in its USB
+/// serial string instead, which [`Transport::serial_number`] reports and a
+/// sideload plan records. So the banner keeps no serial.
+///
+/// [`Transport::serial_number`]: crate::transport::Transport::serial_number
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Banner {
     /// What the device is doing: `device`, `recovery`, `sideload`, `rescue`.

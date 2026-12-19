@@ -7952,6 +7952,10 @@ fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
                         ui.monospace(plan.banner.device().unwrap_or(not_reported));
                         ui.end_row();
 
+                        ui.label("serial");
+                        ui.monospace(plan.serial.as_deref().unwrap_or(not_reported));
+                        ui.end_row();
+
                         ui.label("package");
                         ui.monospace(match &app.session.image {
                             Some(image) => format!("{} ({})", image.name, human_bytes(plan.size)),
@@ -9090,6 +9094,7 @@ mod tests {
             bus_id: "003".to_string(),
             device_address: address,
             port_chain: Vec::new(),
+            serial: None,
         }
     }
 
@@ -12227,6 +12232,7 @@ mod tests {
             bus_id: "003".to_string(),
             device_address: 14,
             port_chain: Vec::new(),
+            serial: None,
         };
         fastboot.session.devices_seen(vec![phone.clone()], 0.0);
         fastboot.session.select_target(phone.clone(), phone);
@@ -12244,6 +12250,7 @@ mod tests {
             bus_id: "003".to_string(),
             device_address: 15,
             port_chain: Vec::new(),
+            serial: None,
         };
         sideload.session.devices_seen(vec![recovery.clone()], 0.0);
         sideload.session.select_target(recovery.clone(), recovery);
@@ -13136,6 +13143,7 @@ mod tests {
             bus_id: "003".to_string(),
             device_address: 21,
             port_chain: Vec::new(),
+            serial: None,
         };
         app.session.devices_seen(vec![phone.clone()], 0.0);
         app.session.select_target(phone.clone(), phone);
@@ -13214,6 +13222,7 @@ mod tests {
             bus_id: "003".to_string(),
             device_address: 21,
             port_chain: Vec::new(),
+            serial: None,
         };
         app.session.devices_seen(vec![phone.clone()], 0.0);
         app.session.select_target(phone.clone(), phone.clone());
@@ -13273,6 +13282,7 @@ mod tests {
             bus_id: "003".to_string(),
             device_address: 22,
             port_chain: Vec::new(),
+            serial: None,
         };
         app.session.devices_seen(vec![phone.clone()], 0.0);
         app.session.select_target(phone.clone(), phone.clone());
@@ -13296,6 +13306,7 @@ mod tests {
         app.session.android_pending = Some(state::AndroidPending {
             plan: AndroidPlan::Sideload(pyrographer_core::adb::SideloadPlan {
                 size: 1 << 30,
+                serial: None,
                 banner: pyrographer_core::codec::adb::Banner::parse(
                     b"sideload::ro.product.device=dumpling;",
                 ),
@@ -13343,6 +13354,7 @@ mod tests {
             bus_id: "003".to_string(),
             device_address: 24,
             port_chain: Vec::new(),
+            serial: None,
         };
         app.session.devices_seen(vec![phone.clone()], 0.0);
         app.session.select_target(phone.clone(), phone.clone());

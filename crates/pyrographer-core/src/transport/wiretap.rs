@@ -117,6 +117,10 @@ impl<T: Transport> Transport for Wiretap<'_, T> {
         Ok(bytes)
     }
 
+    fn serial_number(&self) -> Option<&str> {
+        self.line.serial_number()
+    }
+
     // Forwarded rather than left to the default, because the browser's transport
     // replaces the default request with a call of its own.
     async fn select_alt_setting(&mut self, interface: u16, alt: u8) -> Result<()> {

@@ -260,6 +260,7 @@ pyrographer sideload lineage-22.1-20260901-nightly-dumpling-signed.zip
 Device:       18d1:d001  003:22 (ADB)
 State:        sideload
 Phone says:   dumpling
+Serial:       2f1c3a9b
 Package:      lineage-22.1-20260901-nightly-dumpling-signed.zip (1.21 GiB)
 Package for:  dumpling
 
@@ -269,9 +270,12 @@ one it cannot check.
 Proceed? [y/N]
 ```
 
-The plan names the state the phone connected in, the device it says it is, and the device the
-package names in its own metadata. A phone that is not in recovery's sideload is refused before
-anything is sent, and the refusal says which menu entries start it.
+The plan names the state the phone connected in, the device it says it is, and its serial number.
+It also names the device the package names in its own metadata. A phone that is not in recovery's sideload is
+refused before anything is sent, and the refusal says which menu entries start it. The serial
+number is the phone's USB serial string, because recovery's ADB names none of its own `[DOC]`.
+A sideload is sent only to the phone with that serial number. A phone with another, or with none
+where the planned phone had one, is refused.
 
 If the package names its devices and the phone says it is none of them, the plan warns you. It is
 not refused, because one build can serve phones whose recovery gives another name. Recovery makes

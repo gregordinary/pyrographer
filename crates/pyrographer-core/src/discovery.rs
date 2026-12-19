@@ -293,8 +293,10 @@ pub struct DeviceInfo {
     /// The mode the device is in.
     pub mode: Mode,
     /// The bus the device is on. Together with
-    /// [`device_address`](Self::device_address), it identifies the device well
-    /// enough to open it.
+    /// [`device_address`](Self::device_address), it says where to open the device.
+    /// An address is reused once a device leaves the bus, so the open compares
+    /// the device it finds there with this description first
+    /// ([`changed_from`](Self::changed_from)).
     ///
     /// **Empty in a browser**, which has no bus to name. There, the `device` field
     /// identifies a board. It is web only, so a native rustdoc does not show it.
@@ -312,6 +314,14 @@ pub struct DeviceInfo {
     /// side of a re-enumeration. **Empty in a browser**, and on a platform whose
     /// USB stack reports no port chain.
     pub port_chain: Vec<u8>,
+    /// The device's serial-number string, where it presents one and the
+    /// operating system or browser reports it, with each control character
+    /// replaced through [`printable`](crate::codec::printable).
+    ///
+    /// It tells two devices apart, and on some boards it tells little. Every
+    /// Rockchip loader presents the same text, and a BootROM presents none. A
+    /// phone's is its own serial number.
+    pub serial: Option<String>,
     /// The device object the browser handed over. **Web only.**
     ///
     /// Natively, a board is a place: [`bus_id`](Self::bus_id) and
@@ -342,6 +352,58 @@ impl DeviceInfo {
         self.vendor == Vendor::Rockchip
             && matches!(self.mode, Mode::Maskrom | Mode::Loader)
             && self.bcd_usb & 1 == 0
+    }
+
+    /// What differs between this description and `now`, a fresh one of the
+    /// device at the same place, in the words a refusal uses. `None` when they
+    /// describe one device.
+    ///
+    /// A bus address is reused once a device leaves the bus. A description left
+    /// on a screen or held by a plan can then name another device's place. The
+    /// comparison covers what a listing reads without opening the device. That is
+    /// the vendor and product IDs, `bcdUSB`, the mode's Android interface, the hub
+    /// ports and the serial string. The last two are compared where both
+    /// descriptions carry one, because a platform can report neither. Two identical boards that present no serial string, swapped
+    /// on one hub port, compare as one device.
+    pub fn changed_from(&self, now: &DeviceInfo) -> Option<String> {
+        let id = |info: &DeviceInfo| format!("{:04x}:{:04x}", info.vendor_id, info.product_id);
+        if (self.vendor_id, self.product_id) != (now.vendor_id, now.product_id) {
+            return Some(format!(
+                "It was listed as USB device {}, and the device there now is {}",
+                id(self),
+                id(now)
+            ));
+        }
+        if self.bcd_usb != now.bcd_usb {
+            return Some(format!(
+                "It was listed with bcdUSB {:#06x}, and the device there now reports {:#06x}",
+                self.bcd_usb, now.bcd_usb
+            ));
+        }
+        if self.mode.interface() != now.mode.interface() {
+            return Some(format!(
+                "It was listed in {} mode, and the device there now is in {} mode",
+                self.mode.name(),
+                now.mode.name()
+            ));
+        }
+        if !self.port_chain.is_empty()
+            && !now.port_chain.is_empty()
+            && self.port_chain != now.port_chain
+        {
+            return Some(format!(
+                "It was listed on hub ports {:?}, and the device there now is on {:?}",
+                self.port_chain, now.port_chain
+            ));
+        }
+        if let (Some(was), Some(is)) = (&self.serial, &now.serial)
+            && was != is
+        {
+            return Some(format!(
+                "It was listed with serial number {was}, and the device there now has {is}"
+            ));
+        }
+        None
     }
 }
 
@@ -424,52 +486,67 @@ pub fn list() -> Result<Vec<DeviceInfo>> {
         .wait()
         .map_err(|e| Error::Transport(format!("cannot list USB devices: {e}")))?;
 
-    Ok(devices
-        .filter_map(|dev| {
-            let interfaces: Vec<InterfaceClass> = dev
-                .interfaces()
-                .map(|interface| {
-                    InterfaceClass::new(
-                        interface.class(),
-                        interface.subclass(),
-                        interface.protocol(),
-                    )
-                })
-                .collect();
-            let (vendor, mode) = classify(
-                dev.vendor_id(),
-                dev.product_id(),
-                dev.usb_version(),
-                serial_string(&dev).as_deref(),
-                &interfaces,
-            )?;
-            Some(DeviceInfo {
-                vendor,
-                vendor_id: dev.vendor_id(),
-                product_id: dev.product_id(),
-                bcd_usb: dev.usb_version(),
-                mode,
-                bus_id: dev.bus_id().to_string(),
-                device_address: dev.device_address(),
-                port_chain: port_chain(&dev),
-            })
-        })
-        .collect())
+    Ok(devices.filter_map(|dev| describe(&dev)).collect())
 }
 
-/// A Rockchip device's serial-number string, or `None`.
+/// Describe one device on the bus, or `None` for one no backend claims.
+///
+/// [`list`] runs it over every device, and the native USB open runs it over the
+/// device it finds at a listed address, to compare the two
+/// ([`DeviceInfo::changed_from`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn describe(dev: &nusb::DeviceInfo) -> Option<DeviceInfo> {
+    let interfaces: Vec<InterfaceClass> = dev
+        .interfaces()
+        .map(|interface| {
+            InterfaceClass::new(
+                interface.class(),
+                interface.subclass(),
+                interface.protocol(),
+            )
+        })
+        .collect();
+    // Only the Rockchip rule reads the string, so it is fetched before the
+    // classification for a Rockchip device alone, and after it for a device a
+    // backend has claimed.
+    let rockchip_serial = (dev.vendor_id() == ROCKCHIP_VID)
+        .then(|| serial_string(dev))
+        .flatten();
+    let (vendor, mode) = classify(
+        dev.vendor_id(),
+        dev.product_id(),
+        dev.usb_version(),
+        rockchip_serial.as_deref(),
+        &interfaces,
+    )?;
+    let serial = match rockchip_serial {
+        Some(serial) => Some(serial),
+        None if dev.vendor_id() == ROCKCHIP_VID => None,
+        None => serial_string(dev),
+    };
+    Some(DeviceInfo {
+        vendor,
+        vendor_id: dev.vendor_id(),
+        product_id: dev.product_id(),
+        bcd_usb: dev.usb_version(),
+        mode,
+        bus_id: dev.bus_id().to_string(),
+        device_address: dev.device_address(),
+        port_chain: port_chain(dev),
+        serial: serial.map(|text| crate::codec::printable(&text)),
+    })
+}
+
+/// A device's serial-number string, or `None`.
 ///
 /// Linux and macOS cache the string as they enumerate, so this does no device
 /// I/O there. Windows usually caches it too, and where it has not, the string is
 /// fetched from the hub without opening the device. A fetch that fails reads as
 /// no string, which leaves an even flag classified as maskrom and settled by the
-/// probe, as it was before the string was read. Only [`classify_rockchip`] reads
-/// the string, so only a Rockchip device is asked.
+/// probe. It is asked of a Rockchip device and of a device a backend has
+/// claimed, and of no other device on the bus.
 #[cfg(not(target_arch = "wasm32"))]
 fn serial_string(device: &nusb::DeviceInfo) -> Option<String> {
-    if device.vendor_id() != ROCKCHIP_VID {
-        return None;
-    }
     device.get_serial_number_string().wait().ok().flatten()
 }
 
@@ -676,6 +753,9 @@ pub fn describe_webusb(device: &web_sys::UsbDevice) -> Result<DeviceInfo> {
         bus_id: String::new(),
         device_address: 0,
         port_chain: Vec::new(),
+        serial: device
+            .serial_number()
+            .map(|text| crate::codec::printable(&text)),
         device: device.clone(),
     })
 }
@@ -799,6 +879,64 @@ mod tests {
         );
     }
 
+    /// A device at a reused address is another device when any fact a listing reads
+    /// differs. The hub ports and the serial string count only where both
+    /// descriptions carry one, because a platform can report neither.
+    #[test]
+    fn a_device_at_a_reused_address_is_compared_by_what_a_listing_reads() {
+        let listed = DeviceInfo {
+            port_chain: vec![1, 4],
+            serial: Some("A5010-1".to_string()),
+            ..rockchip(0x0201, Mode::Loader)
+        };
+        assert_eq!(listed.changed_from(&listed.clone()), None);
+
+        let other_product = DeviceInfo {
+            product_id: 0x330c,
+            ..listed.clone()
+        };
+        let other_flag = DeviceInfo {
+            bcd_usb: 0x0200,
+            ..listed.clone()
+        };
+        let other_ports = DeviceInfo {
+            port_chain: vec![1, 3],
+            ..listed.clone()
+        };
+        let other_serial = DeviceInfo {
+            serial: Some("A5010-2".to_string()),
+            ..listed.clone()
+        };
+        let phone = DeviceInfo {
+            vendor: Vendor::Android,
+            mode: Mode::Adb,
+            ..listed.clone()
+        };
+        let in_fastboot = DeviceInfo {
+            mode: Mode::Fastboot,
+            ..phone.clone()
+        };
+        for (now, names) in [
+            (&other_product, "2207:330c"),
+            (&other_flag, "0x0200"),
+            (&other_ports, "[1, 3]"),
+            (&other_serial, "A5010-2"),
+        ] {
+            let changed = listed.changed_from(now).expect("another device");
+            assert!(changed.contains(names), "{changed}");
+        }
+        let changed = phone.changed_from(&in_fastboot).expect("another mode");
+        assert!(changed.contains("fastboot"), "{changed}");
+
+        let unreported = DeviceInfo {
+            port_chain: Vec::new(),
+            serial: None,
+            ..listed.clone()
+        };
+        assert_eq!(listed.changed_from(&unreported), None);
+        assert_eq!(unreported.changed_from(&listed), None);
+    }
+
     /// A Rockchip device with these descriptors, for the probe rule.
     fn rockchip(bcd_usb: u16, mode: Mode) -> DeviceInfo {
         DeviceInfo {
@@ -810,6 +948,7 @@ mod tests {
             bus_id: "001".to_string(),
             device_address: 5,
             port_chain: Vec::new(),
+            serial: None,
         }
     }
 

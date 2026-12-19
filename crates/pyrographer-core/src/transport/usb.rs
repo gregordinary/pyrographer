@@ -86,6 +86,8 @@ pub struct UsbTransport {
     /// alone and has none. The bulk methods then refuse, rather than reach for a
     /// pipe that was never claimed.
     bulk: Option<BulkPipes>,
+    /// The device's serial-number string, as the listing at the open read it.
+    serial: Option<String>,
 }
 
 /// The two bulk endpoints a boot-protocol device uses.
@@ -98,18 +100,45 @@ struct BulkPipes {
     delimit_writes: bool,
 }
 
-/// Find the device a [`DeviceInfo`] describes on the bus, and open it.
-fn open_device(info: &DeviceInfo) -> Result<nusb::Device> {
-    let device_info = nusb::list_devices()
+/// Find the device a [`DeviceInfo`] describes on the bus, check that it is that
+/// device, and open it. Returns the device with the fresh description the check
+/// read.
+///
+/// A bus address is reused once a device leaves it, so the description a caller
+/// holds can name a place another device has since taken. The device found there
+/// is described again, as the listing describes it, and one that differs from the
+/// caller's ([`DeviceInfo::changed_from`]) is refused before it is opened. Nothing
+/// is claimed on a device nobody picked, and no interface is chosen from a stale
+/// mode.
+fn open_device(info: &DeviceInfo) -> Result<(nusb::Device, DeviceInfo)> {
+    let found = nusb::list_devices()
         .wait()
         .map_err(|e| Error::Transport(format!("cannot list USB devices: {e}")))?
         .find(|d| d.bus_id() == info.bus_id && d.device_address() == info.device_address)
         .ok_or(Error::DeviceNotFound)?;
 
-    device_info
+    let place = format!("{}:{:03}", info.bus_id, info.device_address);
+    let now = crate::discovery::describe(&found).ok_or_else(|| {
+        Error::InvalidRequest(format!(
+            "the device at {place} is not the one that was listed: the device there now is \
+             {:04x}:{:04x}, which pyrographer has no backend for. List the devices again and \
+             pick it again",
+            found.vendor_id(),
+            found.product_id()
+        ))
+    })?;
+    if let Some(changed) = info.changed_from(&now) {
+        return Err(Error::InvalidRequest(format!(
+            "the device at {place} is not the one that was listed. {changed}. List the devices \
+             again and pick it again"
+        )));
+    }
+
+    let device = found
         .open()
         .wait()
-        .map_err(|e| open_error(e, info.vendor_id, info.product_id))
+        .map_err(|e| open_error(e, info.vendor_id, info.product_id))?;
+    Ok((device, now))
 }
 
 impl UsbTransport {
@@ -121,7 +150,7 @@ impl UsbTransport {
     /// that opens the device, so a missing udev rule surfaces here as
     /// [`Error::AccessDenied`]. The error carries a hint that says how to fix it.
     pub async fn open(info: &DeviceInfo) -> Result<Self> {
-        let device = open_device(info)?;
+        let (device, now) = open_device(info)?;
 
         let config = device
             .active_configuration()
@@ -149,7 +178,7 @@ impl UsbTransport {
             .wait()
             .map_err(|e| open_error(e, info.vendor_id, info.product_id))?;
 
-        Self::over_pair(interface, pair, false)
+        Self::over_pair(interface, pair, false, now.serial)
     }
 
     /// Open an Android device's fastboot or ADB interface, and claim its bulk pair.
@@ -171,7 +200,7 @@ impl UsbTransport {
                 info.mode.name()
             ))
         })?;
-        let device = open_device(info)?;
+        let (device, now) = open_device(info)?;
 
         let config = device
             .active_configuration()
@@ -195,12 +224,17 @@ impl UsbTransport {
                 other => other,
             })?;
 
-        Self::over_pair(interface, pair, info.mode == Mode::Adb)
+        Self::over_pair(interface, pair, info.mode == Mode::Adb, now.serial)
     }
 
     /// Finish an open over a claimed interface: select the pair's alternate
     /// setting, and open its two endpoints.
-    fn over_pair(interface: Interface, pair: BulkPair, delimit_writes: bool) -> Result<Self> {
+    fn over_pair(
+        interface: Interface,
+        pair: BulkPair,
+        delimit_writes: bool,
+        serial: Option<String>,
+    ) -> Result<Self> {
         // A claim leaves the interface on alternate setting 0, so a pair declared
         // on any other setting has to be selected or the endpoints below open
         // against a setting that does not carry them. It happens here, before
@@ -241,6 +275,7 @@ impl UsbTransport {
                 bulk_out,
                 delimit_writes,
             }),
+            serial,
         })
     }
 
@@ -258,7 +293,7 @@ impl UsbTransport {
     /// endpoint-0 control uploaded the loader end to end at ~455 KiB/s. The
     /// `0x0472` jump then re-enumerated the board in loader mode.
     pub async fn open_maskrom(info: &DeviceInfo) -> Result<Self> {
-        let device = open_device(info)?;
+        let (device, now) = open_device(info)?;
 
         let interface = device
             .detach_and_claim_interface(0)
@@ -268,6 +303,7 @@ impl UsbTransport {
         Ok(Self {
             interface,
             bulk: None,
+            serial: now.serial,
         })
     }
 
@@ -296,7 +332,7 @@ impl UsbTransport {
     /// settles what an Ingenic U-Boot's descriptors say: the class it declares, and
     /// the strings it sets.
     pub async fn open_dfu(info: &DeviceInfo) -> Result<DfuOpen<Self>> {
-        let device = open_device(info)?;
+        let (device, now) = open_device(info)?;
 
         // A gadget with no driver bound often has no configuration set, and an
         // unconfigured device has no interface to claim. The first configuration it
@@ -379,6 +415,7 @@ impl UsbTransport {
             transport: Self {
                 interface,
                 bulk: None,
+                serial: now.serial,
             },
             interface: u16::from(interface_number),
             functional,
@@ -518,6 +555,10 @@ fn transfer_error(err: TransferError, what: &'static str, waited: Duration) -> E
 impl Transport for UsbTransport {
     type Line = super::SerialTransport;
     type Net = super::UdpTransport;
+
+    fn serial_number(&self) -> Option<&str> {
+        self.serial.as_deref()
+    }
 
     async fn control_within(&mut self, req: Control<'_>, deadline: Duration) -> Result<Vec<u8>> {
         match req {
@@ -726,6 +767,7 @@ mod tests {
             bus_id: "no-such-bus".to_string(),
             device_address: 0,
             port_chain: Vec::new(),
+            serial: None,
         };
 
         let opened = pollster::block_on(UsbTransport::open(&ghost));
@@ -756,6 +798,7 @@ mod tests {
             bus_id: "no-such-bus".to_string(),
             device_address: 0,
             port_chain: Vec::new(),
+            serial: None,
         };
         let opened = pollster::block_on(UsbTransport::open_android(&board));
         assert!(matches!(opened, Err(Error::InvalidRequest(_))));

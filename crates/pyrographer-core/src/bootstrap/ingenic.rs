@@ -1148,6 +1148,7 @@ mod tests {
             bus_id: "3".to_string(),
             device_address: address,
             port_chain,
+            serial: None,
         }
     }
 

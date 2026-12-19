@@ -114,6 +114,13 @@ impl<T: Transport> Adb<T> {
         &self.banner
     }
 
+    /// The phone's serial number: its USB serial string, as the transport
+    /// reports it. The banner's serial field is empty, because adbd writes none
+    /// **\[DOC\]**.
+    pub fn serial_number(&self) -> Option<&str> {
+        self.transport.serial_number()
+    }
+
     /// The most one write carries in this session.
     pub fn max_payload(&self) -> usize {
         self.max_payload
@@ -212,7 +219,7 @@ impl<T: Transport> Adb<T> {
     ///
     /// The image is checked against the plan's length first, so a file changed
     /// since the plan is not sent. Neither is one planned for a phone that connected
-    /// as another device, or in another state.
+    /// with another serial number, as another device, or in another state.
     ///
     /// A cancel stops the transfer between blocks, and recovery is then left waiting,
     /// so the conversation is over. It cannot interrupt a wait for recovery's next
@@ -235,6 +242,21 @@ impl<T: Transport> Adb<T> {
                 "the package is {size} bytes now, and it was {} when the sideload was planned. \
                  Plan it again",
                 plan.size
+            )));
+        }
+        // Two phones of one model differ in their serial numbers alone. One named on
+        // one side and not on the other is a different answer, not a missing one.
+        let serial = self.serial_number();
+        if serial != plan.serial.as_deref() {
+            let said = |serial: Option<&str>| match serial {
+                Some(serial) => format!("serial number {serial}"),
+                None => "no serial number".to_string(),
+            };
+            return Err(Error::InvalidRequest(format!(
+                "the phone connected with {}, and the sideload was planned for one with {}. Plan \
+                 it again for the phone that is connected now",
+                said(serial),
+                said(plan.serial.as_deref())
             )));
         }
         // A device the plan or the phone leaves unnamed says nothing either way.
@@ -423,6 +445,11 @@ pub enum PackageDevices {
 pub struct SideloadPlan {
     /// The package's length.
     pub size: u64,
+    /// The phone's serial number, from its USB serial string
+    /// ([`Adb::serial_number`]). `None` for a phone that presents none, which
+    /// leaves two phones of one model told apart by nothing but their place on
+    /// the bus.
+    pub serial: Option<String>,
     /// What the device said as it connected.
     pub banner: Banner,
     /// The devices the package names.
@@ -460,6 +487,7 @@ pub async fn plan_sideload<T: Transport>(
 ) -> Result<SideloadPlan> {
     Ok(SideloadPlan {
         size: image.size(),
+        serial: adb.serial_number().map(str::to_string),
         banner: adb.banner().clone(),
         package: package_devices(image).await?,
     })
@@ -713,6 +741,7 @@ mod tests {
         };
         SideloadPlan {
             size,
+            serial: None,
             banner: Banner::parse(banner.as_bytes()),
             package,
         }
@@ -858,6 +887,51 @@ mod tests {
         ))
         .expect_err("another phone");
         assert!(error.to_string().contains("cheeseburger"), "{error}");
+        adb.into_transport().assert_drained();
+    }
+
+    /// Two phones of one model, in one state, differ in their serial numbers alone.
+    /// A sideload planned for one is not sent to the other, and a serial number on
+    /// one side with none on the other is a difference, not a match.
+    #[test]
+    fn a_sideload_planned_for_a_phone_with_another_serial_number_is_not_sent() {
+        for (planned, now) in [
+            (Some("A5010-1"), Some("A5010-2")),
+            (Some("A5010-1"), None),
+            (None, Some("A5010-2")),
+        ] {
+            let mut image = vec![0u8; 10];
+            let mut transport = ScriptedTransport::new(connection("dumpling", 4096));
+            if let Some(now) = now {
+                transport = transport.with_serial(now);
+            }
+            let mut adb = pollster::block_on(Adb::connect(transport)).unwrap();
+            let mut plan = plan(10, "sideload", Some("dumpling"), PackageDevices::NoneNamed);
+            plan.serial = planned.map(str::to_string);
+            let error = pollster::block_on(adb.sideload(
+                plan.confirm(),
+                &mut image,
+                &mut |_| {},
+                &Cancel::new(),
+            ))
+            .expect_err("another phone");
+            let text = error.to_string();
+            assert!(text.contains("serial number"), "{text}");
+            if planned.is_none() || now.is_none() {
+                assert!(text.contains("no serial number"), "{text}");
+            }
+            adb.into_transport().assert_drained();
+        }
+    }
+
+    /// The plan records the serial number the phone presents.
+    #[test]
+    fn a_sideload_plan_records_the_phones_serial_number() {
+        let transport = ScriptedTransport::new(connection("dumpling", 4096)).with_serial("A5010-1");
+        let adb = pollster::block_on(Adb::connect(transport)).unwrap();
+        let mut package = crate::codec::zip::tests::build(&[("payload.bin", b"0123")], b"");
+        let plan = pollster::block_on(plan_sideload(&adb, &mut package)).expect("plans");
+        assert_eq!(plan.serial.as_deref(), Some("A5010-1"));
         adb.into_transport().assert_drained();
     }
 

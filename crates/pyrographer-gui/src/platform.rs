@@ -415,11 +415,16 @@ mod native {
 
     /// Whether two handles name the same board.
     ///
-    /// It compares the bus and the address, which tell two identical boards apart.
-    /// The product ID cannot, because identical boards share one. A maskrom board
-    /// reports a generic serial or none at all.
+    /// The bus and the address tell two identical boards apart, which the product
+    /// ID cannot, because identical boards share one. An address is reused once a
+    /// device leaves the bus, so the two handles must also describe one device
+    /// ([`DeviceInfo::changed_from`]): the IDs, the mode's interface, the hub ports
+    /// and the serial string, where both carry them. A board replugged as another
+    /// at the same address is not the board a plan was made for.
     pub fn same_board(one: &Handle, other: &Handle) -> bool {
-        one.bus_id == other.bus_id && one.device_address == other.device_address
+        one.bus_id == other.bus_id
+            && one.device_address == other.device_address
+            && one.changed_from(other).is_none()
     }
 
     /// Bind what an Ingenic boot ROM said about the chip to the port its board is

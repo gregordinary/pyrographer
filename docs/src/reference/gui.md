@@ -288,8 +288,8 @@ Android gate.
 
 For an unlock, the gate names the device, its product and serial, whether it reports itself
 unlocked now, and the exact command the unlock sends. Below them is the warning that the phone is
-erased. For a sideload, it names the state the phone connected in, the device it says it is, the
-package, and the devices the package names. For a flash, it names the partition, its slot and
+erased. For a sideload, it names the state the phone connected in, the device it says it is, and
+its serial number. It names the package and the devices the package names. For a flash, it names the partition, its slot and
 what it holds. It names the image, what it is, and how many downloads it takes, and says the
 write is not read back.
 

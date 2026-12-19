@@ -52,6 +52,7 @@ fn a_device(bus: &str, address: u8) -> DeviceInfo {
         bus_id: bus.to_string(),
         device_address: address,
         port_chain: Vec::new(),
+        serial: None,
     }
 }
 
@@ -3466,6 +3467,7 @@ fn a_phone(address: u8) -> DeviceInfo {
         bus_id: "003".to_string(),
         device_address: address,
         port_chain: Vec::new(),
+        serial: None,
     }
 }
 

@@ -7538,6 +7538,7 @@ mod tests {
             bus_id: "001".to_string(),
             device_address: address,
             port_chain: vec![1, 4],
+            serial: None,
         };
         let board = device(Mode::BootRom, 7);
         let magic = CpuInfo::parse(b"T31V\0\0\0\0").expect("a magic");
@@ -8252,6 +8253,7 @@ mod tests {
             bus_id: "003".to_string(),
             device_address: 12,
             port_chain: Vec::new(),
+            serial: None,
         }
     }
 

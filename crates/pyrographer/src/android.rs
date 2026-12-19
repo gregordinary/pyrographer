@@ -649,6 +649,10 @@ fn render_sideload_plan(device: &DeviceInfo, path: &str, plan: &SideloadPlan) ->
         plan.banner.device().unwrap_or(fastboot::NOT_REPORTED)
     ));
     out.push_str(&format!(
+        "Serial:       {}\n",
+        plan.serial.as_deref().unwrap_or(fastboot::NOT_REPORTED)
+    ));
+    out.push_str(&format!(
         "Package:      {path} ({})\n",
         human_bytes(plan.size)
     ));
@@ -746,6 +750,7 @@ mod tests {
             bus_id: "003".to_string(),
             device_address: 21,
             port_chain: Vec::new(),
+            serial: None,
         }
     }
 
@@ -824,6 +829,7 @@ mod tests {
         adb_phone.mode = Mode::Adb;
         let plan = SideloadPlan {
             size: 1 << 30,
+            serial: Some("A5010-1".to_string()),
             banner: pyrographer_core::codec::adb::Banner::parse(
                 b"sideload::ro.product.device=dumpling;",
             ),
@@ -836,6 +842,7 @@ mod tests {
         );
         assert!(shown.contains("State:        sideload"), "{shown}");
         assert!(shown.contains("Phone says:   dumpling"), "{shown}");
+        assert!(shown.contains("Serial:       A5010-1"), "{shown}");
         assert!(
             shown.contains("Package:      lineage.zip (1.00 GiB)"),
             "{shown}"

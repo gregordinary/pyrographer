@@ -102,6 +102,8 @@ pub struct WebUsbTransport {
     /// followed by a zero-length packet when they end on a full packet. Only an
     /// ADB interface is opened with it, as [`needs_zero_length_packet`] explains.
     delimit_writes: Option<usize>,
+    /// The device's serial-number string, as the browser reports it.
+    serial: Option<String>,
 }
 
 /// `navigator.usb`, or a refusal that says the browser has no WebUSB.
@@ -281,6 +283,7 @@ impl WebUsbTransport {
         claim_pair(&device, &pair).await?;
 
         Ok(Self {
+            serial: serial_of(&device),
             device,
             bulk_in: Some(pair.bulk_in),
             bulk_out: Some(pair.bulk_out),
@@ -324,6 +327,7 @@ impl WebUsbTransport {
         })?;
 
         Ok(Self {
+            serial: serial_of(&device),
             device,
             bulk_in: Some(pair.bulk_in),
             bulk_out: Some(pair.bulk_out),
@@ -347,6 +351,7 @@ impl WebUsbTransport {
         claim(&device, 0).await?;
 
         Ok(Self {
+            serial: serial_of(&device),
             device,
             bulk_in: None,
             bulk_out: None,
@@ -420,6 +425,7 @@ impl WebUsbTransport {
         // The transfer size that caps a block, from the one descriptor the
         // browser will not hand over as an object.
         let mut transport = Self {
+            serial: serial_of(&device),
             device,
             bulk_in: None,
             bulk_out: None,
@@ -716,9 +722,22 @@ fn bulk_pair(device: &UsbDevice, wanted: impl Fn(InterfaceClass) -> bool) -> Opt
     None
 }
 
+/// A device's serial-number string, as [`DeviceInfo::serial`] holds it.
+///
+/// [`DeviceInfo::serial`]: crate::discovery::DeviceInfo::serial
+fn serial_of(device: &UsbDevice) -> Option<String> {
+    device
+        .serial_number()
+        .map(|text| crate::codec::printable(&text))
+}
+
 impl Transport for WebUsbTransport {
     type Line = super::WebSerialTransport;
     type Net = super::NoNetwork;
+
+    fn serial_number(&self) -> Option<&str> {
+        self.serial.as_deref()
+    }
 
     async fn control_within(&mut self, req: Control<'_>, deadline: Duration) -> Result<Vec<u8>> {
         match req {
