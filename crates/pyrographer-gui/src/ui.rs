@@ -8077,7 +8077,10 @@ fn android_plan_screen(app: &mut App, ui: &mut egui::Ui) {
                      recovery's own checks are what stand behind it.",
                 );
             }
-            AndroidPlan::Flash(_) => {
+            AndroidPlan::Flash(plan) => {
+                if let Some(caution) = fastboot::flash_caution(plan) {
+                    guard(ui, caution);
+                }
                 ui.colored_label(
                     ui.visuals().warn_fg_color,
                     egui::RichText::new("This write is not read back.").strong(),
@@ -13468,6 +13471,66 @@ mod tests {
             gate.controls()
                 .iter()
                 .any(|node| gate.announced(node).as_deref() == Some("Flash: write the partition"))
+        );
+    }
+
+    /// A device that counts its slots and does not answer `has-slot` gets the bare
+    /// name, and the gate says the bootloader decides which slot that is.
+    #[test]
+    fn the_flash_gate_warns_where_the_slot_is_unanswered() {
+        let mut app = an_app();
+        let phone = DeviceInfo {
+            vendor: pyrographer_core::discovery::Vendor::Android,
+            vendor_id: 0x18d1,
+            product_id: 0x4ee0,
+            bcd_usb: 0x0200,
+            mode: Mode::Fastboot,
+            bus_id: "003".to_string(),
+            device_address: 24,
+            port_chain: Vec::new(),
+            serial: None,
+        };
+        app.session.devices_seen(vec![phone.clone()], 0.0);
+        app.session.select_target(phone.clone(), phone.clone());
+
+        let mut steps = pyrographer_core::testing::fastboot_plan_variables(&[
+            "slot-count: 2",
+            "current-slot: b",
+            "partition-size:boot: 0x4000000",
+            "is-logical:boot: no",
+        ]);
+        steps.extend([
+            pyrographer_core::transport::testing::Step::ExpectWrite(
+                b"getvar:has-slot:boot".to_vec(),
+            ),
+            pyrographer_core::transport::testing::Step::Reply(b"FAILunknown variable".to_vec()),
+        ]);
+        let mut device = pyrographer_core::fastboot::Fastboot::new(
+            pyrographer_core::transport::testing::ScriptedTransport::new(steps),
+        );
+        let mut image = b"ANDROID!kernel".to_vec();
+        let plan = pollster::block_on(device.plan_flash(
+            &mut image,
+            "boot",
+            pyrographer_core::fastboot::SlotChoice::Active,
+            None,
+        ))
+        .unwrap();
+        app.session.android_pending = Some(state::AndroidPending {
+            plan: AndroidPlan::Flash(plan),
+            device: phone.clone(),
+            handle: phone,
+            confirmation: Confirmation::Typed {
+                expected: "003:24".to_string(),
+                typed: String::new(),
+            },
+            refused: None,
+        });
+
+        let seen = words(&mut app);
+        assert!(
+            seen.contains("The device has slots, and does not say whether `boot` has them"),
+            "{seen}"
         );
     }
 

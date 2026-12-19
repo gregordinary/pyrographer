@@ -507,10 +507,11 @@ fn render_flash_plan(device: &DeviceInfo, path: &str, plan: &FlashPlan) -> Strin
             (n, None) => format!("{n} downloads"),
         }
     ));
-    out.push_str(&format!(
-        "Read back:    no. {}\n\n",
-        fastboot::NOT_READ_BACK
-    ));
+    out.push_str(&format!("Read back:    no. {}\n", fastboot::NOT_READ_BACK));
+    if let Some(caution) = fastboot::flash_caution(plan) {
+        out.push_str(&format!("\nWarning: {caution}\n"));
+    }
+    out.push('\n');
     out
 }
 
@@ -888,5 +889,38 @@ mod tests {
         );
         assert!(shown.contains("Sends:        one download"), "{shown}");
         assert!(shown.contains("Read back:    no."), "{shown}");
+        assert!(!shown.contains("Warning"), "{shown}");
+    }
+
+    /// A device that counts its slots and does not answer `has-slot` gets the bare
+    /// name, and the plan says the bootloader decides which slot that is.
+    #[test]
+    fn the_flash_plan_warns_where_the_slot_is_unanswered() {
+        let mut image = b"ANDROID!kernel".to_vec();
+        let mut steps = pyrographer_core::testing::fastboot_plan_variables(&[
+            "product: hammerhead",
+            "unlocked: yes",
+            "slot-count: 2",
+            "current-slot: a",
+            "partition-size:recovery: 0x1680000",
+            "is-logical:recovery: no",
+        ]);
+        steps.extend([
+            pyrographer_core::transport::testing::Step::ExpectWrite(
+                b"getvar:has-slot:recovery".to_vec(),
+            ),
+            pyrographer_core::transport::testing::Step::Reply(b"FAILunknown variable".to_vec()),
+        ]);
+        let mut device =
+            Fastboot::new(pyrographer_core::transport::testing::ScriptedTransport::new(steps));
+        let plan =
+            pollster::block_on(device.plan_flash(&mut image, "recovery", SlotChoice::Active, None))
+                .unwrap();
+        let shown = render_flash_plan(&phone(), "lineage-recovery.img", &plan);
+        assert!(shown.contains("Partition:    recovery\n"), "{shown}");
+        assert!(
+            shown.contains("Warning: The device has slots, and does not say whether `recovery`"),
+            "{shown}"
+        );
     }
 }

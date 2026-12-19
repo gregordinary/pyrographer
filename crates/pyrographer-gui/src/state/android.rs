@@ -425,7 +425,7 @@ async fn execute<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pyrographer_core::testing::fastboot_plan_variables;
+    use pyrographer_core::testing::{fastboot_act_identity, fastboot_plan_variables};
     use pyrographer_core::transport::testing::{ScriptedTransport, Step};
 
     fn no_wake() -> Wake {
@@ -550,14 +550,13 @@ mod tests {
         };
         assert_eq!(plan.command(), "oem unlock");
 
-        let (ended, messages) = run(
-            vec![
-                write("oem unlock"),
-                reply("INFOConfirm on the device"),
-                reply("OKAY"),
-            ],
-            AndroidTask::Unlock(plan.confirm()),
-        );
+        let mut steps = fastboot_act_identity(&["unlocked: no"]);
+        steps.extend([
+            write("oem unlock"),
+            reply("INFOConfirm on the device"),
+            reply("OKAY"),
+        ]);
+        let (ended, messages) = run(steps, AndroidTask::Unlock(plan.confirm()));
         assert!(matches!(
             ended,
             Some(Ok(AndroidReport::UnlockSent(fastboot::UnlockEnd::Taken)))
@@ -706,16 +705,18 @@ mod tests {
         };
         assert_eq!(plan.target, "recovery");
 
+        let mut steps = fastboot_act_identity(&[]);
+        steps.extend([
+            write("download:0000000e"),
+            reply("DATA0000000e"),
+            Step::ExpectWrite(image.clone()),
+            reply("OKAY"),
+            write("flash:recovery"),
+            reply("INFOwriting"),
+            reply("OKAY"),
+        ]);
         let (ended, messages) = run(
-            vec![
-                write("download:0000000e"),
-                reply("DATA0000000e"),
-                Step::ExpectWrite(image.clone()),
-                reply("OKAY"),
-                write("flash:recovery"),
-                reply("INFOwriting"),
-                reply("OKAY"),
-            ],
+            steps,
             AndroidTask::Flash {
                 confirmed: plan.confirm(),
                 image: Box::new(image),

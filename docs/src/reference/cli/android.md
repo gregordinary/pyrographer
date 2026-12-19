@@ -149,13 +149,16 @@ The plan is made before anything is written, and it checks what it can:
 | The file against the partition | A zip, or an image whose magic names another kind than the partition holds, such as a boot image aimed at `vbmeta` |
 | The size | The image lays down more than the partition holds. A sparse image is measured by what it expands to. |
 | The product | `--product` names a codename the device does not answer |
-| The slot | `--slot` names a slot for a partition that has none |
+| The slot | `--slot` names a slot for a partition that has none, or for one the device does not say has slots |
 | The image | It is empty |
 | A logical partition | The partition lies inside `super`. It needs resizing first, and pyrographer does not resize one. |
 
 On a partition with slots, the flash aims at the active slot, and the plan names it:
 `boot_b (slot b)`. `--slot other` aims at the slot that is not active, and `--slot a` names one.
-That is how AOSP's own tool aims a flash `[COMMUNITY]`.
+That is how AOSP's own tool aims a flash `[COMMUNITY]`. A device that does not answer `has-slot`
+for a partition is sent its bare name, as AOSP's tool sends it `[DOC]`. Where that device counts
+two slots, the bootloader decides which one the bare name means, and the plan warns you. Name the
+partition with its slot instead, as in `boot_a`, to be sure.
 
 `--product dumpling` makes the flash refuse unless the device answers that product. It is the
 codename a build is made for, and `fastboot info` shows it.

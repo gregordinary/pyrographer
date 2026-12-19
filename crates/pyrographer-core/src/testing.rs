@@ -409,6 +409,28 @@ pub fn fastboot_plan_variables(lines: &[&str]) -> Vec<Step> {
     steps
 }
 
+/// What a fastboot act asks a phone before it runs, and the phone's answers.
+///
+/// An act asks by name which phone it is, as the plan did, and refuses another.
+/// The phone answers with what `lines` say, as [`fastboot_plan_variables`] has it
+/// answer the plan.
+pub fn fastboot_act_identity(lines: &[&str]) -> Vec<Step> {
+    let said = |text: &str| Step::Reply(text.as_bytes().to_vec());
+    let listed = crate::codec::fastboot::Variables::from_lines(lines.iter().copied());
+    crate::fastboot::IDENTITY_VARIABLES
+        .iter()
+        .flat_map(|name| {
+            [
+                Step::ExpectWrite(format!("getvar:{name}").into_bytes()),
+                match listed.get(name) {
+                    Some(value) => said(&format!("OKAY{value}")),
+                    None => said("FAILunknown variable"),
+                },
+            ]
+        })
+        .collect()
+}
+
 /// One GPT partition entry, as a device's table stores it.
 ///
 /// Its `type_guid` is not all zero, which marks the entry as used rather than an

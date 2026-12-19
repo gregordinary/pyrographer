@@ -262,6 +262,10 @@ pub struct FlashPlan {
     pub named_product: Option<String>,
     /// Whether the bootloader is unlocked.
     pub unlocked: Option<bool>,
+    /// Whether the device left `has-slot` for the partition unanswered.
+    slots_unanswered: bool,
+    /// Whether the device counts more than one slot.
+    device_has_slots: bool,
     /// Whether the slot choice named a slot on a partition that has none.
     slot_without_slots: bool,
     /// The downloads, in order.
@@ -298,6 +302,29 @@ impl ConfirmedFlash {
 pub const NOT_READ_BACK: &str = "Fastboot reads no partition back. The device's OKAY says it \
      took the image and wrote it, not that the partition holds it.";
 
+/// What to look at before agreeing to this flash, or `None`.
+///
+/// It is a device that counts its slots and does not say whether the partition has
+/// them. The bare name goes to the device, as AOSP's host sends it **\[DOC\]**, and
+/// the bootloader decides which partition that is. Nothing is refused on it. A
+/// name that carries a slot's suffix already says which.
+pub fn flash_caution(plan: &FlashPlan) -> Option<String> {
+    let suffixed = plan
+        .partition
+        .rsplit_once('_')
+        .is_some_and(|(name, slot)| !name.is_empty() && is_slot_name(slot));
+    (plan.slots_unanswered && plan.device_has_slots && !plan.slot_without_slots && !suffixed).then(
+        || {
+            format!(
+                "The device has slots, and does not say whether `{0}` has them. The flash goes \
+                 to `{0}` as named, and the bootloader decides which slot's partition that is. \
+                 To be sure, name the partition with its slot, as in `{0}_a`.",
+                plan.partition
+            )
+        },
+    )
+}
+
 /// Why this flash would be refused, or `None`.
 ///
 /// It is the check both front-ends show and [`Fastboot::flash`] enforces, from
@@ -306,7 +333,8 @@ pub const NOT_READ_BACK: &str = "Fastboot reads no partition back. The device's 
 /// - The file against the partition, by [`android_image::refusal`]
 /// - The image's size against the partition's, where the device reports one
 /// - The product the person named against the device's own answer
-/// - A slot named for a partition that has none
+/// - A slot named for a partition that has none, or that the device does not say
+///   has slots
 /// - A logical partition, which needs resizing before a flash, and pyrographer
 ///   does not resize one
 /// - An image of no bytes
@@ -318,10 +346,18 @@ pub fn flash_refusal(plan: &FlashPlan) -> Option<String> {
         return Some(why);
     }
     if plan.slot_without_slots {
-        return Some(format!(
-            "`{}` has no slots, and a slot was named for it",
-            plan.partition
-        ));
+        return Some(if plan.slots_unanswered {
+            format!(
+                "the device does not say whether `{0}` has slots, so the slot named for it \
+                 cannot be resolved. Name the partition with its slot, as in `{0}_a`",
+                plan.partition
+            )
+        } else {
+            format!(
+                "`{}` has no slots, and a slot was named for it",
+                plan.partition
+            )
+        });
     }
     if let Some(size) = plan.partition_size
         && plan.written_size > size
@@ -634,19 +670,26 @@ impl<T: Transport> Fastboot<T> {
     ///
     /// A window opens the phone again to run what a person agreed to, at the address
     /// the planned one had. Another phone can be there by then. `planned` is each
-    /// variable with the answer the plan recorded. One the plan has no answer for, or
-    /// that the phone gives none for now, says nothing.
+    /// variable with the answer the plan recorded. An answer on one side and none on
+    /// the other is a difference, as two answers that differ are. Where neither side
+    /// has one, there is nothing to compare, and the plan showed it as not reported.
     async fn same_phone(&mut self, planned: [(&str, Option<&str>); 2]) -> Result<()> {
         for (name, was) in planned {
-            let Some(was) = was else { continue };
-            if let Some(now) = self.getvar(name).await?
-                && now.trim() != was.trim()
-            {
+            let was = was.map(str::trim);
+            let now = self.getvar(name).await?;
+            let now = now.as_deref().map(str::trim);
+            if now != was {
+                let now = match now {
+                    Some(value) => format!("its {name} is {value}"),
+                    None => format!("it has no {name}"),
+                };
+                let was = match was {
+                    Some(value) => format!("it was {value}"),
+                    None => "it had none".to_string(),
+                };
                 return Err(Error::InvalidRequest(format!(
-                    "the phone says its {name} is {}, and it was {} when this was planned. \
-                     Plan it again for the phone that is connected now",
-                    now.trim(),
-                    was.trim()
+                    "the phone says {now}, and {was} when this was planned. Plan it again for \
+                     the phone that is connected now"
                 )));
             }
         }
@@ -780,7 +823,12 @@ impl<T: Transport> Fastboot<T> {
     ///
     /// The slot is resolved the way AOSP's host resolves it. A partition whose
     /// `has-slot` is `yes` takes the active slot's suffix, or the one `slot`
-    /// names. A sparse image is indexed, so its expanded size is checked against
+    /// names. AOSP reads a `has-slot` the device does not answer as `no`
+    /// **\[DOC\]** (`fastboot.cpp`), and so does the plan. A slot the person names is
+    /// then refused, because nothing resolves it. On a device that counts its slots,
+    /// the bare name is ambiguous, and [`flash_caution`] says so.
+    ///
+    /// A sparse image is indexed, so its expanded size is checked against
     /// the partition. An image larger than one download is planned as several,
     /// each a sparse image under the device's limit. A device that reports no
     /// limit is sent the image in one download, and refuses it if it cannot take
@@ -801,6 +849,9 @@ impl<T: Transport> Fastboot<T> {
                 .await?
                 .and_then(|value| fastboot::parse_yes_no(&value)),
         };
+        // U-Boot answers `current-slot` with `a` whether or not it has slots
+        // [UNVERIFIED], so only a count of slots says the device has them.
+        let device_has_slots = variables.slot_count().is_some_and(|count| count > 1);
 
         let (target, resolved, slot_without_slots) = if has_slot == Some(true) {
             let active = match variables.current_slot() {
@@ -899,6 +950,8 @@ impl<T: Transport> Fastboot<T> {
             named_product,
             unlocked: variables.unlocked(),
             slot_without_slots,
+            slots_unanswered: has_slot.is_none(),
+            device_has_slots,
             splits,
         })
     }
@@ -1624,6 +1677,17 @@ mod tests {
         device.into_transport().assert_drained();
     }
 
+    /// The questions an act asks before it runs, of a phone that answers neither,
+    /// as the plan recorded it.
+    fn unnamed_phone() -> Vec<Step> {
+        vec![
+            write("getvar:serialno"),
+            reply("FAILunknown variable"),
+            write("getvar:product"),
+            reply("FAILunknown variable"),
+        ]
+    }
+
     fn unlock_plan(via: UnlockVia, unlocked: &str) -> UnlockPlan {
         UnlockPlan {
             via,
@@ -1636,11 +1700,13 @@ mod tests {
     #[test]
     fn an_unlock_sends_the_spelling_agreed_to() {
         for via in UnlockVia::ALL {
-            let mut device = Fastboot::new(ScriptedTransport::new(vec![
+            let mut steps = unnamed_phone();
+            steps.extend([
                 write(via.command()),
                 reply("INFOWaiting for confirmation on the device"),
                 reply("OKAY"),
-            ]));
+            ]);
+            let mut device = Fastboot::new(ScriptedTransport::new(steps));
             let mut seen = Vec::new();
             let plan = unlock_plan(via, "unlocked: no");
             let end = pollster::block_on(
@@ -1656,10 +1722,9 @@ mod tests {
 
     #[test]
     fn an_unlock_waits_the_slow_deadline() {
-        let mut device = Fastboot::new(ScriptedTransport::new(vec![
-            write("flashing unlock"),
-            Step::Timeout,
-        ]));
+        let mut steps = unnamed_phone();
+        steps.extend([write("flashing unlock"), Step::Timeout]);
+        let mut device = Fastboot::new(ScriptedTransport::new(steps));
         let plan = unlock_plan(UnlockVia::Flashing, "unlocked: no");
         match pollster::block_on(device.unlock(plan.confirm(), &mut |_| {})) {
             Err(Error::Timeout { waited, .. }) => assert_eq!(waited, SLOW_REPLY),
@@ -1682,19 +1747,20 @@ mod tests {
 
     #[test]
     fn a_phone_that_leaves_is_not_called_unlocked_and_one_that_refuses_says_why() {
-        let mut device = Fastboot::new(ScriptedTransport::new(vec![
-            write("oem unlock"),
-            Step::Disconnect,
-        ]));
+        let mut steps = unnamed_phone();
+        steps.extend([write("oem unlock"), Step::Disconnect]);
+        let mut device = Fastboot::new(ScriptedTransport::new(steps));
         let plan = unlock_plan(UnlockVia::Oem, "unlocked: no");
         let end = pollster::block_on(device.unlock(plan.confirm(), &mut |_| {})).unwrap();
         assert_eq!(end, UnlockEnd::LeftTheBus);
         assert!(end.describe().contains("nothing says whether it unlocked"));
 
-        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+        let mut steps = unnamed_phone();
+        steps.extend([
             write("flashing unlock"),
             reply("FAILflashing unlock is not allowed"),
-        ]));
+        ]);
+        let mut device = Fastboot::new(ScriptedTransport::new(steps));
         let plan = unlock_plan(UnlockVia::Flashing, "unlocked: no");
         match pollster::block_on(device.unlock(plan.confirm(), &mut |_| {})) {
             Err(Error::DeviceRefused { reason, .. }) => {
@@ -1759,14 +1825,15 @@ mod tests {
             SlotChoice::Active,
             None,
         );
+        let plan = plan.unwrap();
         let mut other = Fastboot::new(ScriptedTransport::new(vec![
             write("getvar:serialno"),
-            reply("FAILunknown variable"), // no answer says nothing
+            reply("OKAYabc123"),
             write("getvar:product"),
             reply("OKAYcheeseburger"),
         ]));
         let error = pollster::block_on(other.flash(
-            plan.unwrap().confirm(),
+            plan.clone().confirm(),
             &mut image,
             &mut |_| {},
             &mut |_| {},
@@ -1774,6 +1841,26 @@ mod tests {
         ))
         .expect_err("another product");
         assert!(error.to_string().contains("cheeseburger"), "{error}");
+
+        // A phone that gives no serial number where the planned one gave one is a
+        // difference, not an answer that says nothing.
+        let mut other = Fastboot::new(ScriptedTransport::new(vec![
+            write("getvar:serialno"),
+            reply("FAILunknown variable"),
+        ]));
+        let error = pollster::block_on(other.flash(
+            plan.confirm(),
+            &mut image,
+            &mut |_| {},
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect_err("no serial number now");
+        let said = error.to_string();
+        assert!(
+            said.contains("has no serialno") && said.contains("it was abc123"),
+            "{said}"
+        );
     }
 
     /// A phone with no slots, whose `getvar:all` lists everything a plan reads.
@@ -1830,7 +1917,10 @@ mod tests {
         device.into_transport().assert_drained();
 
         let mut device = Fastboot::new(ScriptedTransport::new(vec![
-            write("getvar:product"), // the phone the plan was read from
+            // The phone the plan was read from, which gave no serial number.
+            write("getvar:serialno"),
+            reply("FAILunknown variable"),
+            write("getvar:product"),
             reply("OKAYhammerhead"),
             write("download:00000010"),
             reply("DATA00000010"),
@@ -1893,6 +1983,58 @@ mod tests {
             None,
         );
         assert!(flash_refusal(&plan.unwrap()).is_some());
+    }
+
+    /// A device that leaves `has-slot` unanswered gets the bare name, as AOSP's host
+    /// sends it. A device that counts its slots gets a caution on the plan as well,
+    /// and a slot the person names is refused, because nothing resolves it. A name
+    /// with a slot's suffix says which, and gets neither. A `current-slot` alone,
+    /// as U-Boot answers one, does not count as slots.
+    #[test]
+    fn a_partition_whose_slots_are_unanswered_is_flashed_as_named() {
+        let plan_with = |extra: &[&str], partition: &str, slot: SlotChoice| {
+            let mut lines = vec!["max-download-size: 0x1000", "current-slot: a"];
+            lines.extend_from_slice(extra);
+            let size = format!("partition-size:{partition}: 0x2000");
+            let logical = format!("is-logical:{partition}: no");
+            lines.extend([size.as_str(), logical.as_str()]);
+            let mut steps = all(&lines);
+            steps.extend([
+                write(&format!("getvar:has-slot:{partition}")),
+                reply("FAILunknown variable"),
+            ]);
+            let mut image = b"ANDROID!".to_vec();
+            let (plan, device) = plan_on(steps, &mut image, partition, slot, None);
+            device.into_transport().assert_drained();
+            plan.expect("a plan")
+        };
+
+        let plan = plan_with(&[], "boot", SlotChoice::Active);
+        assert_eq!(plan.target, "boot");
+        assert_eq!(
+            flash_caution(&plan),
+            None,
+            "a current-slot alone is no slots"
+        );
+        assert_eq!(flash_refusal(&plan), None);
+
+        let plan = plan_with(&["slot-count: 2"], "boot", SlotChoice::Active);
+        assert_eq!(plan.target, "boot");
+        let caution = flash_caution(&plan).expect("the device has slots");
+        assert!(caution.contains("`boot_a`"), "{caution}");
+        assert_eq!(flash_refusal(&plan), None);
+
+        let plan = plan_with(
+            &["slot-count: 2"],
+            "boot",
+            SlotChoice::Named("b".to_string()),
+        );
+        let why = flash_refusal(&plan).expect("a slot nothing resolves");
+        assert!(why.contains("cannot be resolved"), "{why}");
+
+        let plan = plan_with(&["slot-count: 2"], "boot_b", SlotChoice::Active);
+        assert_eq!(plan.target, "boot_b");
+        assert_eq!(flash_caution(&plan), None, "the suffix says which");
     }
 
     /// A device that does not list the per-partition variables is asked for each.
@@ -2006,10 +2148,12 @@ mod tests {
         let mut image = vec![0x5au8; 0x3000];
         let (plan, _) = plan_on(all(&lines), &mut image, "system", SlotChoice::Active, None);
         let plan = plan.unwrap();
-        let mut device = Fastboot::new(ScriptedTransport::new(vec![
+        let mut steps = unnamed_phone();
+        steps.extend([
             write(&format!("download:{:08x}", plan.splits()[0].len())),
             reply("FAILno"),
-        ]));
+        ]);
+        let mut device = Fastboot::new(ScriptedTransport::new(steps));
         let error = pollster::block_on(device.flash(
             plan.confirm(),
             &mut image,
@@ -2037,14 +2181,15 @@ mod tests {
         }
         let first = phase.len();
         let second = plan.splits()[1].len();
-        let mut steps = vec![
+        let mut steps = unnamed_phone();
+        steps.extend([
             write(&format!("download:{first:08x}")),
             reply(&format!("DATA{first:08x}")),
             Step::ExpectWrite(phase),
             reply("OKAY"),
             write("flash:system"),
             reply("OKAY"),
-        ];
+        ]);
         steps.extend([write(&format!("download:{second:08x}")), Step::Disconnect]);
         let mut device = Fastboot::new(ScriptedTransport::new(steps));
         let error = pollster::block_on(device.flash(
