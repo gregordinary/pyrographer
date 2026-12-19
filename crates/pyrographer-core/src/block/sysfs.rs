@@ -423,13 +423,36 @@ impl Reached {
 /// Cycles cannot happen in a well-formed device tree, and the walk stops them
 /// anyway. It runs against whatever the kernel reports, so a malformed tree must
 /// not be able to hang it.
+///
+/// A device met again below itself is a cycle. The branch it ends cannot be
+/// followed, so the device is recorded as unresolved. The walk is then incomplete
+/// even where another branch reached a disk. A device met again beside itself is
+/// not a cycle. Two partitions of one disk under one LVM volume reach that disk
+/// twice, and the second visit adds nothing.
 pub fn physical_disks_under<T: Topology + ?Sized>(tree: &T, device: &str) -> Reached {
-    fn walk<T: Topology + ?Sized>(tree: &T, name: &str, out: &mut Reached, seen: &mut Vec<String>) {
-        if seen.iter().any(|s| s == name) {
+    /// The devices the walk is inside, from the first down, and the devices whose
+    /// branches it has finished.
+    #[derive(Default)]
+    struct Visited {
+        path: Vec<String>,
+        done: Vec<String>,
+    }
+
+    fn walk<T: Topology + ?Sized>(tree: &T, name: &str, out: &mut Reached, seen: &mut Visited) {
+        if seen.path.iter().any(|s| s == name) {
+            push_unique(&mut out.unresolved, name);
             return;
         }
-        seen.push(name.to_string());
+        if seen.done.iter().any(|s| s == name) {
+            return;
+        }
+        seen.path.push(name.to_string());
+        visit(tree, name, out, seen);
+        seen.path.pop();
+        seen.done.push(name.to_string());
+    }
 
+    fn visit<T: Topology + ?Sized>(tree: &T, name: &str, out: &mut Reached, seen: &mut Visited) {
         // A name the kernel does not know. The walk cannot complete, and saying
         // so is the point: an empty answer must never read as "nothing to
         // refuse".
@@ -479,8 +502,7 @@ pub fn physical_disks_under<T: Topology + ?Sized>(tree: &T, device: &str) -> Rea
     }
 
     let mut out = Reached::default();
-    let mut seen = Vec::new();
-    walk(tree, device, &mut out, &mut seen);
+    walk(tree, device, &mut out, &mut Visited::default());
     out
 }
 
@@ -517,25 +539,83 @@ pub fn rests_on_any<T: Topology + ?Sized>(tree: &T, device: &str, disks: &[Strin
     reached.disks.iter().any(|d| disks.iter().any(|s| s == d))
 }
 
+/// The block devices a mount rests on, as far as they can be named.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountDevices {
+    /// Every device the mount rests on.
+    All(Vec<String>),
+    /// These devices, and others the mount rests on that could not be named. A
+    /// btrfs filesystem whose members `/sys/fs/btrfs` does not list names only the
+    /// device its mount gives as the source.
+    Partly(Vec<String>),
+    /// No block device: a virtual filesystem, an overlay, a network share.
+    NoDevice,
+}
+
+impl MountDevices {
+    /// The devices that were named, or `None` for a mount on no block device.
+    pub fn named(&self) -> Option<&[String]> {
+        match self {
+            MountDevices::All(names) | MountDevices::Partly(names) => Some(names),
+            MountDevices::NoDevice => None,
+        }
+    }
+}
+
+/// The kernel names of the devices a mount's source names, given `resolve`, which
+/// turns a device node into its kernel name.
+///
+/// A source that is not a device node names nothing. A multi-device filesystem
+/// such as bcachefs joins its members with `:`, as in `/dev/sda:/dev/sdb`. A source
+/// that does not resolve whole is split there. A member that does not resolve
+/// leaves the devices [`Partly`](MountDevices::Partly) named. A source that
+/// resolves whole is taken whole, because a name under `/dev/disk/by-path/` can
+/// hold a `:` of its own.
+pub fn source_devices(source: &str, resolve: impl Fn(&str) -> Option<String>) -> MountDevices {
+    if !source.starts_with("/dev/") {
+        return MountDevices::NoDevice;
+    }
+    if let Some(name) = resolve(source) {
+        return MountDevices::All(vec![name]);
+    }
+    if !source.contains(':') {
+        return MountDevices::NoDevice;
+    }
+    let members: Vec<&str> = source.split(':').collect();
+    let named: Vec<String> = members
+        .iter()
+        .filter(|member| member.starts_with("/dev/"))
+        .filter_map(|member| resolve(member))
+        .collect();
+    if named.len() == members.len() {
+        MountDevices::All(named)
+    } else {
+        MountDevices::Partly(named)
+    }
+}
+
 /// Every physical disk carrying one of `mounts`, given a way to name a mount's
 /// devices.
 ///
 /// Only the booted disk is refused with no override. A disk carrying any mount is
 /// in use, and a plan that names one says so.
 ///
-/// A mount whose devices cannot be named is skipped. A virtual filesystem has
-/// none, and `O_EXCL` still refuses a device a mount holds. A walk that cannot be
-/// completed from a device that was named is `None`. A list with a gap in it
-/// would read as permission for what is missing.
+/// A mount on no block device is skipped. A virtual filesystem has none, and
+/// `O_EXCL` still refuses a device a mount holds. A mount whose devices could not
+/// all be named is `None`. So is a walk that cannot be completed from a device that
+/// was named. A list with a gap in it would read as permission for what is
+/// missing.
 pub fn disks_with_mounts<T: Topology + ?Sized>(
     tree: &T,
     mounts: &[&Mount],
-    names_of: impl Fn(&Mount) -> Option<Vec<String>>,
+    names_of: impl Fn(&Mount) -> MountDevices,
 ) -> Option<Vec<String>> {
     let mut found: Vec<String> = Vec::new();
     for mount in mounts {
-        let Some(names) = names_of(mount) else {
-            continue;
+        let names = match names_of(mount) {
+            MountDevices::All(names) => names,
+            MountDevices::Partly(_) => return None,
+            MountDevices::NoDevice => continue,
         };
         for name in names {
             let reached = physical_disks_under(tree, &name);
@@ -779,6 +859,64 @@ mod tests {
             rests_on_any(&tree, "dm-0", &["sda".to_string()]),
             "a walk that reached no disk refuses rather than permits"
         );
+    }
+
+    /// A cycle beside a branch that reaches a disk leaves the walk incomplete. The
+    /// branch the cycle ends was never followed, so the disk that was reached is
+    /// not the whole answer, and the guard refuses.
+    #[test]
+    fn a_cycle_beside_a_disk_leaves_the_walk_incomplete() {
+        let tree = Described {
+            slaves: [
+                (
+                    "dm-0".to_string(),
+                    vec!["dm-1".to_string(), "sda".to_string()],
+                ),
+                ("dm-1".to_string(), vec!["dm-0".to_string()]),
+            ]
+            .into_iter()
+            .collect(),
+            partitions: BTreeMap::new(),
+            present: ["dm-0", "dm-1", "sda", "sdb"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        let reached = physical_disks_under(&tree, "dm-0");
+        assert_eq!(reached.disks, ["sda"]);
+        assert_eq!(reached.unresolved, ["dm-0"]);
+        assert!(!reached.is_complete());
+        assert!(
+            rests_on_any(&tree, "dm-0", &["sdb".to_string()]),
+            "a walk a cycle cut short refuses rather than permits"
+        );
+    }
+
+    /// Two partitions of one disk under one volume reach the disk twice. That is
+    /// not a cycle, and the walk is complete.
+    #[test]
+    fn a_disk_reached_twice_is_not_a_cycle() {
+        let tree = Described {
+            slaves: [(
+                "dm-0".to_string(),
+                vec!["sda2".to_string(), "sda3".to_string()],
+            )]
+            .into_iter()
+            .collect(),
+            partitions: [
+                ("sda2".to_string(), "sda".to_string()),
+                ("sda3".to_string(), "sda".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            present: ["dm-0", "sda", "sda2", "sda3"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        };
+        let reached = physical_disks_under(&tree, "dm-0");
+        assert_eq!(reached.disks, ["sda"]);
+        assert!(reached.is_complete(), "{reached:?}");
     }
 
     /// A partition of a composed device is walked through to the members. `/` on
@@ -1075,13 +1213,66 @@ mod tests {
         let mounts = parse_mountinfo("40 30 8:99 / /boot rw - ext4 /dev/sdz1 rw");
         let refs: Vec<&Mount> = mounts.iter().collect();
         assert_eq!(
-            disks_with_mounts(&tree, &refs, |_| Some(vec!["sdz".to_string()])),
+            disks_with_mounts(&tree, &refs, |_| MountDevices::All(vec!["sdz".to_string()])),
             None
         );
         assert_eq!(
-            disks_with_mounts(&tree, &refs, |_| None),
+            disks_with_mounts(&tree, &refs, |_| MountDevices::NoDevice),
             Some(Vec::new()),
             "a mount with no device to name is skipped"
+        );
+    }
+
+    /// A source is a device node, or several joined by `:` as a multi-device
+    /// filesystem writes them. One member that does not resolve leaves the devices
+    /// partly named, and a node that resolves whole is taken whole.
+    #[test]
+    fn a_mount_source_names_each_device_it_joins() {
+        let resolve = |node: &str| match node {
+            "/dev/sda" => Some("sda".to_string()),
+            "/dev/sdb" => Some("sdb".to_string()),
+            "/dev/disk/by-path/pci-0000:00:1f.2-ata-1" => Some("sdc".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            source_devices("/dev/sda", resolve),
+            MountDevices::All(vec!["sda".to_string()])
+        );
+        assert_eq!(
+            source_devices("/dev/sda:/dev/sdb", resolve),
+            MountDevices::All(vec!["sda".to_string(), "sdb".to_string()])
+        );
+        assert_eq!(
+            source_devices("/dev/sda:/dev/gone", resolve),
+            MountDevices::Partly(vec!["sda".to_string()])
+        );
+        assert_eq!(
+            source_devices("/dev/disk/by-path/pci-0000:00:1f.2-ata-1", resolve),
+            MountDevices::All(vec!["sdc".to_string()])
+        );
+        assert_eq!(source_devices("/dev/gone", resolve), MountDevices::NoDevice);
+        assert_eq!(source_devices("tank/root", resolve), MountDevices::NoDevice);
+    }
+
+    /// A mount whose devices could not all be named refuses the whole list, even
+    /// where the one that was named walks to a disk. A multi-device btrfs whose
+    /// other members are unknown is one.
+    #[test]
+    fn a_mount_whose_devices_are_partly_named_refuses_the_list() {
+        let tree = Described::lvm_over_luks();
+        let mounts = parse_mountinfo("40 30 0:45 / /home rw - btrfs /dev/sda1 rw");
+        let refs: Vec<&Mount> = mounts.iter().collect();
+        assert_eq!(
+            disks_with_mounts(&tree, &refs, |_| MountDevices::All(vec![
+                "sda1".to_string()
+            ])),
+            Some(vec!["sda".to_string()])
+        );
+        assert_eq!(
+            disks_with_mounts(&tree, &refs, |_| MountDevices::Partly(vec![
+                "sda1".to_string()
+            ])),
+            None
         );
     }
 

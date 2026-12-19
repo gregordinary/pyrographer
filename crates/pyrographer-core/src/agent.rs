@@ -2057,10 +2057,14 @@ impl<T: Transport> FlashAgent<T> {
     /// window rounded down to whole sectors, and at least one. A U-Boot prompt moves
     /// about 2.3 KiB a second back to the host, so its window is one sector, an erase
     /// block. Progress then moves every block rather than every four.
+    ///
+    /// No open agent has a sector size of zero: the block open refuses one. The
+    /// divisor is held to one all the same, so a geometry that slipped past would
+    /// read one sector at a time rather than panic.
     pub fn window_sectors(&self, window_bytes: u64) -> u64 {
         match self {
             FlashAgent::UBoot(_) => 1,
-            _ => (window_bytes / u64::from(self.sector_size())).max(1),
+            _ => (window_bytes / u64::from(self.sector_size().max(1))).max(1),
         }
     }
 

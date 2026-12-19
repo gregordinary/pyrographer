@@ -1229,11 +1229,11 @@ async fn execute<T: Transport>(
 
 /// How many sectors a flash holds, from a geometry that can be invalid.
 ///
-/// **The sector size is guarded against zero**, and the case is reachable.
-/// `block::list` reads `queue/logical_block_size` from sysfs, and a file holding
-/// `0` yields a zero here. Core guards the same way at its own two call sites. A
-/// divide by zero panics, and on the job thread that panic lands the connection
-/// in [`Desynchronized`](crate::state::Connection::Desynchronized) over a number
+/// **The sector size is guarded against zero.** `block::list` reads
+/// `queue/logical_block_size` from sysfs, and the block open refuses a zero there,
+/// so no open agent reports one. The guard stays, as core's do: a divide by zero
+/// panics, and on the job thread that panic lands the connection in
+/// [`Desynchronized`](crate::state::Connection::Desynchronized) over a number
 /// nobody has to trust.
 fn flash_sectors(flash: &FlashInfo) -> u64 {
     flash.size_bytes / u64::from(flash.sector_size.max(1))

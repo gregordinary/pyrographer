@@ -779,49 +779,58 @@ mod linux {
             .and_then(|real| real.file_name().map(|n| n.to_string_lossy().into_owned()))
     }
 
-    /// The kernel names of the block devices a mount rests on, or `None` where they
-    /// cannot be named.
+    /// The kernel names of the block devices a mount rests on, as far as they can
+    /// be named.
     ///
     /// A device number that names a device is followed through `/sys/dev/block`.
     /// An anonymous one (btrfs, bcachefs, and the like) is followed through the
-    /// mount's source, when the source is a device node. A btrfs filesystem
-    /// names every device it spans, from `/sys/fs/btrfs`. A source that is not a
+    /// mount's source, when the source is a device node or several
+    /// ([`sysfs::source_devices`]). A btrfs filesystem
+    /// names every device it spans, from `/sys/fs/btrfs`. Where that listing
+    /// cannot be read or does not hold the source, the source alone is
+    /// [`Partly`](sysfs::MountDevices::Partly) named, because a filesystem that
+    /// spans more devices names only one in its mount. A source that is not a
     /// device node (a ZFS dataset, an overlay, a network share, a virtual
     /// filesystem) names nothing.
-    fn names_of(mount: &sysfs::Mount) -> Option<Vec<String>> {
+    fn names_of(mount: &sysfs::Mount) -> sysfs::MountDevices {
+        use sysfs::MountDevices::{All, NoDevice, Partly};
         if !mount.is_anonymous() {
-            return name_for_devnum(&mount.number).map(|name| vec![name]);
+            return name_for_devnum(&mount.number).map_or(NoDevice, |name| All(vec![name]));
         }
-        if !mount.source.starts_with("/dev/") {
-            return None;
-        }
-        let name = std::fs::canonicalize(&mount.source)
-            .ok()?
-            .file_name()?
-            .to_string_lossy()
-            .into_owned();
+        let resolve = |node: &str| {
+            std::fs::canonicalize(node)
+                .ok()
+                .and_then(|real| real.file_name().map(|n| n.to_string_lossy().into_owned()))
+        };
+        let devices = sysfs::source_devices(&mount.source, resolve);
+        let All(names) = &devices else {
+            return devices;
+        };
+        let [name] = names.as_slice() else {
+            return devices;
+        };
+        let name = name.clone();
         if mount.fs_type == "btrfs" {
-            let listing: Vec<(String, Vec<String>)> = std::fs::read_dir("/sys/fs/btrfs")
-                .map(|entries| {
-                    entries
-                        .flatten()
-                        .map(|entry| {
-                            let devices = std::fs::read_dir(entry.path().join("devices"))
-                                .map(|devices| {
-                                    devices
-                                        .flatten()
-                                        .map(|d| d.file_name().to_string_lossy().into_owned())
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            (entry.file_name().to_string_lossy().into_owned(), devices)
+            let Ok(entries) = std::fs::read_dir("/sys/fs/btrfs") else {
+                return Partly(vec![name]);
+            };
+            let listing: Vec<(String, Vec<String>)> = entries
+                .flatten()
+                .map(|entry| {
+                    let devices = std::fs::read_dir(entry.path().join("devices"))
+                        .map(|devices| {
+                            devices
+                                .flatten()
+                                .map(|d| d.file_name().to_string_lossy().into_owned())
+                                .collect()
                         })
-                        .collect()
+                        .unwrap_or_default();
+                    (entry.file_name().to_string_lossy().into_owned(), devices)
                 })
-                .unwrap_or_default();
-            return Some(sysfs::btrfs_members(&listing, &name).unwrap_or_else(|| vec![name]));
+                .collect();
+            return sysfs::btrfs_members(&listing, &name).map_or(Partly(vec![name]), All);
         }
-        Some(vec![name])
+        All(vec![name])
     }
 
     /// Every physical disk the running system rests on.
@@ -847,7 +856,10 @@ mod linux {
         // whose devices cannot be named at all (ZFS, an overlay, a network root)
         // is the same refusal.
         let mut refused: Vec<String> = Vec::new();
-        for name in names_of(root)? {
+        let sysfs::MountDevices::All(names) = names_of(root) else {
+            return None;
+        };
+        for name in names {
             let reached = sysfs::physical_disks_under(&Sysfs, &name);
             if !reached.is_complete() {
                 return None;
@@ -938,7 +950,11 @@ mod linux {
         // Each mount with the devices it rests on, named once for the listing.
         let held: Vec<(Vec<String>, String)> = sysfs::parse_mountinfo(&mountinfo)
             .into_iter()
-            .filter_map(|mount| names_of(&mount).map(|names| (names, mount.point)))
+            .filter_map(|mount| {
+                names_of(&mount)
+                    .named()
+                    .map(|names| (names.to_vec(), mount.point.clone()))
+            })
             .collect();
         // `None` means the running system's disks could not be determined. Every
         // device is then marked as carrying it, because a guard that cannot tell
@@ -955,10 +971,17 @@ mod linux {
             if attr(&base, "dev").is_none() {
                 continue;
             }
+            // A size or a sector size too large for its type reads as zero, which
+            // is no medium and no addressable sector, rather than wrapping into a
+            // geometry that looks plausible.
+            let block_size =
+                |name| attr_u64(&base, name).map_or(512, |size| u32::try_from(size).unwrap_or(0));
             devices.push(BlockDevice {
-                bytes: attr_u64(&base, "size").unwrap_or(0) * sysfs::SYSFS_SECTOR,
-                logical_block: attr_u64(&base, "queue/logical_block_size").unwrap_or(512) as u32,
-                physical_block: attr_u64(&base, "queue/physical_block_size").unwrap_or(512) as u32,
+                bytes: attr_u64(&base, "size")
+                    .and_then(|sectors| sectors.checked_mul(sysfs::SYSFS_SECTOR))
+                    .unwrap_or(0),
+                logical_block: block_size("queue/logical_block_size"),
+                physical_block: block_size("queue/physical_block_size"),
                 removable: attr_u64(&base, "removable").is_some_and(|v| v != 0),
                 read_only: attr_u64(&base, "ro").is_some_and(|v| v != 0),
                 bus: bus_of(&base),
@@ -1194,8 +1217,9 @@ mod linux {
         {
             return Err(Error::InvalidRequest(refusal));
         }
+        addressable(device)?;
 
-        let block = device.logical_block.max(1) as usize;
+        let block = device.logical_block as usize;
         let mut file = OpenOptions::new()
             .read(true)
             // Read-only media cannot be opened `O_RDWR` at all, so the write
@@ -1224,6 +1248,23 @@ mod linux {
         agent.uf2_drive = access.writes() && is_uf2_drive(&mut agent).unwrap_or(false);
         agent.desynchronized = false;
         Ok(agent)
+    }
+
+    /// Refuse a device whose logical sector size is zero.
+    ///
+    /// Every length a verb works in is a count of these sectors, so a zero would be
+    /// a division by zero in the first verb run over the open. The kernel reports a
+    /// power of two of at least 512, read from sysfs. A zero there is refused here,
+    /// where it can be named, before the device is opened.
+    fn addressable(device: &BlockDevice) -> Result<()> {
+        if device.logical_block == 0 {
+            return Err(Error::InvalidRequest(format!(
+                "`{}` reports a logical sector size of zero, so no sector on it can be \
+                 addressed. Nothing was opened",
+                device.node
+            )));
+        }
+        Ok(())
     }
 
     /// Check the device just opened against the description the caller agreed to,
@@ -1382,9 +1423,10 @@ mod linux {
             carries_running_system: false,
             system_disks_unknown: false,
         };
+        addressable(&device)?;
         let mut agent = BlockAgent {
             file,
-            bounce: AlignedBuf::new(DEFAULT_WINDOW, logical_block.max(1) as usize),
+            bounce: AlignedBuf::new(DEFAULT_WINDOW, logical_block as usize),
             device: Box::new(device),
             desynchronized: false,
             id: crate::agent::AgentId::next(),
@@ -1759,6 +1801,28 @@ mod tests {
         std::fs::write(&path, bytes).expect("a scratch file");
         let agent = agent_over_file(&path, bytes.len() as u64, 512, access).expect("an agent");
         (path, agent)
+    }
+
+    /// A device whose sysfs reports a logical sector size of zero is refused at the
+    /// open, for reading as well as writing, so no verb divides by it.
+    #[cfg(all(target_os = "linux", not(target_arch = "wasm32")))]
+    #[test]
+    fn a_zero_sector_size_is_refused_at_the_open() {
+        let path = std::env::temp_dir().join(format!(
+            "pyrographer-zero-sector-{}.img",
+            std::process::id()
+        ));
+        std::fs::write(&path, [0u8; 4096]).expect("a scratch file");
+        for access in [Access::Read, Access::Write] {
+            let refused = agent_over_file(&path, 4096, 0, access)
+                .err()
+                .expect("a zero sector size is refused");
+            assert!(
+                refused.to_string().contains("sector size of zero"),
+                "{refused}"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     /// The root directory a UF2 bootloader lists: its volume label, the info file

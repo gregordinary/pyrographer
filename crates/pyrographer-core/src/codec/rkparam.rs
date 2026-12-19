@@ -233,7 +233,9 @@ pub fn block_len(bytes: &[u8]) -> Result<usize> {
 /// the text are counted from, which the rest of this comment describes.
 ///
 /// A block that fails its CRC, or whose `CMDLINE` carries no `mtdparts=` list, is
-/// an [`Error::CorruptTable`].
+/// an [`Error::CorruptTable`]. So is one that names a partition of no sectors, or
+/// one that runs past the device's last sector, as an MBR that does is. The CRC
+/// says the block holds what its writer wrote, and not that it fits this device.
 ///
 /// # Where the offsets are counted from
 ///
@@ -286,9 +288,27 @@ pub fn parse(block: &[u8], base_lba: u64, flash_sectors: u64) -> Result<Param> {
         .find_map(|token| token.strip_prefix("mtdparts="))
         .ok_or_else(|| corrupt("the CMDLINE has no mtdparts= in it".to_string()))?;
 
-    Ok(Param {
-        partitions: parse_mtdparts(mtdparts, base_lba, flash_sectors)?,
-    })
+    let partitions = parse_mtdparts(mtdparts, base_lba, flash_sectors)?;
+    for part in &partitions {
+        if part.sectors == 0 {
+            return Err(corrupt(format!(
+                "'{}' at sector {} has no sectors",
+                part.name, part.first_lba
+            )));
+        }
+        let end = part
+            .first_lba
+            .checked_add(part.sectors)
+            .filter(|&end| end <= flash_sectors);
+        if end.is_none() {
+            return Err(corrupt(format!(
+                "'{}' runs {} sectors from sector {}, past the end of the device's \
+                 {flash_sectors} sectors",
+                part.name, part.sectors, part.first_lba
+            )));
+        }
+    }
+    Ok(Param { partitions })
 }
 
 /// The text of a parameter block, once its CRC holds: the `KEY: value` lines.
@@ -673,6 +693,29 @@ mod tests {
         }
     }
 
+    /// The CRC says a block holds what its writer wrote, not that it fits this
+    /// device. A partition of no sectors, or one that runs past the last sector, is
+    /// a damaged table, as it is in an MBR. One that ends on the last sector fits.
+    #[test]
+    fn a_partition_that_does_not_fit_the_device_is_a_damaged_table() {
+        let with = |list: &str| block(&format!("CMDLINE: mtdparts=rk29xxnand:{list}\n"));
+
+        let fits = with("0x00001000@0x00002000(uboot),0x00002000@0x00003000(rootfs)");
+        assert!(parse(&fits, 0, 0x5000).is_ok());
+
+        let past = with("0x00001000@0x00002000(uboot),0x00002001@0x00003000(rootfs)");
+        let error = parse(&past, 0, 0x5000).expect_err("rootfs runs past the end");
+        assert!(matches!(error, Error::CorruptTable { .. }), "{error}");
+        assert!(error.to_string().contains("rootfs"), "{error}");
+
+        let empty = with("0x00000000@0x00002000(misc)");
+        let error = parse(&empty, 0, 0x5000).expect_err("misc has no sectors");
+        assert!(error.to_string().contains("misc"), "{error}");
+
+        let overflowing = with("0xffffffffffffffff@0x00002000(huge)");
+        assert!(parse(&overflowing, 0, 0x5000).is_err());
+    }
+
     /// The last partition takes whatever is left of the part, and how much that is
     /// depends on the size of the part. The size of the flash is therefore an
     /// argument here rather than a guess.
@@ -850,8 +893,8 @@ mod tests {
         let error = parse(&param, 0, 0x40000).expect_err("there is no sector 0x40000");
         assert!(matches!(error, Error::CorruptTable { .. }), "{error:?}");
 
-        // One sector larger, and it is a partition.
-        parse(&param, 0, 0x40001).expect("its first sector exists");
+        // Large enough to hold all of it, and it is a partition.
+        parse(&param, 0, 0x40100).expect("its last sector exists");
     }
 
     /// The parameter's text is checksummed, so a byte in it that is not UTF-8 is
