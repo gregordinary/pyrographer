@@ -329,7 +329,7 @@ impl<S: Serial> Sender<'_, S> {
                     // as the answer to the next frame, it would put the sender a
                     // frame ahead of the receiver. So the line is drained first.
                     if resend > 0 {
-                        self.drain(on_the_wire + DRAIN_QUIET).await?;
+                        self.drain(on_the_wire + DRAIN_QUIET, cancel).await?;
                     }
                     return Ok(());
                 }
@@ -453,9 +453,17 @@ impl<S: Serial> Sender<'_, S> {
     /// already accepted. Against a receiver that reads typing, a byte that is no
     /// answer means it is not receiving, and the sender stops, as it does after a
     /// block.
-    async fn drain(&mut self, quiet: std::time::Duration) -> Result<()> {
+    ///
+    /// `cancel` is checked before each read, so a noisy line does not hold a canceled
+    /// transfer for its whole run of reads. A cancel ends the drain and not the
+    /// transfer. The frame before it was accepted, and the next frame's own check
+    /// stops the transfer, while a frame that was the last leaves it finished.
+    async fn drain(&mut self, quiet: std::time::Duration, cancel: &Cancel) -> Result<()> {
         let mut buf = [0u8; 64];
         for _ in 0..DRAIN_READS {
+            if cancel.is_canceled() {
+                return Ok(());
+            }
             let n = match self.serial.read_within(&mut buf, quiet).await {
                 Ok(n) => n,
                 Err(Error::Timeout { .. }) => return Ok(()),
@@ -489,7 +497,7 @@ impl<S: Serial> Sender<'_, S> {
         // A request to begin can still be arriving: the receiver repeats it until a
         // block comes, and a `NAK` left on the line would be read as a request to
         // send block 1 again.
-        self.drain(DRAIN_QUIET).await?;
+        self.drain(DRAIN_QUIET, cancel).await?;
 
         let mut seq: u8 = 1;
         let mut done: u64 = 0;
@@ -617,7 +625,7 @@ pub async fn send_ymodem<S: Serial>(
     };
 
     let header = xmodem::ymodem_header(&xmodem::ymodem_name(name), data.len() as u64);
-    sender.drain(DRAIN_QUIET).await?;
+    sender.drain(DRAIN_QUIET, cancel).await?;
     sender
         .send(&header, Frame::Header, "the file's header block", cancel)
         .await?;
@@ -944,6 +952,42 @@ mod tests {
         run_xmodem(&data, Receiver::Command, steps).expect("the second EOT was accepted");
     }
 
+    /// A cancel after the last frame was accepted finds the file sent. The drain
+    /// that follows an `EOT` sent twice stops reading, and the transfer is done
+    /// rather than reported canceled.
+    #[test]
+    fn a_cancel_after_the_eot_is_accepted_leaves_the_transfer_finished() {
+        let data = vec![0x46u8; 10];
+        let cancel = Cancel::new();
+        let mut serial = ScriptedSerial::new(vec![
+            SerialStep::ExpectTx(xmodem::block(SMALL, 1, &data)),
+            SerialStep::Rx(vec![xmodem::ACK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Rx(vec![xmodem::NAK]),
+            SerialStep::ExpectTx(vec![xmodem::EOT]),
+            SerialStep::Timeout,
+            SerialStep::Rx(vec![xmodem::ACK]),
+        ]);
+        let mut console = Console::new();
+        pollster::block_on(send_xmodem(
+            &mut serial,
+            &mut console,
+            &data,
+            Receiver::Command,
+            Check::Crc16,
+            &mut |_| {},
+            &mut |event| {
+                if matches!(event, ModemEvent::Accepted { frame: Frame::Eot }) {
+                    cancel.cancel();
+                }
+            },
+            &mut |_| {},
+            &cancel,
+        ))
+        .expect("the receiver has the whole file");
+        serial.assert_drained();
+    }
+
     /// Leftover `C`s from the request to begin arrive while the sender waits for
     /// the first block's ACK. They mean nothing, and the ACK in the same read
     /// accepts the block. This holds for the strict agent too: a `C` is an answer.
@@ -1090,6 +1134,53 @@ mod tests {
         .expect_err("canceled");
         assert!(matches!(error, Error::Canceled), "{error:?}");
         serial.assert_drained();
+    }
+
+    /// A cancel reaches a drain of a noisy line at its next read, rather than after
+    /// every read the drain allows, and the check before the first block stops the
+    /// transfer.
+    #[test]
+    fn a_cancel_stops_a_drain_of_a_noisy_line() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        /// A receiver that asks to begin forever, and is canceled on its second.
+        struct Noisy {
+            reads: Arc<AtomicU32>,
+            cancel: Cancel,
+        }
+        impl crate::transport::testing::FarEnd for Noisy {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                if self.reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                    self.cancel.cancel();
+                }
+                buf[0] = xmodem::NAK;
+                Ok(1)
+            }
+            fn write(&mut self, _: &[u8]) {}
+        }
+
+        let cancel = Cancel::new();
+        let reads = Arc::new(AtomicU32::new(0));
+        let mut serial = ScriptedSerial::far_end(Noisy {
+            reads: Arc::clone(&reads),
+            cancel: cancel.clone(),
+        });
+        let mut console = Console::new();
+        let error = pollster::block_on(send_xmodem(
+            &mut serial,
+            &mut console,
+            &[0x77u8; 64],
+            Receiver::BootRom,
+            Check::Crc16,
+            &mut |_| {},
+            &mut |_| {},
+            &mut |_| {},
+            &cancel,
+        ))
+        .expect_err("canceled");
+        assert!(matches!(error, Error::Canceled), "{error:?}");
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "no read after the cancel");
     }
 
     /// The text the agent prints after accepting the `EOT` is the start of its

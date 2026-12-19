@@ -63,9 +63,11 @@
 
 /// How much of the transcript a [`Console`] keeps by default.
 ///
-/// It bounds memory and does not affect matching. Bytes at or after the cursor are
-/// never dropped. A console whose caller has not consumed a match therefore grows
-/// past this size, and the match stays whole.
+/// It bounds memory and does not affect matching. The transcript is cut back to it
+/// once it is half as long again. It then holds at most 96 KiB the cursor has
+/// passed. Bytes at or after the cursor are never dropped. A console whose caller
+/// has not consumed a match therefore grows past this size, and the match stays
+/// whole.
 pub const DEFAULT_TAIL: usize = 64 * 1024;
 
 /// How much of the transcript [`Console::tail_text`] puts in an error message.
@@ -195,14 +197,15 @@ impl Console {
 
     /// Drop transcript from the front, never past the cursor, and never the
     /// [`LOOKBEHIND`] bytes just behind it.
+    ///
+    /// A drop moves every byte kept, so it waits until more than half a tail can
+    /// go. Each byte is then moved a bounded number of times, however small the
+    /// pushes are, and a long session costs time in proportion to its length.
     fn compact(&mut self) {
-        if self.buf.len() <= self.tail {
-            return;
-        }
-        let over = self.buf.len() - self.tail;
+        let over = self.buf.len().saturating_sub(self.tail);
         let passed = self.buf_index(self.cursor).saturating_sub(LOOKBEHIND);
         let drop = over.min(passed);
-        if drop == 0 {
+        if drop == 0 || drop <= self.tail / 2 {
             return;
         }
         self.buf.drain(..drop);
@@ -725,6 +728,23 @@ mod tests {
             !text.starts_with("...(earlier"),
             "nothing was dropped: {text}"
         );
+    }
+
+    /// Pushes a byte at a time do not each move the transcript. It grows past its
+    /// tail until half a tail can be dropped, and is then cut back to the tail.
+    #[test]
+    fn compaction_waits_for_half_a_tail() {
+        let mut console = Console::with_tail(1000);
+        console.push(&[b'.'; 1000]);
+        console.skip_to_end();
+        for grown in 1..=500 {
+            console.push(b".");
+            console.skip_to_end();
+            assert_eq!(console.transcript().len(), 1000 + grown, "nothing dropped");
+        }
+        console.push(b".");
+        assert_eq!(console.transcript().len(), 1000, "cut back to the tail");
+        assert_eq!(console.stream_len(), 1501);
     }
 
     /// A transcript that lost its beginning says so, rather than reading as the
