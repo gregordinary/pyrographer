@@ -3340,22 +3340,30 @@ impl SegmentedPlan {
     /// either. They name the backup address the ROM loads its SPL from, and the
     /// partition of the written table it falls in.
     pub fn describe_boot_fixup(&self) -> Option<String> {
-        let fixup = self.boot_fixup?;
-        let offset = u64::from(fixup.backup_offset);
-        let sector = offset / u64::from(self.flash.sector_size.max(1));
-        let place = self
-            .partitions
-            .iter()
-            .find(|part| part.first_lba <= sector && sector < part.end_lba())
-            .map_or_else(
-                || "outside every partition of the table".to_string(),
-                |part| format!("inside partition '{}'", part.name),
-            );
-        Some(format!(
-            "This write keeps the JH7110 boot ROM's eMMC fix-up that the disk carries. The ROM \
-             loads its SPL from byte {offset:#x}, {place}."
-        ))
+        boot_fixup_words(self.boot_fixup?, &self.partitions, self.flash.sector_size)
     }
+}
+
+/// The words a plan keeping `fixup` says it in, naming the partition of the
+/// written table the ROM's SPL address falls in.
+fn boot_fixup_words(
+    fixup: splhdr::DiskFixup,
+    partitions: &[Partition],
+    sector_size: u32,
+) -> Option<String> {
+    let offset = u64::from(fixup.backup_offset);
+    let sector = offset / u64::from(sector_size.max(1));
+    let place = partitions
+        .iter()
+        .find(|part| part.first_lba <= sector && sector < part.end_lba())
+        .map_or_else(
+            || "outside every partition of the table".to_string(),
+            |part| format!("inside partition '{}'", part.name),
+        );
+    Some(format!(
+        "This write keeps the JH7110 boot ROM's eMMC fix-up that the disk carries. The ROM \
+         loads its SPL from byte {offset:#x}, {place}."
+    ))
 }
 
 /// A [`SegmentedPlan`] a caller has agreed to, and the only thing [`write_table`]
@@ -4020,11 +4028,8 @@ enum GptWrite {
 /// that a repair would rebuild, over the boot0. `action` says which write it is, so
 /// the refusal says what that write would do.
 ///
-/// This asks [`contents::boot_stage`] of the start of every sector the run covers.
-/// A bootloader at any of them refuses the plan, before a byte is written. The read
-/// runs past the run's end, to [`contents::PROBE_LEN`] bytes, so a boot0 that
-/// begins inside the run is judged by its own checksum. It stops short at the
-/// flash's end and the backend's address ceiling.
+/// It asks [`boot_stage_under`]. A bootloader in any sector of the run refuses the
+/// plan, before a byte is written.
 async fn refuse_overwritten_boot_stage<T: Transport>(
     agent: &mut FlashAgent<T>,
     run: &gpt::RebuiltGpt,
@@ -4032,6 +4037,54 @@ async fn refuse_overwritten_boot_stage<T: Transport>(
     flash: &FlashInfo,
     ceiling: AddressCeiling,
 ) -> Result<()> {
+    let Some(BootStage { sector, holds }) = boot_stage_under(agent, run, flash, ceiling).await?
+    else {
+        return Ok(());
+    };
+    let sector_size = u64::from(flash.sector_size);
+    let first = run.lba;
+    let last = run.lba + (run.bytes.len() as u64).div_ceil(sector_size) - 1;
+    let holds = holds.describe();
+    Err(Error::InvalidRequest(match action {
+        GptWrite::Repair => format!(
+            "sector {sector} holds {holds}. Repairing the primary GPT rewrites sectors \
+                 {first}-{last} from the backup, so the repair would destroy it. The likely cause \
+                 is a bootloader written over a disk that had a GPT. It overwrote part of the \
+                 primary's entry array, and the backup in the last sector still describes the old \
+                 table. Dump the disk before you change its table"
+        ),
+        GptWrite::Author => format!(
+            "sector {sector} holds {holds}. The new GPT is written over sectors {first}-{last}, \
+             so writing it would destroy the bootloader. A board that boots from this disk \
+             reads its bootloader from that sector, and a GPT's entry array cannot share it. \
+             Dump the disk before you change its table. To replace the bootloader with a GPT, \
+             overwrite it with a plain write first"
+        ),
+    }))
+}
+
+/// A bootloader a GPT run would be written over: the first sector of the run that
+/// begins one, and what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootStage {
+    /// The sector the bootloader begins at.
+    pub sector: u64,
+    /// What it is, as [`contents::boot_stage`] names it.
+    pub holds: Format,
+}
+
+/// The first bootloader a GPT run would be written over, or `None`.
+///
+/// It asks [`contents::boot_stage`] of the start of every sector the run covers.
+/// The read runs past the run's end, to [`contents::PROBE_LEN`] bytes, so a boot0
+/// that begins inside the run is judged by its own checksum. It stops short at the
+/// flash's end and the backend's address ceiling.
+async fn boot_stage_under<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    run: &gpt::RebuiltGpt,
+    flash: &FlashInfo,
+    ceiling: AddressCeiling,
+) -> Result<Option<BootStage>> {
     let sector_size = u64::from(flash.sector_size);
     let run_sectors = (run.bytes.len() as u64).div_ceil(sector_size);
     let readable = (flash.size_bytes / sector_size).min(ceiling.past_last);
@@ -4039,38 +4092,17 @@ async fn refuse_overwritten_boot_stage<T: Transport>(
         .max((contents::PROBE_LEN as u64).div_ceil(sector_size))
         .min(readable.saturating_sub(run.lba));
     if sectors == 0 {
-        return Ok(());
+        return Ok(None);
     }
     let mut current = vec![0u8; (sectors * sector_size) as usize];
     agent.read(run.lba, &mut current).await?;
-
-    let last = run.lba + run_sectors - 1;
-    for index in 0..run_sectors.min(sectors) {
+    Ok((0..run_sectors.min(sectors)).find_map(|index| {
         let at = (index * sector_size) as usize;
-        let Some(format) = contents::boot_stage(&current[at..]) else {
-            continue;
-        };
-        let sector = run.lba + index;
-        let holds = format.describe();
-        let first = run.lba;
-        return Err(Error::InvalidRequest(match action {
-            GptWrite::Repair => format!(
-                "sector {sector} holds {holds}. Repairing the primary GPT rewrites sectors \
-                 {first}-{last} from the backup, so the repair would destroy it. The likely cause \
-                 is a bootloader written over a disk that had a GPT. It overwrote part of the \
-                 primary's entry array, and the backup in the last sector still describes the old \
-                 table. Dump the disk before you change its table"
-            ),
-            GptWrite::Author => format!(
-                "sector {sector} holds {holds}. The new GPT is written over sectors {first}-{last}, \
-                 so writing it would destroy the bootloader. A board that boots from this disk \
-                 reads its bootloader from that sector, and a GPT's entry array cannot share it. \
-                 Dump the disk before you change its table. To replace the bootloader with a GPT, \
-                 overwrite it with a plain write first"
-            ),
-        }));
-    }
-    Ok(())
+        contents::boot_stage(&current[at..]).map(|holds| BootStage {
+            sector: run.lba + index,
+            holds,
+        })
+    }))
 }
 
 /// Carry the JH7110 boot ROM's eMMC fix-up into a GPT run bound for the front of
@@ -4179,6 +4211,13 @@ pub struct FirmwarePlan {
     pub partitions: Vec<Partition>,
     /// The package's entries the write does not lay down, each with the reason.
     pub skipped: Vec<firmware::Skipped>,
+    /// The bootloader the package's primary GPT is written over, where one begins
+    /// in its sectors. A package replaces the boot chain, so it is not refused, and
+    /// the plan names it ([`describe_boot_stage`](Self::describe_boot_stage)).
+    pub boot_stage: Option<BootStage>,
+    /// The JH7110 boot ROM's eMMC fix-up the disk carries, kept in the primary GPT
+    /// as every GPT write keeps it ([`SegmentedPlan::boot_fixup`]).
+    pub boot_fixup: Option<splhdr::DiskFixup>,
     /// The flash stage the ID block's `RKNS` header came from.
     pub id_block_header: String,
     /// The images the ID block holds, as its header lists them.
@@ -4239,7 +4278,8 @@ pub struct Run {
     pub sectors: u64,
     /// Where its bytes come from.
     pub source: RunSource,
-    /// Which of the resulting table's partitions the run lands in.
+    /// Which of the device's partitions the run lands in, as the device is now,
+    /// and what each holds: what the write destroys.
     pub touches: Touches,
 }
 
@@ -4297,6 +4337,23 @@ impl FirmwarePlan {
             .iter()
             .any(|run| matches!(run.source, RunSource::Package { .. }))
     }
+
+    /// The bootloader the package's primary GPT is written over, in words, or
+    /// `None` when there is none. Both front-ends show these words.
+    pub fn describe_boot_stage(&self) -> Option<String> {
+        let BootStage { sector, holds } = self.boot_stage?;
+        Some(format!(
+            "Sector {sector} holds {}, and the package's primary GPT is written over it. The \
+             board then boots the loader in the package's ID block.",
+            holds.describe()
+        ))
+    }
+
+    /// The fix-up this write keeps, in the words [`SegmentedPlan::describe_boot_fixup`]
+    /// gives, or `None` when the disk carries none.
+    pub fn describe_boot_fixup(&self) -> Option<String> {
+        boot_fixup_words(self.boot_fixup?, &self.partitions, self.flash.sector_size)
+    }
 }
 
 /// A [`FirmwarePlan`] a caller has agreed to, and the only thing [`write_firmware`]
@@ -4333,6 +4390,13 @@ impl ConfirmedFirmwareWrite {
 /// - A parameter that is not a GPT one, or a layout the device cannot hold
 /// - An image entry that names no partition, or that is larger than its partition
 /// - Two runs that overlap, and an ID block that lands inside a partition
+///
+/// The package's table places the runs. Each run's
+/// [`touches`](Run::touches) are read from the table the device has now, with what
+/// each partition holds, because that is what the write destroys. A package
+/// replaces the boot chain, so a bootloader under the primary GPT is named on the
+/// plan rather than refused ([`FirmwarePlan::boot_stage`]). The JH7110 fix-up is
+/// kept, as every GPT write keeps it.
 pub async fn plan_firmware<T: Transport>(
     agent: &mut FlashAgent<T>,
     package: &Package,
@@ -4349,8 +4413,12 @@ pub async fn plan_firmware<T: Transport>(
     let flash_sectors = flash.size_bytes / u64::from(flash.sector_size);
 
     let layout = package.layout(flash_sectors)?;
-    let authored = author_gpt(&layout, flash_sectors, firmware::SECTOR_LEN as usize)?;
+    let mut authored = author_gpt(&layout, flash_sectors, firmware::SECTOR_LEN as usize)?;
     let partitions = layout.as_partitions();
+    let existing = read_table(agent, &flash).await?;
+    let boot_stage = boot_stage_under(agent, &authored.primary, &flash, ceiling).await?;
+    let boot_fixup =
+        keep_boot_fixup(agent, &mut authored.primary, firmware::SECTOR_LEN as usize).await?;
     let table = Table::Read(PartitionTable {
         format: TableFormat::Gpt,
         partitions: partitions.clone(),
@@ -4406,6 +4474,23 @@ pub async fn plan_firmware<T: Transport>(
     runs.push(id_block_run(&package.id_block, &flash, &table, ceiling)?);
     runs_apart(&runs)?;
 
+    // What each run lands in on the device as it is now, and what that holds.
+    for run in &mut runs {
+        let mut touches = plan(
+            run.lba,
+            run.bytes,
+            flash.clone(),
+            Vec::new(),
+            None,
+            &existing,
+            ReadBack::PerWindow,
+            ceiling,
+        )?
+        .touches;
+        read_holdings(agent, &mut touches, &flash, ceiling).await?;
+        run.touches = touches;
+    }
+
     Ok(FirmwarePlan {
         what: FirmwareWrite::Package {
             model: package.archive.model.clone(),
@@ -4415,6 +4500,8 @@ pub async fn plan_firmware<T: Transport>(
         runs,
         partitions,
         skipped: package.skipped.clone(),
+        boot_stage,
+        boot_fixup,
         id_block_header: package.id_block.header_stage.clone(),
         id_block_images: package.id_block.images.clone(),
         loader_chip: package.loader.chip,
@@ -4461,6 +4548,8 @@ pub async fn plan_write_id_block<T: Transport>(
         runs,
         partitions,
         skipped: Vec::new(),
+        boot_stage: None,
+        boot_fixup: None,
         id_block_header: id_block.header_stage,
         id_block_images: id_block.images,
         loader_chip: loader.chip,
@@ -8736,6 +8825,8 @@ mod tests {
             }],
             partitions: Vec::new(),
             skipped: Vec::new(),
+            boot_stage: None,
+            boot_fixup: None,
             id_block_header: String::new(),
             id_block_images: Vec::new(),
             loader_chip: None,
@@ -9884,8 +9975,8 @@ mod tests {
 
     /// A package past 4 GiB plans every run at its true offset. An image that
     /// begins past 4 GiB into the file streams from there, and an image larger than
-    /// 4 GiB is planned whole. The device is a small file standing in for 16 GiB,
-    /// because a plan reads none of it.
+    /// 4 GiB is planned whole. The device is a sparse file of 16 GiB, of which the
+    /// plan reads only the first sectors and the table lookup's.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_package_past_four_gib_plans_at_its_true_offsets() {
@@ -9893,7 +9984,9 @@ mod tests {
             "pyrographer-firmware-past-4gib-{}.img",
             std::process::id()
         ));
-        std::fs::write(&path, [0u8; 512]).expect("a scratch file");
+        std::fs::File::create(&path)
+            .and_then(|file| file.set_len(16 << 30))
+            .expect("a sparse scratch file");
         let agent =
             crate::block::agent_over_file(&path, 16 << 30, 512, crate::block::Access::Write)
                 .expect("an agent");
@@ -9925,6 +10018,76 @@ mod tests {
             (0x1000, bytes, bytes.div_ceil(512))
         );
         drop(agent);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A package planned over a card another board booted from names what it
+    /// destroys. Each run says which of the card's own partitions it lands on, and
+    /// the boot0 under the primary GPT is named rather than refused, because a
+    /// package replaces the boot chain.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_firmware_plan_names_the_partitions_and_the_bootloader_it_replaces() {
+        let (path, mut agent) = a_block_agent_holding("firmware-over-boot0", &an_allwinner_card());
+        let package = crate::firmware::tests::read_package(&a_small_package()).expect("intact");
+
+        let plan = pollster::block_on(plan_firmware(&mut agent, &package, None))
+            .expect("a package plans over another board's card");
+        assert_eq!(plan.boot_stage.map(|stage| stage.sector), Some(16));
+        let said = plan.describe_boot_stage().expect("the plan names it");
+        assert!(
+            said.contains("Sector 16") && said.contains("Allwinner boot0"),
+            "{said}"
+        );
+        assert_eq!(plan.boot_fixup, None);
+
+        let uboot = plan
+            .runs
+            .iter()
+            .find(|run| run.lba == 0x800)
+            .expect("the uboot image");
+        let Touches::Partitions(overlaps) = &uboot.touches else {
+            panic!("the card's MBR is read: {:?}", uboot.touches);
+        };
+        assert_eq!(overlaps.len(), 1, "{overlaps:?}");
+        assert_eq!(overlaps[0].first_lba, 2048, "the card's own partition");
+        assert!(overlaps[0].holds.is_some(), "what it holds was read");
+        drop(agent);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A package written over a disk that carries the JH7110 fix-up keeps it, as
+    /// every GPT write does, and the plan says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_firmware_write_keeps_the_jh7110_fixup() {
+        let (path, mut agent) = a_block_agent_holding("firmware-fixup", &a_jh7110_disk());
+        let bytes = a_small_package();
+        let package = crate::firmware::tests::read_package(&bytes).expect("intact");
+        let kept = splhdr::DiskFixup {
+            backup_offset: splhdr::DEFAULT_BOFS,
+        };
+
+        let plan = pollster::block_on(plan_firmware(&mut agent, &package, None)).expect("plan");
+        assert_eq!(plan.boot_fixup, Some(kept));
+        let said = plan.describe_boot_fixup().expect("the plan states it");
+        assert!(said.contains("inside partition 'rootfs'"), "{said}");
+
+        let mut source = SyncReader::new(bytes.as_slice());
+        pollster::block_on(write_firmware(
+            &mut agent,
+            plan.confirm(),
+            Some(&mut source),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("written and read back");
+        drop(agent);
+
+        let disk = std::fs::read(&path).expect("the disk");
+        assert_eq!(splhdr::DiskFixup::find(&disk), Some(kept));
+        let header = gpt::parse_header(&disk[512..1024]).expect("the primary checks");
+        gpt::parse_entries(&header, &disk[1024..34 * 512]).expect("its array");
         let _ = std::fs::remove_file(&path);
     }
 

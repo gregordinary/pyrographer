@@ -3271,6 +3271,7 @@ fn planning_a_firmware_package_leaves_one_plan_waiting() {
     steps.extend(scripted_chip_version(3));
     steps.extend(scripted_storage_medium(4)); // the medium
     steps.extend(scripted_capability(5, [0, 0x01, 0, 0, 0, 0, 0, 0]));
+    steps.extend(scripted_firmware_reads_of_a_blank_board(6));
     let mut session = a_session(steps);
     let package = pyrographer_core::testing::firmware_package_for_a_small_disk();
     let soc = Soc::parse("rk3576").expect("pinned");
@@ -3302,6 +3303,26 @@ fn planning_a_firmware_package_leaves_one_plan_waiting() {
     assert!(matches!(session.confirm(), Some(Confirmed::Firmware(_))));
 }
 
+/// The reads a firmware plan makes of a blank board after the loader's capability,
+/// from `first_tag`: the table it has now, which is none, the sectors under the
+/// primary GPT, read for a bootloader, and the disk's front, read for the JH7110
+/// fix-up. With no table, no partition's start is read.
+fn scripted_firmware_reads_of_a_blank_board(first_tag: u32) -> Vec<Step> {
+    let mut steps = pyrographer_core::testing::scripted_no_table(first_tag);
+    let tag = first_tag + 1 + pyrographer_core::codec::rkparam::LOCATIONS.len() as u32;
+    let probe = pyrographer_core::codec::contents::PROBE_LEN;
+    let (under, next) =
+        pyrographer_core::testing::scripted_transfer(tag, 0, &vec![0; probe], false);
+    steps.extend(under);
+    let front = splhdr::DiskFixup::SPAN.div_ceil(512) * 512;
+    steps.extend(pyrographer_core::testing::scripted_read(
+        next,
+        0,
+        vec![0; front],
+    ));
+    steps
+}
+
 /// A loader that does not claim `NEW_IDB` gets its plan screen, refused, and no
 /// confirmation can unlock it.
 #[test]
@@ -3312,6 +3333,7 @@ fn a_firmware_plan_through_a_loader_without_new_idb_is_refused_on_its_screen() {
     steps.extend(scripted_chip_version(3));
     steps.extend(scripted_storage_medium(4)); // the medium
     steps.extend(scripted_capability(5, [0; 8]));
+    steps.extend(scripted_firmware_reads_of_a_blank_board(6));
     let mut session = a_session(steps);
     let package = pyrographer_core::testing::firmware_package_for_a_small_disk();
 

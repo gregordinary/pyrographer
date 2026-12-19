@@ -3605,7 +3605,7 @@ fn render_firmware_plan(device: &Chosen, package: Option<&str>, plan: &FirmwareP
         .iter()
         .flat_map(|run| {
             let last = (run.lba + run.sectors).saturating_sub(1);
-            [
+            let mut lines = vec![
                 run.what.clone(),
                 format!(
                     "LBA {} through {last} ({} sectors), {}",
@@ -3613,7 +3613,28 @@ fn render_firmware_plan(device: &Chosen, package: Option<&str>, plan: &FirmwareP
                     run.sectors,
                     human_bytes(run.bytes)
                 ),
-            ]
+            ];
+            // What the run destroys: the partitions it lands on as the device is
+            // now, which the package's table replaces.
+            if let Touches::Partitions(overlaps) = &run.touches {
+                lines.extend(overlaps.iter().map(|overlap| {
+                    let extent = if overlap.is_whole() {
+                        "the whole of".to_string()
+                    } else {
+                        format!("{} of the {} sectors of", overlap.covered, overlap.total)
+                    };
+                    let holds = overlap
+                        .holds
+                        .as_ref()
+                        .map(|holds| format!(", which {}", holds.describe()))
+                        .unwrap_or_default();
+                    format!(
+                        "over {extent} partition '{}', as the device is now{holds}",
+                        overlap.name
+                    )
+                }));
+            }
+            lines
         })
         .collect();
     let mut id_block_lines = vec![format!(
@@ -3624,6 +3645,12 @@ fn render_firmware_plan(device: &Chosen, package: Option<&str>, plan: &FirmwareP
 
     let mut out = format!("\n{head}\n");
     out += &render_column("writing", &run_lines);
+    if let Some(said) = plan.describe_boot_stage() {
+        out += &render_column("replaces", &[said]);
+    }
+    if let Some(said) = plan.describe_boot_fixup() {
+        out += &render_column("keeps", &[said]);
+    }
     out += &render_column("ID block", &id_block_lines);
     out += &render_column("partitions", &render_partition_lines(&plan.partitions));
     if !plan.skipped.is_empty() {
@@ -9640,6 +9667,8 @@ mod tests {
                 path: "package-file".to_string(),
                 why: "the entry is the packing tool's own list of files",
             }],
+            boot_stage: None,
+            boot_fixup: None,
             id_block_header: "FlashHead".to_string(),
             id_block_images: vec![IdbImage {
                 stage: "FlashBoost".to_string(),
@@ -9693,6 +9722,48 @@ mod tests {
             "rk3576: the loader's answer matches",
             "The package's partition table replaces the device's",
             "Nothing here can be undone",
+        ] {
+            assert!(
+                rendered.contains(wanted),
+                "missing {wanted:?} in:\n{rendered}"
+            );
+        }
+    }
+
+    /// A package plan says what each run destroys on the device as it is now, the
+    /// bootloader its primary GPT replaces, and the JH7110 fix-up it keeps.
+    #[test]
+    fn the_firmware_plan_names_what_it_replaces_and_keeps() {
+        use pyrographer_core::codec::contents::{Contents, Format};
+        use pyrographer_core::verbs::BootStage;
+
+        let mut plan = a_firmware_plan(
+            FirmwareWrite::Package {
+                model: "RK3576".to_string(),
+                manufacturer: "rockchip".to_string(),
+                version: 0x0102_0003,
+            },
+            LoaderCapability::NoLoader,
+        );
+        plan.runs[0].touches = Touches::Partitions(vec![Overlap {
+            name: "1".to_string(),
+            first_lba: 0x9000,
+            covered: 2048,
+            total: 0x10000,
+            holds: Some(Contents::Format(Format::Ext(4))),
+        }]);
+        plan.boot_stage = Some(BootStage {
+            sector: 1,
+            holds: Format::AmlogicBoot,
+        });
+        plan.boot_fixup = Some(pyrographer_core::codec::splhdr::DiskFixup {
+            backup_offset: 0x200000,
+        });
+        let rendered = render_firmware_plan(&a_chosen_board(), Some("update.img"), &plan);
+        for wanted in [
+            "over 2048 of the 65536 sectors of partition '1', as the device is now, which holds",
+            "replaces     Sector 1 holds",
+            "keeps        This write keeps the JH7110 boot ROM's eMMC fix-up",
         ] {
             assert!(
                 rendered.contains(wanted),

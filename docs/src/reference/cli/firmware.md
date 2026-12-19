@@ -83,14 +83,19 @@ RK3576 by rockchip, version 1.0.0.
 
   writing      partition 'uboot' from Image/uboot.img
                LBA 16384 through 24575 (8192 sectors), 4.00 MiB
+               over 8192 of the 62331904 sectors of partition '1', as the device is now, which holds a FAT32 filesystem
                partition 'misc' from Image/misc.img
                LBA 32768 through 32863 (96 sectors), 48.00 KiB
+               over 96 of the 62331904 sectors of partition '1', as the device is now, which holds a FAT32 filesystem
                partition 'boot' from Image/boot.img
                LBA 40960 through 43008 (2049 sectors), 1.00 MiB
+               over 2049 of the 62331904 sectors of partition '1', as the device is now, which holds a FAT32 filesystem
                partition 'rootfs' from Image/rootfs.img
                LBA 434176 through 446463 (12288 sectors), 6.00 MiB
+               over 12288 of the 62331904 sectors of partition '1', as the device is now, which holds a FAT32 filesystem
                the backup GPT in the device's last sectors
                LBA 62333919 through 62333951 (33 sectors), 16.50 KiB
+               over 33 of the 62331904 sectors of partition '1', as the device is now, which holds a FAT32 filesystem
                the primary GPT (protective MBR, header, and entry array from sector 0)
                LBA 0 through 33 (34 sectors), 17.00 KiB
                the ID block, 3 images laid out by its RKNS header
@@ -131,6 +136,15 @@ the write, and writes the runs in the order the plan lists them:
 Each run is written and read back window by window, as `flash` reads back a single image. The
 first window that fails stops the whole write there. `--dry-run` prints the plan and stops, and
 `--yes` answers the prompt.
+
+The package's own table places each run. Under each, the plan names the partitions it lands on
+as the device is now, and what each holds, because the package's table replaces them. Here the
+card held one FAT32 partition from sector 2048 to its end.
+
+A package replaces the boot chain. The primary GPT can be written over a bootloader, such as an
+Allwinner boot0 at sector 16. The plan names it on a `replaces` line rather than refuse it.
+A disk that carries the JH7110 boot ROM's fix-up keeps it, on a `keeps` line, as every GPT write
+does. [The JH7110 eMMC fix-up](partition-tables.md#the-jh7110-emmc-fix-up) describes it.
 
 ### The partition table the package lays down
 

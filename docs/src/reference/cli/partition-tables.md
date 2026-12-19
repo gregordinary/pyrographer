@@ -359,8 +359,9 @@ header's check, and the ROM loads its SPL from a backup address instead. `spl_to
 both words: the backup address at byte `0x4`, and the sentinel `0x5A5A5A5A` at byte `0x290`.
 
 `author-gpt` writes a fresh protective MBR over the first word, and `repair-table` rewrites the
-sector that holds the second. Both commands keep the fix-up a disk already carries, and the plan
-says so on a `keeps` line. The line names the backup address and the partition it falls in:
+sector that holds the second. Both commands keep the fix-up a disk already carries, and so does
+`flash-firmware`. The plan says so on a `keeps` line. The line names the backup address and the
+partition it falls in:
 
 ```text
   keeps        This write keeps the JH7110 boot ROM's eMMC fix-up that the disk carries. The ROM loads its SPL from byte 0x200000, inside partition 'spl'.

@@ -7181,6 +7181,26 @@ fn firmware_plan(app: &App, plan: &FirmwarePlan, ui: &mut egui::Ui) {
                         run.sectors,
                         human_bytes(run.bytes)
                     ));
+                    // What the run destroys: the partitions it lands on as the board
+                    // is now, which the package's table replaces.
+                    if matches!(&run.touches, Touches::Partitions(over) if !over.is_empty()) {
+                        partition_rows(&run.touches, false, ui);
+                    }
+                });
+                ui.end_row();
+            }
+
+            if let Some(said) = plan.describe_boot_stage() {
+                ui.label("replaces");
+                measured(ui, |ui| {
+                    ui.label(said);
+                });
+                ui.end_row();
+            }
+            if let Some(said) = plan.describe_boot_fixup() {
+                ui.label("keeps");
+                measured(ui, |ui| {
+                    ui.label(said);
                 });
                 ui.end_row();
             }
@@ -10865,6 +10885,8 @@ mod tests {
                 path: "package-file".to_string(),
                 why: "the entry is the packing tool's own list of files",
             }],
+            boot_stage: None,
+            boot_fixup: None,
             id_block_header: "FlashHead".to_string(),
             id_block_images: vec![IdbImage {
                 stage: "FlashBoost".to_string(),
@@ -10918,6 +10940,48 @@ mod tests {
             "(rk3576)",
             "NEW_IDB set",
             "rk3576: the loader's answer matches",
+        ] {
+            assert!(words.contains(wanted), "missing {wanted:?} in: {words}");
+        }
+    }
+
+    /// A package plan says what each run destroys on the board as it is now, the
+    /// bootloader its primary GPT replaces, and the JH7110 fix-up it keeps, in
+    /// core's words. A plan with neither draws no such row.
+    #[test]
+    fn the_firmware_plan_screen_names_what_it_replaces_and_keeps() {
+        use pyrographer_core::codec::contents::{Contents, Format};
+        use pyrographer_core::verbs::BootStage;
+
+        let app = an_app();
+        let words = drawn(|ui| firmware_plan(&app, &a_firmware_plan(), ui));
+        assert!(
+            !words.contains("Sector ") && !words.contains("eMMC fix-up"),
+            "{words}"
+        );
+
+        let mut plan = a_firmware_plan();
+        plan.runs[0].touches = Touches::Partitions(vec![Overlap {
+            name: "1".to_string(),
+            first_lba: 0x9000,
+            covered: 2048,
+            total: 0x10000,
+            holds: Some(Contents::Format(Format::Ext(4))),
+        }]);
+        plan.boot_stage = Some(BootStage {
+            sector: 1,
+            holds: Format::AmlogicBoot,
+        });
+        plan.boot_fixup = Some(pyrographer_core::codec::splhdr::DiskFixup {
+            backup_offset: 0x20_0000,
+        });
+        let words = drawn(|ui| firmware_plan(&app, &plan, ui));
+        for wanted in [
+            "2048 of its 65536 sectors, now holds",
+            "replaces",
+            "Sector 1 holds an Amlogic boot image",
+            "keeps",
+            "eMMC fix-up",
         ] {
             assert!(words.contains(wanted), "missing {wanted:?} in: {words}");
         }

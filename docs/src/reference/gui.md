@@ -550,8 +550,10 @@ The plan then lists every run in the order it is written:
 2. The backup GPT, then the primary
 3. The ID block, at sector 64, last
 
-The plan also names the ID block's images, the partitions the board holds afterward, and the
-entries left out. It shows what the loader file claims, and whether the running loader claims
+Under each run, the plan names the partitions it lands on as the board is now, and what each
+holds. A bootloader under the primary GPT is named on a *replaces* row. A JH7110 fix-up the disk
+carries is kept, and named on a *keeps* row. The plan also names the ID block's images, the
+partitions the board holds afterward, and the entries left out. It shows what the loader file claims, and whether the running loader claims
 `NEW_IDB`. [Firmware packages and the ID block](cli/firmware.md) describes each check and each
 refusal.
 
