@@ -11,6 +11,7 @@
 
 - [RAM-booting mainline U-Boot from maskrom](guides/maskrom-uboot.md)
 - [Flashing a disk image from maskrom](guides/maskrom-flash.md)
+- [Setting up a Linux machine for TFTP](guides/tftp-setup.md)
 
 # Boards
 

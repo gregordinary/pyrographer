@@ -162,9 +162,9 @@ In the native window, *Route* chooses how each block of a write reaches the boar
 each block goes by `loady` over the serial line, at about 10 KiB a second. Checked, the board fetches
 each block from this machine by its own `tftpboot`, in well under a second.
 
-The network route needs a cable to the board's network port, an address on its subnet, and port 69,
-as [TFTP](cli/tftp.md#port-69) describes. *Board address* sets the board's address for the session,
-where it differs from the loader's own. One small load proves the route as the board opens, so a
+The network route needs a cable to the board's network port, an address on its subnet, and port 69.
+[Setting up a Linux machine for TFTP](../guides/tftp-setup.md) prepares all three. *Board address*
+sets the board's address for the session, where it differs from the loader's own. One small load proves the route as the board opens, so a
 route that does not work fails the open with the reason. A browser has no UDP, so a tab always uses
 the serial line.
 

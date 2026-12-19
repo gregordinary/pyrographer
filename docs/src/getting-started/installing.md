@@ -128,6 +128,20 @@ and back in:
 sudo usermod -aG dialout "$USER"
 ```
 
+### Port 69 on Linux
+
+`tftp serve`, `tftp receive` and a W1700K's network route listen on UDP port 69, and Linux lets a
+program listen below port 1024 only with a privilege. Grant it to each binary:
+
+```sh
+sudo setcap cap_net_bind_service=+ep "$(command -v pyrographer)"
+sudo setcap cap_net_bind_service=+ep "$(command -v pyrographer-gui)"
+```
+
+An install replaces the file, and the new file carries no capability. Grant it again after each
+`cargo install`. [Setting up a Linux machine for TFTP](../guides/tftp-setup.md) compares the other
+grants, and sets up the network port and the firewall a board needs.
+
 ### Block devices on Linux
 
 Listing disks needs no privilege. Every other command on a disk opens it first, including

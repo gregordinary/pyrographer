@@ -20,6 +20,8 @@ directions and through U-Boot's prompt. Every transfer there is checked with U-B
 A board in a recovery mode talks to fixed addresses. This machine therefore needs an address on
 the board's subnet, on the port wired to the board. A board's default address is often the address
 of a home router too. Wire the board to a port of its own, or use a direct cable.
+[Setting up a Linux machine for TFTP](../../guides/tftp-setup.md) gives that port its address,
+admits the board through the firewall, and grants port 69.
 
 A push names the address this machine faces the board from, before anything is sent. A plan that
 shows an address on another network means the board is not reachable from this machine as it is
@@ -133,6 +135,10 @@ A server that never answers ends the push:
 ```text
 error: nothing answered from 192.168.1.1:69 within 30s
 ```
+
+A host firewall that admits only port 69 ends a push the same way. The board's server answers
+from a new port, and the firewall drops the answer.
+[Opening the firewall](../../guides/tftp-setup.md#opening-the-firewall) gives the rule that admits it.
 
 ## Serving a file a board pulls
 
@@ -296,8 +302,9 @@ capability to this program. An install replaces the file, so grant it again afte
     sudo setcap cap_net_bind_service=+ep /usr/local/bin/pyrographer
 ```
 
-The hint also names the sysctl that lets every program bind from port 69 up. A push needs no
-privilege, because the board listens and this machine sends from any port. On Windows and macOS,
+The hint also names the sysctl that lets every program bind from port 69 up.
+[Granting port 69](../../guides/tftp-setup.md#granting-port-69) compares the grants. A push needs
+no privilege, because the board listens and this machine sends from any port. On Windows and macOS,
 listening on port 69 is `[UNVERIFIED]`.
 
 An address this machine does not have is refused, and the error names it. So is a port another

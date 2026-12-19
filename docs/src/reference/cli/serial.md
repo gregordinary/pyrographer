@@ -665,11 +665,13 @@ pyrographer flash 24 chainloader.itb --device ecnt@/dev/ttyUSB0 --via pull
 ```
 
 The network route needs a cable to the board's network port, an address on the board's subnet,
-and port 69, as [TFTP](tftp.md#port-69) describes. The board's address is the loader's own
-`ipaddr`, or the one `--board-ip` names for the session. Before the plan, one 4 KiB load proves the
-route, and the plan names it. `serverip` changes for the session only, and nothing is saved. A
-block whose load fails is stopped with Ctrl-C and sent again, within its three attempts. The
-read-back is on the board either way, so the network shortens a write and not a `dump`.
+and port 69. [Setting up a Linux machine for TFTP](../../guides/tftp-setup.md) prepares all three.
+
+The board's address is the loader's own `ipaddr`, or the one `--board-ip` names for the session.
+Before the plan, one 4 KiB load proves the route, and the plan names it. `serverip` changes for the
+session only, and nothing is saved. A block whose load fails is stopped with Ctrl-C and sent again,
+within its three attempts. The read-back is on the board either way, so the network shortens a write
+and not a `dump`.
 
 A short image is padded to its last block with `0xff`. A difference stops the write, and the
 error names the first byte that differs.
