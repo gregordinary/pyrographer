@@ -146,7 +146,7 @@ use web_sys::{
 };
 
 use super::chunk::ChunkBuffer;
-use super::web::{after, await_js, await_within, describe, timed_out};
+use super::web::{CALL_DEADLINE, after, await_within, describe, timed_out, value_within};
 use super::{Serial, Signal};
 use crate::{Error, Result};
 
@@ -288,12 +288,12 @@ pub async fn request_port() -> Result<Option<SerialPort>> {
 pub async fn list_permitted_ports() -> Result<Vec<SerialPort>> {
     let serial = serial()?;
 
-    let ports = JsFuture::from(serial.get_ports()).await.map_err(|e| {
-        Error::Transport(format!(
-            "the browser would not list the serial ports it has permission for: {}",
-            describe(&e)
-        ))
-    })?;
+    let ports = value_within(
+        serial.get_ports(),
+        CALL_DEADLINE,
+        "listing the serial ports this site was given permission for",
+    )
+    .await?;
 
     Ok(ports.into_iter().collect())
 }
@@ -372,10 +372,19 @@ impl WebSerialTransport {
     /// A `SerialPort`'s streams can be locked by one reader at a time. A reader
     /// taken per read would have to release its lock while a chunk was still in
     /// flight.
+    ///
+    /// The open waits [`CONTROL_DEADLINE`](super::CONTROL_DEADLINE), as WebUSB's
+    /// does, and an open the browser never settles is [`Error::Timeout`]. A
+    /// browser that finishes it later leaves the port open in this tab, which the
+    /// next open reports as busy, with the remedy.
     pub async fn open_at(port: SerialPort, baud: u32) -> Result<Self> {
-        await_js(port.open(&line_options(baud)), "opening the serial port")
-            .await
-            .map_err(open_error)?;
+        await_within(
+            port.open(&line_options(baud)),
+            CALL_DEADLINE,
+            "opening the serial port",
+        )
+        .await
+        .map_err(open_error)?;
         let (reader, writer) = take_streams(&port)?;
 
         Ok(Self {

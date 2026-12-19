@@ -42,6 +42,15 @@ pub const QUICK_REPLY: Duration = BULK_DEADLINE;
 /// It is not measured against a phone. **\[WEAK\]**
 pub const SLOW_REPLY: Duration = Duration::from_secs(10 * 60);
 
+/// The most `INFO` and `TEXT` lines one command is answered with before the reply
+/// that ends it: 16,384, at most 4 MiB of text.
+///
+/// Each line restarts the wait for the next. A device that never stops sending
+/// them would hold a command forever, and fill memory with its lines. `getvar:all`
+/// is one line per variable, a few hundred on a phone with slots. The limit is a
+/// judgment rather than a measured bound **\[WEAK\]**.
+pub const MAX_MESSAGES: usize = 1 << 14;
+
 /// Where the `INFO` and `TEXT` lines a device sends are handed, as they arrive.
 pub type MessageSink<'a> = &'a mut dyn FnMut(&str);
 
@@ -358,7 +367,7 @@ pub fn is_slot_name(slot: &str) -> bool {
 /// says it lies.
 async fn index_sparse(image: &mut dyn ReadAt, header: sparse::Header) -> Result<SparseIndex> {
     let size = image.size();
-    let mut index = SparseIndex::new(header, size);
+    let mut index = SparseIndex::new(header, size)?;
     let mut buffer = Vec::new();
     while let Some(at) = index.next_offset() {
         let len = (index.chunk_read_len() as u64).min(size.saturating_sub(at)) as usize;
@@ -683,7 +692,11 @@ impl<T: Transport> Fastboot<T> {
         if cancel.is_canceled() {
             return Err(Error::Canceled);
         }
-        let len: u64 = pieces.iter().map(Piece::len).sum();
+        // Saturating, so pieces that add up past a `u64` are refused as too long
+        // for a download rather than wrapping into a length that looks small.
+        let len = pieces
+            .iter()
+            .fold(0u64, |sum, piece| sum.saturating_add(piece.len()));
         let announce = fastboot::download(len)?;
         let announced = String::from_utf8_lossy(&announce).into_owned();
         self.ready()?;
@@ -1109,8 +1122,11 @@ impl<T: Transport> Fastboot<T> {
     }
 
     /// Read replies until one ends the command, handing `INFO` and `TEXT` lines
-    /// to `messages`. Each reply is waited for up to `wait`.
+    /// to `messages`. Each reply is waited for up to `wait`. A device that sends
+    /// more than [`MAX_MESSAGES`] lines is out of step with the host, and the
+    /// conversation is over.
     async fn reply(&mut self, wait: Duration, messages: MessageSink<'_>) -> Result<Reply> {
+        let mut lines = 0usize;
         loop {
             let bytes = self
                 .transport
@@ -1120,7 +1136,17 @@ impl<T: Transport> Fastboot<T> {
             let reply =
                 fastboot::parse_reply(&bytes).inspect_err(|_| self.desynchronized = true)?;
             match reply {
-                Reply::Info(line) | Reply::Text(line) => messages(&line),
+                Reply::Info(line) | Reply::Text(line) => {
+                    lines += 1;
+                    if lines > MAX_MESSAGES {
+                        self.desynchronized = true;
+                        return Err(Error::Protocol(format!(
+                            "the device sent more than {MAX_MESSAGES} lines without ending the \
+                             command"
+                        )));
+                    }
+                    messages(&line);
+                }
                 ended => return Ok(ended),
             }
         }
@@ -1211,6 +1237,22 @@ mod tests {
         assert_eq!(variables.product(), Some("dumpling"));
         assert_eq!(variables.unlocked(), Some(true));
         assert_eq!(variables.entries().len(), 2);
+        device.into_transport().assert_drained();
+    }
+
+    /// A device that never stops sending lines is cut off at the limit, and the
+    /// conversation is over rather than held forever.
+    #[test]
+    fn a_device_that_never_ends_a_command_is_cut_off() {
+        let mut steps = vec![write("oem log")];
+        steps.extend((0..=MAX_MESSAGES).map(|_| reply("INFOmore")));
+        let mut device = Fastboot::new(ScriptedTransport::new(steps));
+        let mut seen = 0usize;
+        let result = pollster::block_on(device.run("oem log", SLOW_REPLY, &mut |_| seen += 1));
+        let error = result.expect_err("it never ended");
+        assert!(matches!(error, Error::Protocol(_)), "{error}");
+        assert_eq!(seen, MAX_MESSAGES);
+        assert!(device.is_desynchronized());
         device.into_transport().assert_drained();
     }
 

@@ -54,16 +54,12 @@ use web_sys::{
     UsbRequestType, UsbTransferStatus,
 };
 
-use super::web::{after, await_within, describe, failure, timed_out};
+use super::web::{CALL_DEADLINE, after, await_within, describe, failure, timed_out, value_within};
 use super::{Control, DfuOpen, Transport, needs_zero_length_packet};
 use crate::codec::dfu;
 use crate::codec::dfu_alt;
 use crate::discovery::{self, InterfaceClass, Mode, serves_boot_protocol};
 use crate::{Error, Result};
-
-/// How long a call outside a transfer can take, such as an open or a claim: the
-/// seam's [`CONTROL_DEADLINE`](super::CONTROL_DEADLINE).
-const CALL_DEADLINE: Duration = super::CONTROL_DEADLINE;
 
 /// How long the host waits for one bulk write: the seam's
 /// [`BULK_DEADLINE`](super::BULK_DEADLINE), which the native transport reads too.
@@ -230,12 +226,12 @@ pub async fn list_permitted(
 ) -> Result<Vec<UsbDevice>> {
     let usb = usb()?;
 
-    let devices = JsFuture::from(usb.get_devices()).await.map_err(|e| {
-        Error::Transport(format!(
-            "the browser would not list the devices it has permission for: {}",
-            describe(&e)
-        ))
-    })?;
+    let devices = value_within(
+        usb.get_devices(),
+        CALL_DEADLINE,
+        "listing the devices this site was given permission for",
+    )
+    .await?;
 
     Ok(devices
         .into_iter()
@@ -757,7 +753,16 @@ impl Transport for WebUsbTransport {
                 .await?;
 
                 check(result.status(), "control IN")?;
-                Ok(bytes_of(result.data().as_ref()))
+                let bytes = bytes_of(result.data().as_ref());
+                // As for a bulk IN: more than was asked for is the error, not a
+                // surplus to trim.
+                if bytes.len() > usize::from(length) {
+                    return Err(Error::Protocol(format!(
+                        "control IN answered a {length}-byte request with {} bytes",
+                        bytes.len()
+                    )));
+                }
+                Ok(bytes)
             }
 
             Control::Out {

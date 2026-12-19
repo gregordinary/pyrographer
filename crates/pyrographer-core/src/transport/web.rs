@@ -47,19 +47,6 @@ pub(super) fn failure(what: &str, error: &JsValue) -> Error {
     }
 }
 
-/// Await a promise that resolves with nothing.
-///
-/// A rejection becomes the error [`failure`] gives.
-pub(super) async fn await_js<T>(promise: Promise<T>, what: &str) -> Result<()>
-where
-    T: wasm_bindgen::convert::FromWasmAbi + 'static,
-{
-    JsFuture::from(promise)
-        .await
-        .map(|_| ())
-        .map_err(|e| failure(what, &e))
-}
-
 /// The value [`after`]'s promise resolves with, which nothing else produces.
 ///
 /// A bare `setTimeout` resolves with `undefined`. That value would work as the
@@ -123,6 +110,10 @@ pub(super) fn after(how_long: Duration) -> Result<Promise<JsValue>> {
     }))
 }
 
+/// How long a call outside a transfer can take, such as an open, a claim or a
+/// list of granted devices: the seam's [`CONTROL_DEADLINE`](super::CONTROL_DEADLINE).
+pub(super) const CALL_DEADLINE: Duration = super::CONTROL_DEADLINE;
+
 /// Await a promise, or give up on it after `deadline`.
 ///
 /// A promise the browser never settles would otherwise hold a job forever. This
@@ -137,6 +128,37 @@ pub(super) async fn await_within<T>(
 where
     T: wasm_bindgen::convert::FromWasmAbi + 'static,
 {
+    settle_within(promise, deadline, what).await.map(|_| ())
+}
+
+/// Await a promise for its answer, or give up on it after `deadline`.
+///
+/// It is [`await_within`] for a call whose answer is wanted, such as the list a
+/// browser keeps of the devices and ports this origin was granted. An answer of
+/// another type than the promise names is [`Error::Protocol`].
+pub(super) async fn value_within<T>(
+    promise: Promise<T>,
+    deadline: Duration,
+    what: &'static str,
+) -> Result<T>
+where
+    T: JsCast + wasm_bindgen::convert::FromWasmAbi + 'static,
+{
+    settle_within(promise, deadline, what)
+        .await?
+        .dyn_into::<T>()
+        .map_err(|_| Error::Protocol(format!("{what} settled with an answer of another type")))
+}
+
+/// Race `promise` against [`after`]`(deadline)`, and return what it settled with.
+async fn settle_within<T>(
+    promise: Promise<T>,
+    deadline: Duration,
+    what: &'static str,
+) -> Result<JsValue>
+where
+    T: wasm_bindgen::convert::FromWasmAbi + 'static,
+{
     let timer = after(deadline)?;
     let race = Promise::race(js_sys::Array::of2(promise.as_ref(), timer.as_ref()).as_ref());
     let settled = JsFuture::from(race).await.map_err(|e| failure(what, &e))?;
@@ -146,5 +168,5 @@ where
             waited: deadline,
         });
     }
-    Ok(())
+    Ok(settled)
 }

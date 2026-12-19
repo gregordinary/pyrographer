@@ -99,8 +99,12 @@ pub fn locate(tail: &[u8], tail_offset: u64) -> Result<Located> {
         size: u64::from(size),
         entries: u64::from(entries),
     };
-    let directory_end = directory.offset + directory.size;
-    if directory_end > tail_offset + at as u64 {
+    let directory_end = directory.offset.checked_add(directory.size);
+    let record = tail_offset.checked_add(at as u64);
+    if directory_end
+        .zip(record)
+        .is_none_or(|(end, record)| end > record)
+    {
         return Err(not_a_zip("its central directory runs past its end record"));
     }
     Ok(Located::Directory(directory))
@@ -158,7 +162,8 @@ pub fn entries(directory: &[u8]) -> Result<Vec<Entry>> {
                 "an entry runs past the end of its central directory",
             ));
         }
-        let name = String::from_utf8_lossy(&directory[name_at..extra_at]).into_owned();
+        // The name is quoted in an error, so it carries no control character.
+        let name = super::printable(&String::from_utf8_lossy(&directory[name_at..extra_at]));
 
         // A zip64 extra field holds, in order, each of the three values that is
         // all ones in the entry itself.
@@ -199,7 +204,9 @@ pub fn entries(directory: &[u8]) -> Result<Vec<Entry>> {
 /// Where an entry's data begins, from its local header.
 ///
 /// The local header repeats the name and carries an extra field of its own length.
-/// The data's offset is therefore read here, not from the central directory.
+/// The data's offset is therefore read here, not from the central directory. An
+/// offset past the largest a `u64` holds, which a zip64 field can name, is refused
+/// as a file that is not a zip.
 pub fn data_offset(local: &[u8], entry: &Entry) -> Result<u64> {
     if local.len() < LOCAL_HEADER_LEN || local[..4] != LOCAL_SIGNATURE {
         return Err(not_a_zip(&format!(
@@ -209,13 +216,23 @@ pub fn data_offset(local: &[u8], entry: &Entry) -> Result<u64> {
     }
     let name_len = u64::from(u16_at(local, 26));
     let extra_len = u64::from(u16_at(local, 28));
-    Ok(entry.local_offset + LOCAL_HEADER_LEN as u64 + name_len + extra_len)
+    entry
+        .local_offset
+        .checked_add(LOCAL_HEADER_LEN as u64 + name_len + extra_len)
+        .ok_or_else(|| {
+            not_a_zip(&format!(
+                "the data of {} would begin past the end of any file",
+                entry.name
+            ))
+        })
 }
 
 /// The devices an update package's metadata names, from its `pre-device` line.
 ///
 /// The line lists one codename, or several separated by commas **\[UNVERIFIED\]**:
 /// a `|` is taken as a separator too. An empty list is a package that names none.
+/// Each name is shown on a plan, so each control character in it is replaced,
+/// through [`printable`](super::printable).
 pub fn ota_devices(metadata: &str) -> Vec<String> {
     metadata
         .lines()
@@ -223,7 +240,7 @@ pub fn ota_devices(metadata: &str) -> Vec<String> {
         .flat_map(|value| value.split([',', '|']))
         .map(str::trim)
         .filter(|device| !device.is_empty())
-        .map(str::to_string)
+        .map(super::printable)
         .collect()
 }
 
@@ -335,6 +352,35 @@ pub(crate) mod tests {
         assert_eq!(found, b"pre-device=lynx\n");
     }
 
+    /// A zip64 field can name an offset near the top of a `u64`. The data's offset
+    /// past it is refused rather than wrapped, and the entry's name reaches the
+    /// error with no control character in it.
+    #[test]
+    fn a_data_offset_past_the_largest_is_refused() {
+        let archive = build(&[("a\x1b[2Jb", b"0123")], b"");
+        let local = &archive[..LOCAL_HEADER_LEN];
+        let entry = Entry {
+            name: crate::codec::printable("a\x1b[2Jb"),
+            method: STORED,
+            compressed: 4,
+            uncompressed: 4,
+            local_offset: u64::MAX - 10,
+        };
+        let error = data_offset(local, &entry).expect_err("it would wrap");
+        assert!(!error.to_string().contains('\u{1b}'), "{error}");
+
+        let tail_offset = archive.len().saturating_sub(TAIL_LEN);
+        let Located::Directory(directory) =
+            locate(&archive[tail_offset..], tail_offset as u64).unwrap()
+        else {
+            panic!("a plain archive");
+        };
+        let start = directory.offset as usize;
+        let listed = entries(&archive[start..start + directory.size as usize]).unwrap();
+        assert_eq!(listed[0].name, "a\u{fffd}[2Jb");
+        assert!(locate(&archive[tail_offset..], u64::MAX).is_err());
+    }
+
     #[test]
     fn a_file_that_is_not_a_zip_is_refused() {
         assert!(locate(b"ANDROID!........................", 0).is_err());
@@ -352,6 +398,10 @@ pub(crate) mod tests {
             ["dumpling", "cheeseburger"]
         );
         assert_eq!(ota_devices("pre-device=a|b"), ["a", "b"]);
+        assert_eq!(
+            ota_devices("pre-device=x\x1b[2A\x1b[2Ky"),
+            ["x\u{fffd}[2A\u{fffd}[2Ky"]
+        );
         assert!(ota_devices("ota-type=AB\n").is_empty());
     }
 

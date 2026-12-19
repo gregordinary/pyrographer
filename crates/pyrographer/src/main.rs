@@ -556,6 +556,9 @@ TFTP OPTIONS (a board's network port):
                                   as the one U-Boot's crc32 printed for the range
                                   it sends
     --sha256 <hex>                For receive: the SHA-256 the file must have
+    --max-size <bytes>            For receive: the most the file can hold, such
+                                  as 512M or 8G (default 4G). A write larger
+                                  than this is refused.
     --yes                         For push and serve with no console: confirm
                                   without asking
     --dry-run                     For push and serve with no console: print the

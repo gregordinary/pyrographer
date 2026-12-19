@@ -37,6 +37,13 @@ pub const CHUNK_HEADER_LEN: usize = 12;
 /// **\[COMMUNITY\]**, and every eMMC and UFS block size divides it.
 pub const RAW_SPLIT_BLOCK_SIZE: u32 = 4096;
 
+/// The most chunks an image is indexed with: 1,048,576.
+///
+/// Every chunk is held in memory while a plan is made, and a crafted header can
+/// declare billions of empty ones. At this limit the index is about 24 MiB. It is
+/// a judgment rather than a bound measured on real images **\[WEAK\]**.
+pub const MAX_CHUNKS: u32 = 1 << 20;
+
 /// A raw chunk's type.
 const CHUNK_RAW: u16 = 0xcac1;
 /// A fill chunk's type.
@@ -191,14 +198,32 @@ pub struct SparseIndex {
 
 impl SparseIndex {
     /// Start an index for a file of `file_len` bytes with this header.
-    pub fn new(header: Header, file_len: u64) -> Self {
-        Self {
+    ///
+    /// The chunk count is checked before any chunk is read. A header declaring more
+    /// chunks than [`MAX_CHUNKS`] is refused. So is one declaring more chunk headers
+    /// than the file has bytes to hold.
+    pub fn new(header: Header, file_len: u64) -> Result<Self> {
+        if header.total_chunks > MAX_CHUNKS {
+            return Err(damaged(format!(
+                "it declares {} chunks, more than the {MAX_CHUNKS} pyrographer indexes",
+                header.total_chunks
+            )));
+        }
+        let room = file_len.saturating_sub(u64::from(header.header_len));
+        let headers = u64::from(header.total_chunks) * u64::from(header.chunk_header_len);
+        if headers > room {
+            return Err(damaged(format!(
+                "it declares {} chunks, and its {file_len} bytes cannot hold their headers",
+                header.total_chunks
+            )));
+        }
+        Ok(Self {
             header,
             chunks: Vec::new(),
             next_offset: u64::from(header.header_len),
             blocks_seen: 0,
             file_len,
-        }
+        })
     }
 
     /// The image's file header.
@@ -242,7 +267,17 @@ impl SparseIndex {
         let kind = u16_at(bytes, 0);
         let blocks = u32_at(bytes, 4);
         let total_len = u64::from(u32_at(bytes, 8));
-        let data_offset = self.next_offset + header_len as u64;
+        let past_the_end = || {
+            damaged(format!(
+                "chunk {} runs past the end of the {}-byte file",
+                self.chunks.len(),
+                self.file_len
+            ))
+        };
+        let data_offset = self
+            .next_offset
+            .checked_add(header_len as u64)
+            .ok_or_else(past_the_end)?;
 
         let kind = match kind {
             CHUNK_RAW => ChunkKind::Raw,
@@ -277,7 +312,10 @@ impl SparseIndex {
                 self.chunks.len()
             )));
         }
-        let end = self.next_offset + total_len;
+        let end = self
+            .next_offset
+            .checked_add(total_len)
+            .ok_or_else(past_the_end)?;
         if end > self.file_len {
             return Err(damaged(format!(
                 "chunk {} runs to byte {end}, past the end of the {}-byte file",
@@ -286,7 +324,7 @@ impl SparseIndex {
             )));
         }
         if kind != ChunkKind::Crc32 {
-            self.blocks_seen += u64::from(blocks);
+            self.blocks_seen = self.blocks_seen.saturating_add(u64::from(blocks));
         }
         if self.blocks_seen > u64::from(self.header.total_blocks) {
             return Err(damaged(format!(
@@ -406,9 +444,12 @@ pub struct Split {
 }
 
 impl Split {
-    /// How many bytes the download sends.
+    /// How many bytes the download sends, saturating at the largest a `u64`
+    /// holds.
     pub fn len(&self) -> u64 {
-        self.pieces.iter().map(Piece::len).sum()
+        self.pieces
+            .iter()
+            .fold(0u64, |sum, piece| sum.saturating_add(piece.len()))
     }
 
     /// Whether the download sends nothing.
@@ -681,7 +722,7 @@ mod tests {
     /// at the offset the index names.
     fn index(bytes: &[u8]) -> Result<SparseIndex> {
         let header = Header::parse(bytes)?.expect("a sparse image");
-        let mut index = SparseIndex::new(header, bytes.len() as u64);
+        let mut index = SparseIndex::new(header, bytes.len() as u64)?;
         while let Some(at) = index.next_offset() {
             let at = at as usize;
             let end = (at + index.chunk_read_len()).min(bytes.len());
@@ -774,6 +815,28 @@ mod tests {
         assert_eq!(header.total_blocks, 10);
         assert_eq!(header.total_chunks, 5);
         assert_eq!(header.expanded_len(), 80);
+    }
+
+    /// A chunk count is checked before a chunk is read. A header that declares more
+    /// chunks than its file could hold, or more than the index takes, is refused,
+    /// and nothing is indexed.
+    #[test]
+    fn a_chunk_count_the_file_cannot_hold_is_refused_before_indexing() {
+        let image = sample();
+        let mut header = Header::parse(&image.bytes).unwrap().unwrap();
+        let len = image.bytes.len() as u64;
+        assert!(SparseIndex::new(header, len).is_ok());
+
+        header.total_chunks = 1_000;
+        let error = SparseIndex::new(header, len).expect_err("1000 headers do not fit");
+        assert!(error.to_string().contains("1000 chunks"), "{error}");
+
+        header.total_chunks = MAX_CHUNKS + 1;
+        let error = SparseIndex::new(header, u64::MAX).expect_err("past the limit");
+        assert!(
+            error.to_string().contains(&MAX_CHUNKS.to_string()),
+            "{error}"
+        );
     }
 
     /// A damaged header is an error rather than a raw image, because writing it

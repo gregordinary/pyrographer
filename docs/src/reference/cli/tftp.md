@@ -256,6 +256,10 @@ Then at U-Boot's prompt, write the range with `tftpput`:
 overwrite an existing file unless you pass `--force`. Once the last block is in, it waits for
 U-Boot's own timeout before it returns, in case U-Boot did not hear the last acknowledgment.
 
+A write can hold at most 4 GiB. U-Boot states the file's size as it asks, and a larger write is
+refused before its first block. A write that states no size is stopped before the block that would
+pass the limit. `--max-size` sets another limit, such as `--max-size 8G`.
+
 The file lands as a `dump` does. The transfer is written to `<file>.partial`, which is renamed to
 `<file>` only once the transfer has ended whole. A transfer that fails leaves what arrived under
 the `.partial` name, and `<file>` as it was. `tftp receive` prints the received file's CRC-32 and

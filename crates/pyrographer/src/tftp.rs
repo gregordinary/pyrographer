@@ -818,6 +818,35 @@ struct ReceiveArgs {
     crc32: Option<u32>,
     /// The SHA-256 the received file must have, where the person knows it.
     sha256: Option<[u8; 32]>,
+    /// The most the file can hold, in bytes.
+    max_size: u64,
+}
+
+/// Read a byte count: decimal digits, with an optional `K`, `M`, `G` or `T` for
+/// KiB, MiB, GiB or TiB.
+fn size_value(text: &str) -> std::result::Result<u64, String> {
+    let (digits, scale) = match text.char_indices().last() {
+        Some((at, unit)) if unit.is_ascii_alphabetic() => {
+            let shift = match unit.to_ascii_uppercase() {
+                'K' => 10,
+                'M' => 20,
+                'G' => 30,
+                'T' => 40,
+                other => return Err(format!("`{other}` is not K, M, G or T")),
+            };
+            (&text[..at], shift)
+        }
+        _ => (text, 0),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("`{text}` is not a byte count, such as 4G or 512M"));
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|count| count.checked_mul(1 << scale))
+        .filter(|&bytes| bytes > 0)
+        .ok_or_else(|| format!("`{text}` is not a byte count this can hold"))
 }
 
 /// Read a CRC-32 written as eight hex digits, with or without `0x`.
@@ -860,6 +889,10 @@ fn parse_receive(args: &mut pico_args::Arguments) -> std::result::Result<Receive
     let sha256: Option<[u8; 32]> = args
         .opt_value_from_fn("--sha256", sha256_value)
         .map_err(|e| CliError::Usage(format!("--sha256: {e}")))?;
+    let max_size = args
+        .opt_value_from_fn("--max-size", size_value)
+        .map_err(|e| CliError::Usage(format!("--max-size: {e}")))?
+        .unwrap_or(tftp::RECEIVE_LIMIT);
     let path: String = args.free_from_str().map_err(|_| {
         CliError::Usage(
             "tftp receive needs the file to write, as in `tftp receive factory.bin --name \
@@ -875,6 +908,7 @@ fn parse_receive(args: &mut pico_args::Arguments) -> std::result::Result<Receive
         verbose,
         crc32,
         sha256,
+        max_size,
     })
 }
 
@@ -893,6 +927,7 @@ fn tftp_receive(mut args: pico_args::Arguments) -> Run {
         verbose,
         crc32,
         sha256,
+        max_size,
     } = parse_receive(&mut args)?;
     no_more(args)?;
 
@@ -913,6 +948,7 @@ fn tftp_receive(mut args: pico_args::Arguments) -> Run {
     let got = pollster::block_on(tftp::receive(
         &mut net,
         listener,
+        max_size,
         &mut out,
         &mut |event| render.render(event),
         &mut |event| show_tftp_event(verbose, event),
@@ -1192,6 +1228,25 @@ mod tests {
             parse_serve(&mut bound).unwrap().bind,
             "192.168.1.254:69".parse().unwrap()
         );
+    }
+
+    /// A receive takes 4 GiB unless told otherwise, and a limit is written as a
+    /// person writes a size.
+    #[test]
+    fn a_receive_reads_the_most_it_takes() {
+        let mut plain = arguments(&["--name", "up.bin", "out.bin"]);
+        assert_eq!(
+            parse_receive(&mut plain).unwrap().max_size,
+            tftp::RECEIVE_LIMIT
+        );
+        let mut named = arguments(&["--name", "up.bin", "--max-size", "8G", "out.bin"]);
+        assert_eq!(parse_receive(&mut named).unwrap().max_size, 8 << 30);
+
+        assert_eq!(size_value("512m"), Ok(512 << 20));
+        assert_eq!(size_value("1000"), Ok(1000));
+        for wrong in ["", "G", "4X", "-1", "+4G", "0", "4.5G", "99999999999T"] {
+            assert!(size_value(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

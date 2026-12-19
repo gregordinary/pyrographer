@@ -345,8 +345,14 @@ pub fn rawb(page: &[u8], system_blocks: u32) -> Option<Rawb> {
 pub const BMT_HEADER_LEN: usize = 20;
 
 /// How many bytes the remap table takes for a pool of `pool_blocks`.
+///
+/// A pool too large for a `usize` to count saturates rather than wraps. On a
+/// 32-bit target such as `wasm32`, it then names a length no page holds, and
+/// [`bmt`] reads no table.
 pub fn bmt_len(pool_blocks: u32) -> usize {
-    BMT_HEADER_LEN + 4 * pool_blocks as usize
+    (pool_blocks as usize)
+        .saturating_mul(4)
+        .saturating_add(BMT_HEADER_LEN)
 }
 
 /// The remap table: which pool block stands in for each block that went bad in

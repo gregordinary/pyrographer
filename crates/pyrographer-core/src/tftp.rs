@@ -81,6 +81,13 @@ pub const LIMITS: Limits = Limits {
     timeout: 10,
 };
 
+/// The most [`receive`] takes unless its caller names another limit: 4 GiB.
+///
+/// A peer decides how much a write sends, and one that does not stop would fill
+/// the host's disk. A board's `tftpput` sends from its RAM, and a larger upload
+/// is taken by naming a larger limit.
+pub const RECEIVE_LIMIT: u64 = 4 << 30;
+
 /// The block size a push asks for. `tftpsrv` answers with 512 whatever it is
 /// asked, and a server that agrees to more is used at what it agrees to.
 pub const PUSH_BLOCK_SIZE: u16 = 1468;
@@ -1270,9 +1277,16 @@ pub async fn serve<N: Datagram>(
 /// upload failed.
 /// A `tsize` the sender stated that disagrees with what it sent is
 /// [`Error::Protocol`].
+///
+/// No more than `limit` bytes are written to `out`. A write whose `tsize` states
+/// more is refused with [`ErrorCode::DiskFull`] before its first block, and the
+/// wait goes on. One that states nothing and sends more is stopped with the same
+/// error before the block that would pass the limit is written. [`RECEIVE_LIMIT`]
+/// is the limit a caller names when it has no other.
 pub async fn receive<N: Datagram>(
     net: &mut N,
     listener: Listener<N::Socket>,
+    limit: u64,
     out: &mut dyn ImageWriter,
     progress: ProgressSink<'_>,
     events: EventSink<'_>,
@@ -1326,6 +1340,7 @@ pub async fn receive<N: Datagram>(
             local.ip(),
             from,
             &request,
+            limit,
             out,
             &mut written,
             &mut watch,
@@ -1980,11 +1995,13 @@ async fn send_blocks<S: DatagramSocket>(
 }
 
 /// Answer a write request for the expected name, and receive the file.
+#[allow(clippy::too_many_arguments)]
 async fn receive_one<N: Datagram>(
     net: &mut N,
     ip: IpAddr,
     peer: SocketAddr,
     request: &Heard,
+    limit: u64,
     out: &mut dyn ImageWriter,
     written: &mut bool,
     watch: &mut Watch<'_, '_>,
@@ -1993,6 +2010,16 @@ async fn receive_one<N: Datagram>(
     socket.connect(peer).await?;
     let (agreed, oack) = tftp::answer(&request.options, LIMITS, None);
     let name = &request.name_text();
+    if let Some(stated) = agreed.transfer_size
+        && stated > limit
+    {
+        let why = format!("the file is {stated} bytes, more than the {limit} this server takes");
+        let _ = socket.send(&tftp::error(ErrorCode::DiskFull, &why)).await;
+        return Err(Error::Protocol(format!(
+            "{peer} asked to write {stated} bytes, more than the {limit} this receive takes. \
+             Nothing was written"
+        )));
+    }
     // An OACK answers a write request as ACK 0 does, and either goes again while
     // the sender is silent before its first block.
     let mut answer = if oack.is_empty() {
@@ -2078,13 +2105,22 @@ async fn receive_one<N: Datagram>(
                         silences = 0;
                         idle = 0;
                         // A sender that goes on past the length it stated is not
-                        // sending that file, and would fill the disk with it.
+                        // sending that file, and would fill the disk with it. One
+                        // that stated none is held to the limit.
                         done += data.len() as u64;
                         if let Some(stated) = stated
                             && done > stated
                         {
                             let why =
                                 format!("sent more than the {stated} bytes it said the file holds");
+                            let _ = socket.send(&tftp::error(ErrorCode::DiskFull, &why)).await;
+                            return Err(Error::Protocol(format!("{peer} {why}")));
+                        }
+                        if done > limit {
+                            let why = format!(
+                                "sent more than the {limit} bytes this server takes, so the \
+                                 transfer was stopped there"
+                            );
                             let _ = socket.send(&tftp::error(ErrorCode::DiskFull, &why)).await;
                             return Err(Error::Protocol(format!("{peer} {why}")));
                         }
@@ -2976,6 +3012,15 @@ mod tests {
     }
 
     fn run_receive(net: &mut ScriptedNetwork, name: &str) -> (Result<Transferred>, Vec<u8>) {
+        run_receive_within(net, name, RECEIVE_LIMIT)
+    }
+
+    /// [`run_receive`], taking no more than `limit` bytes.
+    fn run_receive_within(
+        net: &mut ScriptedNetwork,
+        name: &str,
+        limit: u64,
+    ) -> (Result<Transferred>, Vec<u8>) {
         let mut out = SyncWriter::new(Vec::new());
         let result = pollster::block_on(async {
             let listener = listen(net, at([0, 0, 0, 0], 69), name).await?;
@@ -2983,6 +3028,7 @@ mod tests {
             receive(
                 net,
                 listener,
+                limit,
                 &mut out,
                 &mut progress,
                 &mut events,
@@ -3175,6 +3221,77 @@ mod tests {
         let (result, got) = run_receive(&mut net, "up.bin");
         result.expect("the real sender is received");
         assert_eq!(got, file);
+        net.assert_drained();
+    }
+
+    /// A write whose `tsize` states more than the limit is refused before its first
+    /// block, with nothing written, and the receiver goes on to the next sender.
+    #[test]
+    fn a_write_stating_more_than_the_limit_is_refused_before_it_starts() {
+        let file = payload(10);
+        let big = at(BOARD, 1906);
+        let client = at(BOARD, 1907);
+        let mut steps = listening();
+        steps.push(arrive(0, big, uboot_write("up.bin", 3000)));
+        steps.extend(transfer_socket(1, big));
+        steps.push(send(
+            1,
+            big,
+            tftp::error(
+                ErrorCode::DiskFull,
+                "the file is 3000 bytes, more than the 1000 this server takes",
+            ),
+        ));
+        steps.push(arrive(
+            0,
+            client,
+            tftp::write_request("up.bin", &Options::default()),
+        ));
+        steps.extend(transfer_socket(2, client));
+        steps.push(send(2, client, tftp::ack(0)));
+        steps.push(arrive(2, client, tftp::data(1, &file)));
+        steps.push(send(2, client, tftp::ack(1)));
+        steps.push(NetStep::Silence { socket: 2 });
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, got) = run_receive_within(&mut net, "up.bin", 1000);
+        result.expect("the sender within the limit is received");
+        assert_eq!(got, file);
+        net.assert_drained();
+    }
+
+    /// A write that states no length is stopped before the block that would take
+    /// it past the limit is written, and the receive ends with what came before.
+    #[test]
+    fn a_write_past_the_limit_is_stopped_before_the_block_that_passes_it() {
+        let file = payload(1200);
+        let client = at(BOARD, 1908);
+        let mut steps = listening();
+        steps.push(arrive(
+            0,
+            client,
+            tftp::write_request("up.bin", &Options::default()),
+        ));
+        steps.extend(transfer_socket(1, client));
+        steps.push(send(1, client, tftp::ack(0)));
+        steps.push(arrive(1, client, tftp::data(1, &file[..512])));
+        steps.push(send(1, client, tftp::ack(1)));
+        steps.push(arrive(1, client, tftp::data(2, &file[512..1024])));
+        steps.push(send(
+            1,
+            client,
+            tftp::error(
+                ErrorCode::DiskFull,
+                "sent more than the 1000 bytes this server takes, so the transfer was stopped \
+                 there",
+            ),
+        ));
+        let mut net = ScriptedNetwork::new(steps);
+
+        let (result, got) = run_receive_within(&mut net, "up.bin", 1000);
+        let error = result.expect_err("the limit stops it");
+        assert!(error.to_string().contains("1000 bytes"), "{error}");
+        assert_eq!(got, &file[..512]);
         net.assert_drained();
     }
 
