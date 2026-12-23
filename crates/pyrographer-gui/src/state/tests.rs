@@ -25,8 +25,8 @@ use pyrographer_core::testing::{
     CHIP_VERSION, FLASH_SECTORS, RK3588_CHIP_VERSION, a_boards_partitions, cbw, cbw_with_subcode,
     fastboot_plan_variables, gpt_copy, gpt_table, partition_head, scripted_chip_version,
     scripted_chip_version_of, scripted_gpt, scripted_holdings, scripted_info, scripted_info_of,
-    scripted_no_table, scripted_plan, scripted_plan_with_gpt, scripted_read,
-    scripted_storage_medium, sector,
+    scripted_no_table, scripted_plan, scripted_plan_with_gpt, scripted_protective_mbr,
+    scripted_read, scripted_storage_medium, sector,
 };
 use pyrographer_core::transport::testing::{
     ScriptedNetwork, ScriptedSerial, ScriptedTransport, SerialStep, Step, typed_line,
@@ -585,7 +585,8 @@ fn a_plan_whose_named_soc_matches_the_loader_can_be_confirmed() {
 /// plan.
 ///
 /// The script answers the geometry and the loader, then the damaged primary and the
-/// intact backup that follows it. Then come the sectors the rebuilt primary would
+/// intact backup that follows it, and sector 0, which holds its protective MBR. Then
+/// come the sectors the rebuilt primary would
 /// overwrite, read as far as a probe reaches, which hold no bootloader, and the
 /// disk's first two sectors, which carry no JH7110 boot ROM fix-up.
 fn scripted_repair(entries: &[Vec<u8>]) -> Vec<Step> {
@@ -602,7 +603,8 @@ fn scripted_repair(entries: &[Vec<u8>]) -> Vec<Step> {
     steps.extend(scripted_read(5, 1, primary)); // the damaged primary, at sector 1
     steps.extend(scripted_read(6, backup_lba, backup_header)); // the backup header
     steps.extend(scripted_read(7, backup_array_lba, sector(&backup_array))); // its array
-    let (scan, next) = scripted_holdings(8, 1, &partition_head(b"")); // from sector 1
+    steps.extend(scripted_protective_mbr(8)); // sector 0 is as it should be
+    let (scan, next) = scripted_holdings(9, 1, &partition_head(b"")); // from sector 1
     steps.extend(scan);
     steps.extend(scripted_read(next, 0, vec![0u8; 1024])); // the disk's front
     steps
@@ -667,7 +669,7 @@ fn planning_a_repair_leaves_a_plan_waiting_to_be_agreed_to() {
 #[test]
 fn planning_a_repair_on_a_healthy_table_fails_rather_than_waiting() {
     // A whole, healthy GPT: the plan reads the geometry, the loader, the intact
-    // primary, and the agreeing backup behind it.
+    // primary, the agreeing backup behind it, and the protective MBR in sector 0.
     let entries = a_boards_partitions();
     let backup_lba = FLASH_SECTORS - 1;
     let backup_array_lba = backup_lba - 1;
@@ -679,6 +681,7 @@ fn planning_a_repair_on_a_healthy_table_fails_rather_than_waiting() {
     steps.extend(scripted_gpt(5, &entries));
     steps.extend(scripted_read(7, backup_lba, backup_header));
     steps.extend(scripted_read(8, backup_array_lba, sector(&backup_array)));
+    steps.extend(scripted_protective_mbr(9));
     let mut session = a_session(steps);
     let soc = Soc::parse("rk3576").expect("pinned");
 
@@ -711,9 +714,9 @@ fn authoring_a_gpt_parses_the_layout_and_leaves_a_plan_waiting() {
     steps.extend(scripted_info(3)); // the verb's info: tags 3, 4
     steps.extend(scripted_chip_version_of(5, &RK3588_CHIP_VERSION)); // the loader: tag 5
     steps.extend(scripted_storage_medium(6)); // the medium
-    steps.extend(scripted_no_table(7)); // the table the disk has: none, tags 7-16
+    steps.extend(scripted_no_table(7)); // the table the disk has: none, tags 7-17
     let (scan, tag) = pyrographer_core::testing::scripted_holdings(
-        17,
+        18,
         0,
         &vec![0u8; pyrographer_core::codec::contents::PROBE_LEN],
     );
@@ -3303,13 +3306,14 @@ fn planning_a_firmware_package_leaves_one_plan_waiting() {
     assert!(matches!(session.confirm(), Some(Confirmed::Firmware(_))));
 }
 
-/// The reads a firmware plan makes of a blank board after the loader's capability,
+/// The reads a firmware plan makes of a blank board of 65536 sectors after the loader's capability,
 /// from `first_tag`: the table it has now, which is none, the sectors under the
 /// primary GPT, read for a bootloader, and the disk's front, read for the JH7110
 /// fix-up. With no table, no partition's start is read.
 fn scripted_firmware_reads_of_a_blank_board(first_tag: u32) -> Vec<Step> {
-    let mut steps = pyrographer_core::testing::scripted_no_table(first_tag);
-    let tag = first_tag + 1 + pyrographer_core::codec::rkparam::LOCATIONS.len() as u32;
+    let mut steps = pyrographer_core::testing::scripted_no_table_of(first_tag, 65536);
+    // Sector 1, the parameter's locations, and the last sector.
+    let tag = first_tag + 2 + pyrographer_core::codec::rkparam::LOCATIONS.len() as u32;
     let probe = pyrographer_core::codec::contents::PROBE_LEN;
     let (under, next) =
         pyrographer_core::testing::scripted_transfer(tag, 0, &vec![0; probe], false);

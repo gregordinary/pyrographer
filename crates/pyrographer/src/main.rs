@@ -8724,6 +8724,8 @@ mod tests {
                 touches: Touches::Partitions(Vec::new()),
             }],
             boot_fixup: None,
+            recovery: None,
+            sector_zero_left: None,
         };
 
         let rendered = render_segmented_plan(&a_chosen_board(), &plan);
@@ -9669,6 +9671,7 @@ mod tests {
             }],
             boot_stage: None,
             boot_fixup: None,
+            recovery: None,
             id_block_header: "FlashHead".to_string(),
             id_block_images: vec![IdbImage {
                 stage: "FlashBoost".to_string(),

@@ -514,8 +514,8 @@ pub struct RebuiltGpt {
 
 /// Rebuild the primary GPT, byte-faithfully, from an intact backup.
 ///
-/// This is the repair for a damaged primary. When the primary is damaged,
-/// [`partition::read`] recovers the partitions from the backup, and the table on
+/// This is the repair for a primary that is damaged, or whose signature is gone.
+/// [`partition::read`] then recovers the partitions from the backup, and the table on
 /// the device stays damaged. This function produces a fresh primary for a person to
 /// write over the damaged one, which restores the second copy.
 ///

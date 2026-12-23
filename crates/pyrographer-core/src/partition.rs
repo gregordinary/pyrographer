@@ -25,7 +25,7 @@
 //! [`WritePlan`]: crate::verbs::WritePlan
 
 use crate::agent::{FlashAgent, FlashInfo};
-use crate::codec::contents::Contents;
+use crate::codec::contents::{self, Contents};
 use crate::codec::{dfu_alt, gpt, mbr, rkparam};
 use crate::transport::Transport;
 use crate::{Error, Result};
@@ -170,8 +170,8 @@ pub struct PartitionTable {
     /// `None`.
     ///
     /// `None` is the ordinary case: the primary copy answered, and its checksums
-    /// held. `Some` means the primary was damaged, and the partitions here came from
-    /// a redundant copy instead. That copy is the [backup GPT] a UEFI table keeps in
+    /// held. `Some` means the primary was damaged or overwritten, and the partitions
+    /// here came from a redundant copy instead. That copy is the [backup GPT] a UEFI table keeps in
     /// the device's last sector. The partitions are good, and the device's primary
     /// table is damaged. A front-end reports both facts to a person.
     ///
@@ -182,16 +182,21 @@ pub struct PartitionTable {
 /// Where a partition table came from, after its primary copy proved damaged and a
 /// backup answered instead.
 ///
+/// A primary is damaged when it carries the GPT signature and fails its checks, and
+/// when its signature is gone. The second is what a `dd` over the first sectors of
+/// the wrong device leaves.
+///
 /// This is a successful read carrying a caution. The partitions are the intact
 /// copy's, and a write can be planned against them. The device's table is not
 /// healthy, because its primary copy is damaged. A repair rebuilds that copy from
 /// the intact one, and [`read_gpt_repair_source`] reads what the repair needs. A
-/// device where no copy passes its checks is an [`Error::CorruptTable`] instead.
+/// device whose primary carries the signature, and where no copy passes its checks,
+/// is an [`Error::CorruptTable`] instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableRecovery {
     /// What was wrong with the primary copy: the detail from the
-    /// [`Error::CorruptTable`] the primary raised. The caution can then say why the
-    /// primary was rejected.
+    /// [`Error::CorruptTable`] the primary raised, or that its signature is gone.
+    /// The caution can then say why the primary was rejected.
     pub primary_detail: String,
     /// Where the good copy was found, in words for a person: "the backup GPT in
     /// the device's last sector".
@@ -202,11 +207,13 @@ impl TableRecovery {
     /// The caution, as sentences for a listing or a plan.
     ///
     /// Both front-ends show these words, so a person reads the same account in
-    /// either.
+    /// either. They say that the backup can be older than what was on the disk. A
+    /// tool can have rewritten the primary alone, and a backup can outlive its table
+    /// when a disk is given another format.
     pub fn describe(&self) -> String {
         format!(
-            "The primary GPT is damaged ({}). These partitions come from {}, which can be older \
-             than the table the primary held.",
+            "The primary GPT is damaged ({}). The device's partitions are read from {}, which \
+             can be older than what was on the disk.",
             self.primary_detail, self.recovered_from
         )
     }
@@ -413,11 +420,14 @@ impl Overlap {
 /// carry a stale parameter block from an earlier install and the GPT it boots from.
 /// The GPT is the current one.
 ///
-/// An MBR is looked for last, in sector 0. A GPT disk carries an MBR there too, a
+/// An MBR is looked for next, in sector 0. A GPT disk carries an MBR there too, a
 /// protective one, so the GPT must answer first. A Rockchip board that boots from a
 /// parameter block can carry stale bytes in sector 0 from an earlier install. The
 /// parameter therefore answers before the MBR does. [`mbr::parse`] decides what
 /// sector 0 holds, and refuses a protective MBR and a volume's boot sector.
+///
+/// A device with none of the three is read for a backup GPT last, as
+/// [the section below](#a-primary-whose-signature-is-gone) describes.
 ///
 /// # MBR partition names
 ///
@@ -434,7 +444,7 @@ impl Overlap {
 /// last sector. A primary can carry the signature and still fail its checks. The
 /// backup is then read, and a backup that passes its checks is used. The table
 /// comes back with [`PartitionTable::recovery`] set, so a caller can report that
-/// the primary is damaged. Only a device where neither copy passes is an
+/// the primary is damaged. A device where neither copy passes is an
 /// [`Error::CorruptTable`].
 ///
 /// The backup is looked for in the device's last sector, where the specification
@@ -446,10 +456,28 @@ impl Overlap {
 /// A copy is checked against the sector it was read from, too. A header names its
 /// own sector, and one that names another is a stray copy.
 ///
-/// A primary whose signature is gone entirely reads as a device with no GPT, and
-/// the parameter search runs. A damaged primary is reported only while its
-/// signature survives. The MBR probe that follows finds the disk's protective MBR,
-/// which is not an MBR table, so such a disk reads as having no table.
+/// # A primary whose signature is gone
+///
+/// A `dd` over the first sectors of the wrong device erases the primary, its
+/// signature included, and leaves the backup. The backup in the device's last
+/// sector is then the table, with [`PartitionTable::recovery`] set as it is for any
+/// damaged primary.
+///
+/// A backup also survives when a disk is given another format, so it answers only
+/// where nothing else does. Each of these comes first:
+///
+/// - A parameter block or an MBR table, intact or damaged. Such a device's last
+///   sector is not read.
+/// - A filesystem, container or bootloader that begins at sector 0, as
+///   [`contents::identify`] recognizes it. An ext4 or btrfs volume on the whole disk
+///   leaves the first sectors blank, so the device's first
+///   [`contents::PROBE_LEN`] bytes are read. That read is made only after an intact
+///   backup is found.
+///
+/// With no signature at sector 1, a backup that is absent or fails its checks is no
+/// table, and the answer is `Ok(None)`. So is one the device cannot serve. An RK3576
+/// loader answers a read of it with constant fill, and another can refuse the
+/// read. [`read_gpt_repair_source`] makes the same decision, and carries the reason.
 ///
 /// # A flash with no table
 ///
@@ -483,14 +511,104 @@ pub async fn read<T: Transport>(
         return Ok(Some(read_gpt(agent, &sector, sector_size, flash).await?));
     }
 
+    match read_unsigned(agent, &sector, sector_size, flash).await? {
+        Unsigned::Table(table) => Ok(Some(table)),
+        Unsigned::Backup { found, .. } => Ok(Some(PartitionTable {
+            format: TableFormat::Gpt,
+            partitions: found.partitions,
+            recovery: Some(TableRecovery {
+                primary_detail: SIGNATURE_GONE.to_string(),
+                recovered_from: found.place,
+            }),
+        })),
+        Unsigned::NoTable(_) => Ok(None),
+    }
+}
+
+/// What is wrong with a primary GPT whose signature is gone, for a
+/// [`TableRecovery`].
+const SIGNATURE_GONE: &str = "its signature at sector 1 is gone";
+
+/// What a device with no GPT signature at sector 1 holds.
+enum Unsigned {
+    /// A Rockchip parameter or an MBR, which answers before any backup GPT.
+    Table(PartitionTable),
+    /// An intact backup GPT whose primary is gone, on a device where nothing else
+    /// answers.
+    Backup {
+        /// The backup.
+        found: IntactBackup,
+        /// Sector 0, where the parameter search read it.
+        sector_zero: Option<Vec<u8>>,
+    },
+    /// No table, with what became of the backup GPT, as a clause for a finding.
+    NoTable(String),
+}
+
+/// Decide which table a device with no GPT signature at sector 1 has.
+///
+/// [`read`] and [`read_gpt_repair_source`] both ask it, so a table one of them
+/// recovers is one the other repairs. [`read`] describes the order, and why a
+/// backup GPT comes last.
+///
+/// A damaged parameter or MBR is an [`Error::CorruptTable`], and the backup is not
+/// read. A device that refuses the backup's read has told nothing about whether one
+/// is there, so that is [`Unsigned::NoTable`], as constant fill is. A read that
+/// leaves the agent out of step with the device is the device failing, and is
+/// returned as the error it is.
+async fn read_unsigned<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    primary_sector: &[u8],
+    sector_size: usize,
+    flash: &FlashInfo,
+) -> Result<Unsigned> {
     // The parameter search reads sector 0, where a NAND copy is kept, and hands the
-    // sector on so the MBR probe does not read it twice.
+    // sector on so nothing after it reads it twice.
     let mut sector_zero = None;
     if let Some(table) = read_param(agent, flash, sector_size, &mut sector_zero).await? {
-        return Ok(Some(table));
+        return Ok(Unsigned::Table(table));
+    }
+    if let Some(table) = read_mbr(agent, flash, sector_size, sector_zero.as_deref()).await? {
+        return Ok(Unsigned::Table(table));
     }
 
-    read_mbr(agent, flash, sector_size, sector_zero).await
+    let flash_sectors = flash.size_bytes / u64::from(flash.sector_size);
+    let found = match find_backup(agent, primary_sector, flash_sectors, sector_size).await {
+        Ok(Backup::Found(found)) => found,
+        Ok(Backup::Missing(why)) => return Ok(Unsigned::NoTable(why)),
+        Err(error @ Error::CommandFailed { .. }) if !agent.is_desynchronized() => {
+            return Ok(Unsigned::NoTable(format!(
+                "the device refused the read of its last sector, where the backup GPT belongs \
+                 ({error}), so whether a backup is there is unknown"
+            )));
+        }
+        Err(error) => return Err(error),
+    };
+
+    // The backup outlives its table when a disk is given another format, and a
+    // filesystem on the whole disk can leave sectors 0 and 1 blank.
+    let sectors = (contents::PROBE_LEN.div_ceil(sector_size) as u64).min(flash_sectors);
+    let mut front = vec![0u8; sectors as usize * sector_size];
+    agent.read(0, &mut front).await?;
+    if let Contents::Format(format) = contents::identify(&front) {
+        return Ok(Unsigned::NoTable(format!(
+            "the device holds {} from sector 0. {} is intact and is not used, because a backup \
+             can outlive its table when a disk is given another format",
+            format.describe(),
+            capitalized(&found.place)
+        )));
+    }
+
+    Ok(Unsigned::Backup { found, sector_zero })
+}
+
+/// `text` with its first letter in upper case, to begin a sentence.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// Build a DFU board's partition table from its alt-settings.
@@ -553,14 +671,12 @@ async fn read_gpt<T: Transport>(
         }),
         Err(Error::CorruptTable { detail, .. }) => {
             match find_backup(agent, primary_sector, flash_sectors, sector_size).await? {
-                Backup::Found {
-                    place, partitions, ..
-                } => Ok(PartitionTable {
+                Backup::Found(found) => Ok(PartitionTable {
                     format: TableFormat::Gpt,
-                    partitions,
+                    partitions: found.partitions,
                     recovery: Some(TableRecovery {
                         primary_detail: detail,
-                        recovered_from: place,
+                        recovered_from: found.place,
                     }),
                 }),
                 // Both findings, because the primary's damage with no backup to
@@ -578,27 +694,30 @@ async fn read_gpt<T: Transport>(
 /// What looking for an intact backup GPT found.
 enum Backup {
     /// One passed its checks.
-    Found {
-        /// The sector its header is in.
-        lba: u64,
-        /// Where that is, in words for a person.
-        place: String,
-        /// Its header sector.
-        header: Vec<u8>,
-        /// Its entry array, in whole sectors.
-        array: Vec<u8>,
-        /// The partitions it holds.
-        partitions: Vec<Partition>,
-    },
+    Found(IntactBackup),
     /// None did, with the reason as a clause for a finding.
     Missing(String),
 }
 
-/// Look for an intact backup GPT, after the primary proved damaged.
+/// A backup GPT that passed its checks.
+struct IntactBackup {
+    /// The sector its header is in.
+    lba: u64,
+    /// Where that is, in words for a person.
+    place: String,
+    /// Its header sector.
+    header: Vec<u8>,
+    /// Its entry array, in whole sectors.
+    array: Vec<u8>,
+    /// The partitions it holds.
+    partitions: Vec<Partition>,
+}
+
+/// Look for an intact backup GPT, after the primary proved damaged or gone.
 ///
 /// The last sector is read first. Where it holds no intact backup, the sector the
-/// primary's header names is read, if that header passes its own CRC. [`read`]
-/// describes why. The reason a failure gives is the last sector's, because that is
+/// primary's header names is read, if that header passes its own CRC. A primary
+/// whose signature is gone names none. [`read`] describes why. The reason a failure gives is the last sector's, because that is
 /// where a backup belongs.
 async fn find_backup<T: Transport>(
     agent: &mut FlashAgent<T>,
@@ -606,9 +725,9 @@ async fn find_backup<T: Transport>(
     flash_sectors: u64,
     sector_size: usize,
 ) -> Result<Backup> {
-    // The primary carried a signature, so its read succeeded, so the device has
-    // at least the two sectors that took. A hand-built `FlashInfo` can still
-    // report a device with no last sector to hold a backup.
+    // Sector 1 was read, so the device has at least the two sectors that took. A
+    // hand-built `FlashInfo` can still report a device with no last sector to hold a
+    // backup.
     let Some(last) = flash_sectors.checked_sub(1) else {
         return Ok(Backup::Missing(
             "the device reports no sectors, so there is no last sector to hold a backup GPT"
@@ -630,7 +749,7 @@ async fn find_backup<T: Transport>(
         }
         match read_gpt_copy(agent, &header, lba, flash_sectors, sector_size).await {
             Ok((array, partitions)) => {
-                return Ok(Backup::Found {
+                return Ok(Backup::Found(IntactBackup {
                     lba,
                     place: if lba == last {
                         "the backup GPT in the device's last sector".to_string()
@@ -642,11 +761,11 @@ async fn find_backup<T: Transport>(
                     header,
                     array,
                     partitions,
-                });
+                }));
             }
             Err(Error::CorruptTable { detail, .. }) => {
                 why.get_or_insert_with(|| {
-                    format!("the backup GPT in the last sector is damaged too ({detail})")
+                    format!("the backup GPT in the last sector is damaged ({detail})")
                 });
             }
             Err(other) => return Err(other),
@@ -754,13 +873,20 @@ async fn read_gpt_copy<T: Transport>(
 /// writes the redundant copy at the end of the disk. It touches the primary only
 /// where the primary's header names a backup somewhere else, and then only that one
 /// sector.
+///
+/// Either direction can also restore the protective MBR in sector 0, and a repair
+/// can restore it alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GptRepairDirection {
-    /// The primary is damaged, and the intact backup is the source.
+    /// The primary is damaged or its signature is gone, and the intact backup is the
+    /// source.
     PrimaryFromBackup,
     /// The backup is stale, damaged, or absent, or the primary's header names the
     /// wrong sector for it. The intact primary is the source.
     BackupFromPrimary,
+    /// Both copies are intact and neither is written. Only sector 0 has lost its
+    /// protective MBR.
+    SectorZeroAlone,
 }
 
 /// Which part of a GPT one run of a repair rewrites.
@@ -776,6 +902,13 @@ pub enum GptRepairPart {
     /// last sector. A backup written at the end of the card is then one that no
     /// reader starting from the primary finds.
     PrimaryHeader,
+    /// The protective MBR in sector 0: its four partition entries and its
+    /// signature, bytes 446 to 511. The run is the whole sector, with every other
+    /// byte as the device holds it.
+    ///
+    /// Firmware and disk tools that look for the protective MBR before they read a
+    /// GPT find no table on a disk without one.
+    ProtectiveMbr,
 }
 
 /// What reading a device for a GPT repair found.
@@ -788,20 +921,33 @@ pub enum GptRepairPart {
 /// not run. Both copies healthy, no table at all, and no intact copy left are
 /// different answers.
 ///
+/// Sector 0 is judged once there is a GPT to keep. One that has lost its protective
+/// MBR gets it back, beside a damaged copy or alone. One that holds something else
+/// is left as it is, and the answer carries what it holds.
+///
 /// A device that stops answering mid-read is an [`Err`], not one of these
 /// variants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GptRepair {
-    /// One copy is damaged and the other is intact. This carries the damaged copy
-    /// rebuilt from the intact one, the direction of the repair, and the partitions
-    /// it restores.
+    /// One copy is damaged and the other is intact, or sector 0 has lost its
+    /// protective MBR. This carries what to write, the direction of the repair, and
+    /// the partitions it restores.
     Repairable(GptRepairSource),
     /// Both copies pass their checks and agree, and the primary names the last
-    /// sector as the backup's. There is nothing to repair.
-    Healthy,
-    /// There is no primary GPT signature, so there is no GPT to repair. Writing a
-    /// fresh table from a layout is authoring, a separate operation.
-    NoGpt,
+    /// sector as the backup's. There is nothing a repair writes.
+    Healthy {
+        /// Why sector 0 is left without a protective MBR, as a clause whose subject
+        /// is the sector, or `None` where it has one.
+        sector_zero_left: Option<String>,
+    },
+    /// Sector 1 has no GPT signature, and no backup GPT stands in for it, so there
+    /// is no GPT to repair. [`read`] describes when one does. Writing a fresh table
+    /// from a layout is authoring, a separate operation.
+    NoGpt {
+        /// What the device holds instead, or what became of the backup, so the
+        /// refusal can tell an absent backup from one the device could not serve.
+        detail: String,
+    },
     /// The primary is damaged, and the backup is absent or damaged too. There is no
     /// intact copy to rebuild the primary from. A damaged backup is never
     /// unrepairable, because the backup is checked only after the primary passes.
@@ -816,7 +962,8 @@ pub enum GptRepair {
 ///
 /// The [`runs`](Self::runs) are built byte-faithfully from the intact copy by
 /// [`gpt::rebuild_primary_from_backup`], [`gpt::rebuild_backup_from_primary`] and
-/// [`gpt::point_primary_at`]. The [`partitions`](Self::partitions) are what a plan
+/// [`gpt::point_primary_at`]. Sector 0's is built from the sector itself, by
+/// [`gpt::restore_protective_mbr`]. The [`partitions`](Self::partitions) are what a plan
 /// shows a person, so they can recognize the table. Both come from the intact copy,
 /// so the list describes exactly the bytes that are written.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -826,10 +973,17 @@ pub struct GptRepairSource {
     /// Where the source copy is, in words for a person.
     pub source: String,
     /// What the repair writes, in the order it writes it: never none, and at most
-    /// two. A backup goes down before the primary's header that names it.
+    /// three. A backup goes down before the primary's header that names it. Sector 0
+    /// goes last, so it never announces a table that is not there yet.
     pub runs: Vec<(GptRepairPart, gpt::RebuiltGpt)>,
     /// The partitions the rebuilt table carries, in table order.
     pub partitions: Vec<Partition>,
+    /// What was wrong with the primary, and where the intact copy was found, or
+    /// `None` where the primary is intact.
+    pub recovery: Option<TableRecovery>,
+    /// Why sector 0 is left without a protective MBR, as a clause whose subject is
+    /// the sector. It is `None` where the sector has one, or this repair writes it.
+    pub sector_zero_left: Option<String>,
 }
 
 /// Read what a GPT repair needs: which copy is damaged, and the intact copy to
@@ -841,12 +995,31 @@ pub struct GptRepairSource {
 /// is rebuilt from the backup. With an intact primary, the backup is checked, and a
 /// stale, damaged or missing backup is rebuilt from the primary.
 ///
+/// A primary whose signature is gone is rebuilt too, where [`read`] takes the table
+/// from the backup. One function makes that decision for both.
+///
 /// The four outcomes are the [`GptRepair`] variants. A device that fails a read is
 /// an [`Err`], not one of them.
 ///
 /// An intact primary whose header names another sector as the backup's is repaired
 /// too. The repair rewrites that one header sector, after the backup where the backup
 /// needs writing.
+///
+/// # Sector 0
+///
+/// Where the device has a GPT to keep, sector 0 is read for its protective MBR.
+/// [`mbr::parse`] says what it holds:
+///
+/// - A protective MBR, or a hybrid one, is not lost, and is left alone.
+/// - A sector whose four entries are empty has lost it, and so has one without the
+///   `55 AA` signature whose entries are all zeros. Its protective MBR is restored
+///   by [`gpt::restore_protective_mbr`], which keeps every other byte.
+/// - Anything else is left as it is. That is an MBR table, intact or damaged, a
+///   parameter block, and any format [`contents::identify`] names. Bytes nothing
+///   recognizes, where the entries go, are left too.
+///
+/// A sector 0 that is left does not stop the rest of the repair. The answer carries
+/// the reason, because the repaired disk still has no protective MBR.
 ///
 /// `flash` is the geometry, passed in for the same reason [`read`] takes it. The
 /// backup is located by geometry in the device's last sector, as [`read`] locates
@@ -861,75 +1034,191 @@ pub async fn read_gpt_repair_source<T: Transport>(
     let mut primary = vec![0u8; sector_size];
     agent.read(gpt::HEADER_LBA, &mut primary).await?;
 
-    // No signature is no GPT -- a different finding from a damaged one, and not a
-    // thing this repairs. A blank primary is where a fresh table would be authored,
-    // which this is not.
+    // No signature is mostly no GPT, which is a different finding from a damaged
+    // one, and not a thing this repairs. The exception is a backup that answers for
+    // the device, and `read` decides that with the same function.
     if !gpt::has_signature(&primary) {
-        return Ok(GptRepair::NoGpt);
+        let nothing = |detail| Ok(GptRepair::NoGpt { detail });
+        return match read_unsigned(agent, &primary, sector_size, flash).await {
+            Ok(Unsigned::Backup { found, sector_zero }) => {
+                let outcome = primary_rebuilt_from(found, SIGNATURE_GONE.to_string(), sector_size)?;
+                judge_sector_zero(agent, outcome, sector_zero, flash_sectors, sector_size).await
+            }
+            Ok(Unsigned::Table(table)) => nothing(format!(
+                "its partition table is in another format, {}",
+                table.format.name()
+            )),
+            Ok(Unsigned::NoTable(why)) => {
+                nothing(format!("sector 1 holds no GPT signature, and {why}"))
+            }
+            Err(Error::CorruptTable { format, detail }) => nothing(format!(
+                "its partition table is in another format, {format}, and is damaged ({detail})"
+            )),
+            Err(other) => Err(other),
+        };
     }
 
     // The primary decides which way the repair runs. A primary that announces
     // itself and then checks out sends the repair toward the backup; a damaged one
     // sends it toward the primary. A read that failed for any other reason is the
     // device failing, and comes straight back out.
-    match read_gpt_copy(agent, &primary, gpt::HEADER_LBA, flash_sectors, sector_size).await {
-        Ok((primary_array, partitions)) => {
-            repair_backup_if_needed(
-                agent,
-                &primary,
-                &primary_array,
-                partitions,
-                flash_sectors,
-                sector_size,
-            )
-            .await
-        }
-        Err(Error::CorruptTable { .. }) => {
-            repair_primary_from_backup(agent, &primary, flash_sectors, sector_size).await
-        }
-        Err(other) => Err(other),
-    }
+    let outcome =
+        match read_gpt_copy(agent, &primary, gpt::HEADER_LBA, flash_sectors, sector_size).await {
+            Ok((primary_array, partitions)) => {
+                repair_backup_if_needed(
+                    agent,
+                    &primary,
+                    &primary_array,
+                    partitions,
+                    flash_sectors,
+                    sector_size,
+                )
+                .await?
+            }
+            // With no intact backup, no intact copy is left.
+            Err(Error::CorruptTable { detail, .. }) => {
+                match find_backup(agent, &primary, flash_sectors, sector_size).await? {
+                    Backup::Found(found) => primary_rebuilt_from(found, detail, sector_size)?,
+                    Backup::Missing(detail) => GptRepair::Unrepairable { detail },
+                }
+            }
+            Err(other) => return Err(other),
+        };
+    judge_sector_zero(agent, outcome, None, flash_sectors, sector_size).await
 }
 
-/// Rebuild a damaged primary from the backup, or report that the backup cannot
-/// replace it.
+/// The repair that rebuilds a damaged primary from the backup `found`.
 ///
-/// A backup that passes its checks yields the primary rebuilt from it. It is looked
-/// for as [`read`] looks for one. With none, the answer is
-/// [`GptRepair::Unrepairable`], because no intact copy is left.
-async fn repair_primary_from_backup<T: Transport>(
-    agent: &mut FlashAgent<T>,
-    primary_sector: &[u8],
-    flash_sectors: u64,
+/// `damage` is what was wrong with the primary. A backup that passes its checks and
+/// leaves no room for a primary array, an odd geometry, is
+/// [`GptRepair::Unrepairable`].
+fn primary_rebuilt_from(
+    found: IntactBackup,
+    damage: String,
     sector_size: usize,
 ) -> Result<GptRepair> {
-    let (lba, place, header, array, partitions) =
-        match find_backup(agent, primary_sector, flash_sectors, sector_size).await? {
-            Backup::Found {
-                lba,
-                place,
-                header,
-                array,
-                partitions,
-            } => (lba, place, header, array, partitions),
-            Backup::Missing(detail) => return Ok(GptRepair::Unrepairable { detail }),
+    let rebuilt =
+        match gpt::rebuild_primary_from_backup(&found.header, &found.array, found.lba, sector_size)
+        {
+            Ok(rebuilt) => rebuilt,
+            Err(Error::CorruptTable { detail, .. }) => {
+                return Ok(GptRepair::Unrepairable { detail });
+            }
+            Err(other) => return Err(other),
         };
-
-    // Build the primary from the backup's own bytes. A backup that checks out but
-    // leaves no room for a primary array -- an odd geometry -- is the last way this
-    // cannot go ahead, and it surfaces here as the rebuild refusing.
-    let rebuilt = match gpt::rebuild_primary_from_backup(&header, &array, lba, sector_size) {
-        Ok(rebuilt) => rebuilt,
-        Err(Error::CorruptTable { detail, .. }) => return Ok(GptRepair::Unrepairable { detail }),
-        Err(other) => return Err(other),
-    };
 
     Ok(GptRepair::Repairable(GptRepairSource {
         direction: GptRepairDirection::PrimaryFromBackup,
-        source: place,
+        source: found.place.clone(),
         runs: vec![(GptRepairPart::Primary, rebuilt)],
-        partitions,
+        partitions: found.partitions,
+        recovery: Some(TableRecovery {
+            primary_detail: damage,
+            recovered_from: found.place,
+        }),
+        sector_zero_left: None,
     }))
+}
+
+/// Judge sector 0 for a device whose GPT is being kept, and settle the repair.
+///
+/// `outcome` is what the two GPT copies need. A [`GptRepair::Repairable`] with no
+/// runs is two intact copies, and becomes [`GptRepair::Healthy`] unless sector 0
+/// needs writing. An outcome with no GPT to keep comes back unchanged, and sector 0
+/// is not read. `already` is sector 0 where an earlier search read it.
+async fn judge_sector_zero<T: Transport>(
+    agent: &mut FlashAgent<T>,
+    outcome: GptRepair,
+    already: Option<Vec<u8>>,
+    flash_sectors: u64,
+    sector_size: usize,
+) -> Result<GptRepair> {
+    let GptRepair::Repairable(mut source) = outcome else {
+        return Ok(outcome);
+    };
+    let sector = match already {
+        Some(sector) => sector,
+        None => {
+            let mut sector = vec![0u8; sector_size];
+            agent.read(0, &mut sector).await?;
+            sector
+        }
+    };
+
+    match sector_zero(&sector, flash_sectors) {
+        SectorZero::Protective => {}
+        SectorZero::Lost(run) => {
+            if source.runs.is_empty() {
+                source.direction = GptRepairDirection::SectorZeroAlone;
+                source.source = "its two GPT copies, which are intact".to_string();
+            }
+            // After the GPT copies, so it never announces a table that is not there.
+            source.runs.push((GptRepairPart::ProtectiveMbr, run));
+        }
+        SectorZero::Left(why) => source.sector_zero_left = Some(why),
+    }
+    if source.runs.is_empty() {
+        return Ok(GptRepair::Healthy {
+            sector_zero_left: source.sector_zero_left,
+        });
+    }
+    Ok(GptRepair::Repairable(source))
+}
+
+/// What sector 0 of a GPT disk holds, as far as its protective MBR goes.
+enum SectorZero {
+    /// A protective MBR, or a hybrid one.
+    Protective,
+    /// Nothing where the protective MBR goes. This carries the sector with one
+    /// restored.
+    Lost(gpt::RebuiltGpt),
+    /// Something else, which is left alone, with the reason as a clause whose
+    /// subject is the sector.
+    Left(String),
+}
+
+/// Judge sector 0 of a device whose GPT is being kept.
+///
+/// [`read_gpt_repair_source`] gives the rules. The sector is restored only where
+/// nothing is written over: no format is recognized in it, and the bytes the
+/// entries go in are all zeros.
+fn sector_zero(sector: &[u8], flash_sectors: u64) -> SectorZero {
+    let probe = mbr::parse(sector, flash_sectors);
+    if matches!(probe, Ok(mbr::Probe::Absent(mbr::Absence::Protective))) {
+        return SectorZero::Protective;
+    }
+    if rkparam::has_magic(sector) {
+        return SectorZero::Left("it holds a Rockchip parameter block".to_string());
+    }
+    // This names a bootloader too, and a FAT, exFAT or NTFS boot sector.
+    if let Contents::Format(format) = contents::identify(sector) {
+        return SectorZero::Left(format!("it holds {}", format.describe()));
+    }
+    match probe {
+        Ok(mbr::Probe::Table(_)) => {
+            return SectorZero::Left("it holds an MBR partition table".to_string());
+        }
+        Err(Error::CorruptTable { detail, .. }) => {
+            return SectorZero::Left(format!("it holds a damaged MBR partition table ({detail})"));
+        }
+        Err(error) => return SectorZero::Left(format!("it cannot be read as an MBR ({error})")),
+        Ok(mbr::Probe::Absent(_)) => {}
+    }
+
+    let blank = sector
+        .get(mbr::ENTRIES_AT..mbr::SECTOR_LEN - mbr::SIGNATURE.len())
+        .is_some_and(|entries| entries.iter().all(|&byte| byte == 0));
+    if !blank {
+        return SectorZero::Left(
+            "its bytes 446 to 509, where the partition entries go, hold data pyrographer does \
+             not recognize"
+                .to_string(),
+        );
+    }
+    match gpt::restore_protective_mbr(sector, flash_sectors) {
+        Ok(run) => SectorZero::Lost(run),
+        Err(error) => SectorZero::Left(error.to_string()),
+    }
 }
 
 /// Check the backup against an intact primary, and rebuild a stale, damaged or
@@ -937,9 +1226,10 @@ async fn repair_primary_from_backup<T: Transport>(
 ///
 /// This is the safer direction, because the primary's partitions are never written.
 /// A backup that is present, passes its checks, holds the same table as the primary,
-/// and is where the primary says it is leaves nothing to repair. Otherwise the
-/// primary is authoritative. The backup is rebuilt from it, and the primary's header
-/// is pointed at the backup, each only where it needs to be.
+/// and is where the primary says it is needs no runs, and the source comes back with
+/// none for [`judge_sector_zero`] to settle. Otherwise the primary is
+/// authoritative. The backup is rebuilt from it, and the primary's header is pointed
+/// at the backup, each only where it needs to be.
 async fn repair_backup_if_needed<T: Transport>(
     agent: &mut FlashAgent<T>,
     primary_header: &[u8],
@@ -978,15 +1268,14 @@ async fn repair_backup_if_needed<T: Transport>(
         let header = gpt::point_primary_at(primary_header, last)?;
         runs.push((GptRepairPart::PrimaryHeader, header));
     }
-    if runs.is_empty() {
-        return Ok(GptRepair::Healthy);
-    }
 
     Ok(GptRepair::Repairable(GptRepairSource {
         direction: GptRepairDirection::BackupFromPrimary,
         source: "the primary GPT at sector 1".to_string(),
         runs,
         partitions,
+        recovery: None,
+        sector_zero_left: None,
     }))
 }
 
@@ -1171,11 +1460,11 @@ async fn read_mbr<T: Transport>(
     agent: &mut FlashAgent<T>,
     flash: &FlashInfo,
     sector_size: usize,
-    sector_zero: Option<Vec<u8>>,
+    sector_zero: Option<&[u8]>,
 ) -> Result<Option<PartitionTable>> {
     let flash_sectors = flash.size_bytes / u64::from(flash.sector_size);
     let sector = match sector_zero {
-        Some(sector) => sector,
+        Some(sector) => sector.to_vec(),
         // A device with no sectors has no sector 0 to hold a table.
         None if flash_sectors == 0 => return Ok(None),
         None => {
@@ -1463,8 +1752,8 @@ mod tests {
     use crate::agent::RockusbAgent;
     use crate::codec::rkparam;
     use crate::testing::{
-        gpt_entry, mbr_entry, mbr_sector, param_block, scripted_gpt, scripted_no_table,
-        scripted_read, sector,
+        gpt_entry, mbr_entry, mbr_sector, param_block, scripted_gpt, scripted_holdings,
+        scripted_no_table, scripted_protective_mbr, scripted_read, sector,
     };
     use crate::transport::testing::{ScriptedTransport, Step};
 
@@ -1605,8 +1894,9 @@ mod tests {
     /// rather than a failure. A board holding a raw image, or a blank one, is not
     /// broken.
     ///
-    /// It takes ten reads to establish. Every sector a parameter is kept in must be
-    /// checked before "there is none" is an answer rather than a guess.
+    /// It takes eleven reads to establish. Every sector a parameter is kept in must
+    /// be checked, and so must the last sector, where a backup GPT is kept, before
+    /// "there is none" is an answer rather than a guess.
     #[test]
     fn a_device_with_neither_table_has_no_partition_table() {
         let table = read_from(scripted_no_table(1)).expect("nothing failed");
@@ -1846,16 +2136,264 @@ mod tests {
         ));
     }
 
+    /// The sector a backup GPT's header is kept in on [`a_flash`].
+    fn last_sector() -> u64 {
+        a_flash().size_bytes / 512 - 1
+    }
+
+    /// The protective MBR of a GPT disk the size of [`a_flash`].
+    fn a_protective_mbr() -> Vec<u8> {
+        mbr_sector(&[mbr_entry(0x00, 0xee, 1, last_sector() as u32)])
+    }
+
+    /// The reads of an intact backup GPT holding one partition, `uboot`: its header
+    /// and then its entry array.
+    fn scripted_backup(first_tag: u32) -> Vec<Step> {
+        let entries = [gpt_entry(16384, 24575, "uboot")];
+        let (header, array) = crate::testing::gpt_copy(&entries, last_sector(), last_sector() - 1);
+        let mut steps = scripted_read(first_tag, last_sector(), header);
+        steps.extend(scripted_read(
+            first_tag + 1,
+            last_sector() - 1,
+            sector(&array),
+        ));
+        steps
+    }
+
+    /// The first [`contents::PROBE_LEN`] bytes of a disk that begins with
+    /// `sector_zero` and holds `bytes` at `at`.
+    fn a_front(sector_zero: &[u8], at: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut front = vec![0u8; contents::PROBE_LEN];
+        front[..sector_zero.len()].copy_from_slice(sector_zero);
+        front[at..at + bytes.len()].copy_from_slice(bytes);
+        front
+    }
+
+    /// The reads made of a device whose primary GPT is gone and whose backup is
+    /// intact: the scan for another table, the backup, and the device's front.
+    fn scripted_orphan(sector_zero: &[u8], front: &[u8]) -> Vec<Step> {
+        let mut steps = scripted_scan_with_sector_zero(sector_zero); // 1-10
+        steps.extend(scripted_backup(11)); // 11, 12
+        steps.extend(scripted_holdings(13, 0, front).0);
+        steps
+    }
+
     /// A GPT disk whose GPT signature is gone keeps its protective MBR in sector 0.
-    /// That is not an MBR table, so the disk reads as having none, rather than as
-    /// one partition covering the disk.
+    /// That is not an MBR table, so a disk with no backup either reads as having
+    /// none, rather than as one partition covering the disk.
     #[test]
     fn a_protective_mbr_under_a_missing_gpt_is_no_table() {
-        let flash_sectors = a_flash().size_bytes / 512;
-        let protective = mbr_sector(&[mbr_entry(0x00, 0xee, 1, (flash_sectors - 1) as u32)]);
+        let mut steps = scripted_scan_with_sector_zero(&a_protective_mbr());
+        steps.extend(scripted_read(11, last_sector(), vec![0u8; 512]));
 
-        let table = read_from(scripted_scan_with_sector_zero(&protective)).expect("nothing failed");
+        let table = read_from(steps).expect("nothing failed");
         assert!(table.is_none(), "{table:?}");
+    }
+
+    /// A primary whose signature is gone is recovered from the backup, whether the
+    /// first sectors are all zeros or sector 0 still holds the protective MBR. The
+    /// repair rebuilds the primary from the same copy, and restores sector 0 only
+    /// where it was lost, after the primary.
+    #[test]
+    fn a_primary_whose_signature_is_gone_is_recovered_from_the_backup() {
+        let blank = vec![0u8; 512];
+        for (sector_zero, parts) in [
+            (
+                blank,
+                vec![GptRepairPart::Primary, GptRepairPart::ProtectiveMbr],
+            ),
+            (a_protective_mbr(), vec![GptRepairPart::Primary]),
+        ] {
+            let steps = || scripted_orphan(&sector_zero, &a_front(&sector_zero, 512, &[]));
+
+            let table = read_from(steps())
+                .expect("nothing failed")
+                .expect("the backup is the table");
+            assert_eq!(table.format, TableFormat::Gpt);
+            assert_eq!(table.names(), ["uboot"]);
+            let recovery = table.recovery.expect("the primary is gone");
+            assert!(recovery.primary_detail.contains("signature"));
+            let said = recovery.describe();
+            assert!(said.contains("signature at sector 1 is gone"), "{said}");
+            assert!(said.contains("older than what was on the disk"), "{said}");
+
+            let outcome = repair_source_from(steps()).expect("nothing failed");
+            let GptRepair::Repairable(source) = outcome else {
+                panic!("what `read` recovers, the repair rebuilds: {outcome:?}");
+            };
+            assert_eq!(source.direction, GptRepairDirection::PrimaryFromBackup);
+            assert_eq!(source.recovery, Some(recovery));
+            let written: Vec<GptRepairPart> = source.runs.iter().map(|(part, _)| *part).collect();
+            assert_eq!(written, parts);
+        }
+    }
+
+    /// A backup GPT outlives its table when the whole disk is given another format.
+    /// A filesystem or a container that begins at sector 0 is what the disk holds
+    /// now, so the backup is not used, and the repair says what it found.
+    #[test]
+    fn a_backup_behind_a_whole_disk_format_is_not_the_table() {
+        let mut ext4 = [0u8; 0x80];
+        ext4[0x38..0x3a].copy_from_slice(&0xef53u16.to_le_bytes());
+        ext4[0x60..0x64].copy_from_slice(&0x40u32.to_le_bytes()); // extents
+        let mut lvm = vec![0u8; 32];
+        lvm[..8].copy_from_slice(b"LABELONE");
+        lvm[24..].copy_from_slice(b"LVM2 001");
+        let raid = [0xfc, 0x4e, 0x2b, 0xa9, 1, 0, 0, 0];
+        let blank = [0u8; 512];
+
+        for (at, magic, named) in [
+            (0x400, &ext4[..], "an ext4 filesystem"),
+            (0x10040, b"_BHRfS_M", "a btrfs filesystem"),
+            (512, &lvm, "an LVM physical volume"),
+            (4096, &raid, "a Linux software RAID member"),
+        ] {
+            let steps = || scripted_orphan(&blank, &a_front(&blank, at, magic));
+            assert_eq!(read_from(steps()).expect("nothing failed"), None, "{named}");
+
+            let outcome = repair_source_from(steps()).expect("nothing failed");
+            let GptRepair::NoGpt { detail } = &outcome else {
+                panic!("{named}: {outcome:?}");
+            };
+            assert!(detail.contains(named), "{detail}");
+            assert!(detail.contains("is not used"), "{detail}");
+        }
+    }
+
+    /// A parameter block or an MBR table, intact or damaged, answers before the
+    /// backup, and the last sector is not read. The scripts hold no read of it.
+    #[test]
+    fn another_table_answers_before_the_backup_is_read() {
+        let mbr = mbr_sector(&[mbr_entry(0x80, 0x0c, 2048, 63488)]);
+        let overlapping = mbr_sector(&[
+            mbr_entry(0x00, 0x0c, 2048, 8192),
+            mbr_entry(0x00, 0x83, 8192, 8192),
+        ]);
+        let block = param_block("CMDLINE: mtdparts=rk29xxnand:0x100@0x200(boot)\n");
+        let mut param = scripted_read(1, gpt::HEADER_LBA, vec![0u8; 512]);
+        param.extend(scripted_read(2, rkparam::EMMC_BASE_LBA, sector(&block)));
+        param.extend(scripted_read(3, rkparam::EMMC_BASE_LBA, sector(&block)));
+
+        for (steps, named) in [
+            (scripted_scan_with_sector_zero(&mbr), "MBR"),
+            (
+                scripted_scan_with_sector_zero(&overlapping),
+                "MBR, and is damaged",
+            ),
+            (param, "Rockchip parameter"),
+        ] {
+            let outcome = repair_source_from(steps).expect("a finding");
+            let GptRepair::NoGpt { detail } = &outcome else {
+                panic!("{named}: {outcome:?}");
+            };
+            assert!(detail.contains(named), "{detail}");
+        }
+    }
+
+    /// With no signature at sector 1, a last sector that holds no usable backup is no
+    /// table and not an error: one that is blank, one whose header fails its checks,
+    /// one of constant fill, and one the device refuses to read. The repair says
+    /// which it was, and calls a backup the device could not serve unknown.
+    #[test]
+    fn a_missing_signature_and_no_usable_backup_is_no_table() {
+        let entries = [gpt_entry(16384, 24575, "uboot")];
+        let (mut damaged, _) = crate::testing::gpt_copy(&entries, last_sector(), last_sector() - 1);
+        damaged[0x30] ^= 0xff;
+        let answered = |body| scripted_read(11, last_sector(), body);
+        let mut refused = answered(vec![0u8; 512]);
+        refused.pop();
+        refused.push(crate::testing::csw_failed(11));
+
+        for (last, said, unknown) in [
+            (answered(vec![0u8; 512]), "is absent", false),
+            (answered(damaged), "is damaged", false),
+            (answered(vec![0xcc; 512]), "constant 0xcc", true),
+            (refused, "refused the read", true),
+        ] {
+            let steps = || {
+                let mut steps = scripted_scan_with_sector_zero(&[0u8; 512]);
+                steps.extend(last.clone());
+                steps
+            };
+            assert_eq!(read_from(steps()).expect("not an error"), None, "{said}");
+
+            let outcome = repair_source_from(steps()).expect("a finding");
+            let GptRepair::NoGpt { detail } = &outcome else {
+                panic!("{said}: {outcome:?}");
+            };
+            assert!(detail.contains(said), "{detail}");
+            assert_eq!(detail.contains("is unknown"), unknown, "{detail}");
+        }
+    }
+
+    /// Sector 0 is restored only where nothing is there to lose. Every byte before
+    /// the entries is kept, and so is every byte past the signature of a longer
+    /// sector.
+    #[test]
+    fn sector_zero_is_restored_only_where_nothing_is_there_to_lose() {
+        let sectors = last_sector() + 1;
+        let mut booted = vec![0u8; 512];
+        booted[..440].fill(0x90); // boot code
+        booted[440..444].copy_from_slice(&[1, 2, 3, 4]); // the disk signature
+        let mut signed = booted.clone();
+        signed[510..].copy_from_slice(&mbr::SIGNATURE);
+        let mut long = booted.clone();
+        long.resize(4096, 0x5a);
+
+        for before in [vec![0u8; 512], booted.clone(), signed, long] {
+            let SectorZero::Lost(run) = sector_zero(&before, sectors) else {
+                panic!("nothing is there: {} bytes", before.len());
+            };
+            assert_eq!(run.lba, 0);
+            assert_eq!(run.bytes.len(), before.len());
+            assert_eq!(run.bytes[..446], before[..446], "boot code and signature");
+            assert_eq!(run.bytes[512..], before[512..], "the rest of the sector");
+            assert_eq!(
+                mbr::parse(&run.bytes, sectors).expect("no damage"),
+                mbr::Probe::Absent(mbr::Absence::Protective)
+            );
+        }
+
+        let hybrid = mbr_sector(&[
+            mbr_entry(0x00, 0xee, 1, 2047),
+            mbr_entry(0x80, 0x0c, 2048, 2048),
+        ]);
+        for kept in [a_protective_mbr(), hybrid] {
+            assert!(matches!(
+                sector_zero(&kept, sectors),
+                SectorZero::Protective
+            ));
+        }
+
+        let mut unknown = booted;
+        unknown[460] = 0x77;
+        let mut fat = vec![0u8; 512];
+        fat[3..11].copy_from_slice(b"EXFAT   ");
+        fat[510..].copy_from_slice(&mbr::SIGNATURE);
+        let boot0 = crate::testing::allwinner_boot0(512);
+        let param = sector(&param_block(
+            "CMDLINE: mtdparts=rk29xxnand:0x100@0x200(boot)\n",
+        ));
+        for (left, named) in [
+            (mbr_sector(&[mbr_entry(0x80, 0x0c, 2048, 63488)]), "an MBR"),
+            (
+                mbr_sector(&[
+                    mbr_entry(0x00, 0x0c, 2048, 8192),
+                    mbr_entry(0x00, 0x83, 8192, 8192),
+                ]),
+                "a damaged MBR",
+            ),
+            (fat, "an exFAT filesystem"),
+            (boot0, "an Allwinner boot0"),
+            (param, "a Rockchip parameter block"),
+            (unknown, "does not recognize"),
+            (vec![0xff; 512], "does not recognize"),
+        ] {
+            let SectorZero::Left(why) = sector_zero(&left, sectors) else {
+                panic!("{named} is left alone");
+            };
+            assert!(why.contains(named), "{named}: {why}");
+        }
     }
 
     /// A damaged MBR is reported as damage, not as a device with no table.
@@ -1980,6 +2518,7 @@ mod tests {
         let mut steps = scripted_read(1, gpt::HEADER_LBA, primary);
         steps.extend(scripted_read(2, backup_lba, backup_header));
         steps.extend(scripted_read(3, backup_array_lba, sector(&backup_array)));
+        steps.extend(scripted_protective_mbr(4));
 
         let outcome = repair_source_from(steps).expect("the device answered every read");
         let GptRepair::Repairable(source) = outcome else {
@@ -2016,10 +2555,41 @@ mod tests {
         let mut steps = scripted_gpt(1, &entries);
         steps.extend(scripted_read(3, backup_lba, backup_header));
         steps.extend(scripted_read(4, backup_array_lba, sector(&backup_array)));
+        let healthy = |sector_zero: Vec<Step>| {
+            let mut steps = steps.clone();
+            steps.extend(sector_zero);
+            repair_source_from(steps).expect("answered")
+        };
 
         assert_eq!(
-            repair_source_from(steps).expect("answered"),
-            GptRepair::Healthy
+            healthy(scripted_protective_mbr(5)),
+            GptRepair::Healthy {
+                sector_zero_left: None
+            }
+        );
+
+        // With sector 0 lost, it is the one thing written, from neither copy.
+        let outcome = healthy(scripted_read(5, 0, vec![0u8; 512]));
+        let GptRepair::Repairable(source) = outcome else {
+            panic!("sector 0 is restored: {outcome:?}");
+        };
+        assert_eq!(source.direction, GptRepairDirection::SectorZeroAlone);
+        assert_eq!(source.recovery, None);
+        let [(GptRepairPart::ProtectiveMbr, run)] = source.runs.as_slice() else {
+            panic!("one run: {:?}", source.runs);
+        };
+        assert_eq!((run.lba, run.bytes.len()), (0, 512));
+
+        // And one that holds something else is not healthy without a word.
+        let outcome = healthy(scripted_read(5, 0, vec![0xff; 512]));
+        assert!(
+            matches!(
+                outcome,
+                GptRepair::Healthy {
+                    sector_zero_left: Some(_)
+                }
+            ),
+            "{outcome:?}"
         );
     }
 
@@ -2035,6 +2605,7 @@ mod tests {
 
         let mut steps = scripted_gpt(1, &entries); // primary healthy
         steps.extend(scripted_read(3, backup_lba, vec![0u8; 512])); // backup sector blank
+        steps.extend(scripted_protective_mbr(4));
 
         let outcome = repair_source_from(steps).expect("answered");
         let GptRepair::Repairable(source) = outcome else {
@@ -2065,6 +2636,7 @@ mod tests {
 
         let mut steps = scripted_gpt(1, &entries);
         steps.extend(scripted_read(3, backup_lba, backup_header));
+        steps.extend(scripted_protective_mbr(4));
 
         let outcome = repair_source_from(steps).expect("answered");
         let GptRepair::Repairable(source) = outcome else {
@@ -2091,6 +2663,7 @@ mod tests {
         let mut steps = scripted_gpt(1, &primary_entries);
         steps.extend(scripted_read(3, backup_lba, backup_header));
         steps.extend(scripted_read(4, backup_array_lba, sector(&backup_array)));
+        steps.extend(scripted_protective_mbr(5));
 
         let outcome = repair_source_from(steps).expect("answered");
         let GptRepair::Repairable(source) = outcome else {
@@ -2103,16 +2676,13 @@ mod tests {
         );
     }
 
-    /// A device with no GPT signature has no primary to repair. That is a different
-    /// answer from a damaged primary, and a repair does not invent a table to fix
-    /// it.
+    /// A device with no GPT signature and no backup has no primary to repair. That is
+    /// a different answer from a damaged primary, and a repair does not invent a
+    /// table to fix it.
     #[test]
     fn a_device_with_no_gpt_has_no_primary_to_repair() {
-        let steps = scripted_read(1, gpt::HEADER_LBA, vec![0u8; 512]);
-        assert_eq!(
-            repair_source_from(steps).expect("answered"),
-            GptRepair::NoGpt
-        );
+        let outcome = repair_source_from(scripted_no_table(1)).expect("answered");
+        assert!(matches!(outcome, GptRepair::NoGpt { .. }), "{outcome:?}");
     }
 
     /// A damaged primary with no backup cannot be repaired. There is no intact copy

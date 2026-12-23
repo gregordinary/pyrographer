@@ -361,14 +361,20 @@ pub fn sector(body: &[u8]) -> Vec<u8> {
 
 /// The reads a partition-table lookup makes on a device that has no table.
 ///
-/// The reads are the GPT probe, then every sector a Rockchip parameter block is
-/// written to. All of them return zeros, as on a device whose leading sectors are
-/// blank. It has no `EFI PART` at sector 1, and no `PARM` at any location a `PARM`
-/// is kept.
+/// The reads are the GPT probe, every sector a Rockchip parameter block is written
+/// to, and the last sector, where a backup GPT would be. All of them return zeros,
+/// as on a blank device. It has no `EFI PART` at sector 1, no `PARM` at any location
+/// a `PARM` is kept, no MBR in sector 0, and no backup.
 ///
-/// The lookup takes ten commands here, which is its worst case. On a device with a
-/// GPT, the first command answers it.
+/// The lookup takes eleven commands here. On a device with a GPT, the first command
+/// answers it. The device has [`FLASH_SECTORS`] sectors, and
+/// [`scripted_no_table_of`] scripts one of another size.
 pub fn scripted_no_table(first_tag: u32) -> Vec<Step> {
+    scripted_no_table_of(first_tag, FLASH_SECTORS)
+}
+
+/// [`scripted_no_table`], on a device of `flash_sectors` sectors.
+pub fn scripted_no_table_of(first_tag: u32, flash_sectors: u64) -> Vec<Step> {
     let mut steps = scripted_read(first_tag, gpt::HEADER_LBA, vec![0u8; 512]);
     for (index, location) in rkparam::LOCATIONS.iter().enumerate() {
         steps.extend(scripted_read(
@@ -377,7 +383,20 @@ pub fn scripted_no_table(first_tag: u32) -> Vec<Step> {
             vec![0u8; 512],
         ));
     }
+    steps.extend(scripted_read(
+        first_tag + 1 + rkparam::LOCATIONS.len() as u32,
+        flash_sectors - 1,
+        vec![0u8; 512],
+    ));
     steps
+}
+
+/// The read a GPT repair makes of sector 0, answered with a protective MBR, so the
+/// repair has nothing to do there.
+pub fn scripted_protective_mbr(tag: u32) -> Vec<Step> {
+    let span = (FLASH_SECTORS - 1) as u32;
+    let sector_zero = mbr_sector(&[mbr_entry(0x00, 0xee, 1, span)]);
+    scripted_read(tag, 0, sector_zero)
 }
 
 /// What a fastboot plan asks a phone for, and the phone's answers.
@@ -669,13 +688,13 @@ pub fn scripted_plan(tag: u32) -> Vec<Step> {
     let mut steps = scripted_info(tag); // tag, tag + 1
     steps.extend(scripted_chip_version(tag + 2)); // tag + 2
     steps.extend(scripted_storage_medium(tag + 3)); // tag + 3
-    steps.extend(scripted_no_table(tag + 4)); // tag + 4 .. tag + 13
+    steps.extend(scripted_no_table(tag + 4)); // tag + 4 .. tag + 14
     steps
 }
 
 /// The same reads, on a board that carries a GPT.
 ///
-/// The two reads of the table replace the ten that establish there is none.
+/// The two reads of the table replace the eleven that establish there is none.
 pub fn scripted_plan_with_gpt(tag: u32, entries: &[Vec<u8>]) -> Vec<Step> {
     let mut steps = scripted_info(tag);
     steps.extend(scripted_chip_version(tag + 2));

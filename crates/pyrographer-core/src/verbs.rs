@@ -479,8 +479,10 @@ pub async fn dump<T: Transport>(
 ///
 /// A GPT with a damaged primary copy and an intact backup is returned recovered,
 /// with [`PartitionTable::recovery`] set. The partitions are the backup's, and the
-/// recovery note says the primary is damaged. Only a GPT with no intact copy is
-/// [`Error::CorruptTable`], as [`partition::read`] describes.
+/// recovery note says the primary is damaged. A primary whose signature is gone is
+/// recovered the same way, where nothing else on the device answers for it. A GPT
+/// that announces itself and has no intact copy is [`Error::CorruptTable`].
+/// [`partition::read`] describes each.
 ///
 /// [`PartitionTable::recovery`]: crate::partition::PartitionTable::recovery
 ///
@@ -3095,11 +3097,11 @@ pub async fn clone<S: Transport, D: Transport>(
 
 /// Plan a repair of the device's GPT: the dry run.
 ///
-/// It reads the device's geometry, the loader's account of itself, and both GPT
-/// copies. It then plans to rewrite whichever copy is damaged from the intact one.
-/// A damaged primary is rebuilt from the backup. A stale, damaged or missing backup
-/// is rebuilt from the primary. It sends nothing that changes the device, so a
-/// caller may plan freely.
+/// It reads the device's geometry, the loader's account of itself, both GPT copies
+/// and sector 0. It then plans to rewrite whichever copy is damaged from the intact
+/// one. A primary that is damaged, or whose signature is gone, is rebuilt from the
+/// backup. A stale, damaged or missing backup is rebuilt from the primary. It sends
+/// nothing that changes the device, so a caller may plan freely.
 ///
 /// The plan is a [`SegmentedPlan`], the type a parameter repair and an authoring
 /// also produce. Every table write is therefore gated, confirmed and executed
@@ -3108,14 +3110,23 @@ pub async fn clone<S: Transport, D: Transport>(
 /// names another sector as the backup's, a segment for the primary's header sector
 /// follows. An image written to a larger card leaves such a primary.
 ///
+/// Where sector 0 has lost its protective MBR, a segment for it comes last, beside
+/// either direction or alone. It changes bytes 446 to 511 and keeps every other byte
+/// of the sector. A sector 0 that holds something else is left as it is, and the
+/// rest of the repair goes ahead. The plan then says why
+/// ([`describe_sector_zero`](SegmentedPlan::describe_sector_zero)).
+/// [`partition::read_gpt_repair_source`] gives the rules.
+///
 /// It refuses the states it cannot act on, each with its own reason:
 ///
 /// - The device has no device-wide LBA space, so it has no fixed sectors for a
 ///   table, as [`raw_lba_refusal`] describes. Nothing is asked of it.
-/// - Both copies pass validation and agree, and the primary names the last sector
-///   as the backup's, so there is nothing to repair.
-/// - The device has no GPT, so there is no table to repair. Writing a fresh one
-///   from a layout is authoring.
+/// - There is nothing to repair. Both copies pass validation and agree, the primary
+///   names the last sector as the backup's, and sector 0 needs nothing written. A
+///   sector 0 left without a protective MBR is named in the refusal.
+/// - The device has no GPT, so there is no table to repair. The refusal says what the
+///   device holds instead, or that the device could not say whether a backup is
+///   there. Writing a fresh table from a layout is authoring.
 /// - The primary is damaged and the backup is gone too, so the device holds no copy
 ///   to repair from. That is [`Error::CorruptTable`].
 /// - A rebuilt primary would overwrite a bootloader. An Allwinner boot0 written over
@@ -3137,31 +3148,42 @@ pub async fn plan_repair_table<T: Transport>(
     let chip_version = agent.chip_version().await?;
     let medium = ask_medium(agent).await?;
 
-    let source =
-        match partition::read_gpt_repair_source(agent, &flash).await? {
-            GptRepair::Repairable(source) => source,
-            GptRepair::Healthy => return Err(Error::InvalidRequest(
-                "both copies of this device's GPT are intact and agree, so there is nothing to \
-                 repair"
+    let source = match partition::read_gpt_repair_source(agent, &flash).await? {
+        GptRepair::Repairable(source) => source,
+        GptRepair::Healthy {
+            sector_zero_left: None,
+        } => {
+            return Err(Error::InvalidRequest(
+                "both copies of this device's GPT are intact and agree, so there is nothing \
+                     to repair"
                     .to_string(),
-            )),
-            GptRepair::NoGpt => {
-                return Err(Error::InvalidRequest(
-                    "this device has no GPT to repair. A repair rewrites a damaged copy from the \
-                 intact one, and this device has no copy. To write a fresh table from a \
-                 partition layout, author a GPT instead"
-                        .to_string(),
-                ));
-            }
-            GptRepair::Unrepairable { detail } => {
-                return Err(Error::CorruptTable {
-                    format: "GPT",
-                    detail: format!(
-                        "the primary GPT is damaged and the backup cannot repair it: {detail}"
-                    ),
-                });
-            }
-        };
+            ));
+        }
+        GptRepair::Healthy {
+            sector_zero_left: Some(why),
+        } => {
+            return Err(Error::InvalidRequest(format!(
+                "sector 0 of this device has no protective MBR, and a repair leaves it as it \
+                     is, because {why}. Both copies of the GPT are intact and agree, so there is \
+                     nothing else to repair"
+            )));
+        }
+        GptRepair::NoGpt { detail } => {
+            return Err(Error::InvalidRequest(format!(
+                "this device has no GPT to repair: {detail}. A repair rewrites a damaged copy \
+                     from an intact one. To write a fresh table from a partition layout, author a \
+                     GPT instead"
+            )));
+        }
+        GptRepair::Unrepairable { detail } => {
+            return Err(Error::CorruptTable {
+                format: "GPT",
+                detail: format!(
+                    "the primary GPT is damaged and the backup cannot repair it: {detail}"
+                ),
+            });
+        }
+    };
 
     // The write lands in the GPT metadata region, outside every partition, so this
     // table -- the intact copy's -- is what says the write touches no partition,
@@ -3172,21 +3194,30 @@ pub async fn plan_repair_table<T: Transport>(
         partitions: source.partitions.clone(),
         recovery: None,
     });
-    let points_primary = source
-        .runs
-        .iter()
-        .any(|(part, _)| *part == GptRepairPart::PrimaryHeader);
+    let writes =
+        |wanted: &[GptRepairPart]| source.runs.iter().any(|(part, _)| wanted.contains(part));
+    let leaves = if writes(&[GptRepairPart::PrimaryHeader]) {
+        "The primary's partition entries are not touched. Only its header sector is rewritten, \
+         so that it names the backup where the backup is."
+    } else if writes(&[GptRepairPart::Primary, GptRepairPart::Backup]) {
+        INTACT_COPY_LEFT
+    } else {
+        "Neither copy of the GPT is touched."
+    };
     let mut segments = Vec::new();
     let mut boot_fixup = None;
     for (part, mut run) in source.runs {
         // A rebuilt primary rewrites the sectors after sector 1, where a bootloader
         // can sit. A rebuilt backup lies at the end of the disk, where none does, and
-        // the header sector alone is one that held an intact GPT header.
+        // the header sector alone is one that held an intact GPT header. Sector 0 was
+        // judged where it was read, and one that begins a bootloader has no run here.
         if part == GptRepairPart::Primary {
             refuse_overwritten_boot_stage(agent, &run, GptWrite::Repair, &flash, ceiling).await?;
         }
-        // A primary's header sector is rewritten past the header too. A rebuilt backup
-        // lies at the end of the disk, and the helper reads nothing for it.
+        // A primary's header sector is rewritten past the header too. Sector 0's run
+        // already carries the disk's own bytes, and is asked so that the plan says
+        // what it keeps. A rebuilt backup lies at the end of the disk, and the helper
+        // reads nothing for it.
         let kept = keep_boot_fixup(agent, &mut run, flash.sector_size as usize).await?;
         boot_fixup = boot_fixup.or(kept);
         let what = match part {
@@ -3194,6 +3225,9 @@ pub async fn plan_repair_table<T: Transport>(
             GptRepairPart::Backup => "the backup GPT in the device's last sector",
             GptRepairPart::PrimaryHeader => {
                 "the primary GPT's header at sector 1, to name the backup in the last sector"
+            }
+            GptRepairPart::ProtectiveMbr => {
+                "the protective MBR in sector 0, changing bytes 446-511 and no others"
             }
         };
         segments.push(table_segment(
@@ -3210,12 +3244,7 @@ pub async fn plan_repair_table<T: Transport>(
         format: TableFormat::Gpt,
         action: TableAction::Repair {
             source: source.source,
-            leaves: if points_primary {
-                "The primary's partition entries are not touched. Only its header sector is \
-                 rewritten, so that it names the backup where the backup is."
-            } else {
-                INTACT_COPY_LEFT
-            },
+            leaves,
         },
         partitions: source.partitions,
         flash,
@@ -3225,11 +3254,13 @@ pub async fn plan_repair_table<T: Transport>(
         read_back,
         segments,
         boot_fixup,
+        recovery: source.recovery,
+        sector_zero_left: source.sector_zero_left,
         agent: agent.id(),
     })
 }
 
-/// What a repair that writes only damaged copies leaves as it was.
+/// What a repair that rewrites a damaged copy whole leaves as it was.
 const INTACT_COPY_LEFT: &str = "The intact copy is not touched.";
 
 /// What a table write would do, in full, before any of it happens.
@@ -3287,7 +3318,9 @@ pub struct SegmentedPlan {
     pub soc: Option<Soc>,
     /// The runs the write lays down, in the order it writes them.
     ///
-    /// A repair has one per damaged copy, and an authored table has one per copy.
+    /// A repair has one per damaged copy, and an authored table has one per copy. A
+    /// GPT repair can also have one for the primary's header sector, and one for the
+    /// protective MBR in sector 0, which goes last.
     pub segments: Vec<Segment>,
     /// The JH7110 boot ROM's eMMC fix-up that the runs carry over, or `None`.
     ///
@@ -3297,6 +3330,19 @@ pub struct SegmentedPlan {
     /// run covers the fix-up. [`describe_boot_fixup`](Self::describe_boot_fixup)
     /// states it for a plan.
     pub boot_fixup: Option<splhdr::DiskFixup>,
+    /// How the table the device has now was recovered from its backup GPT, or `None`
+    /// where its primary is intact or it has no GPT.
+    ///
+    /// It is the fact [`WritePlan::recovery`] carries. For a repair, the partitions it
+    /// restores are the backup's. For an authoring, the backup is what names the
+    /// partitions the segments land on.
+    /// [`describe_recovery`](Self::describe_recovery) states it for a plan.
+    pub recovery: Option<TableRecovery>,
+    /// Why a GPT repair leaves sector 0 without a protective MBR, as a clause whose
+    /// subject is the sector. It is `None` where the sector has one, or this plan
+    /// writes it.
+    /// [`describe_sector_zero`](Self::describe_sector_zero) states it for a plan.
+    pub sector_zero_left: Option<String>,
     /// The agent the plan was made over, as [`WritePlan::agent`] is.
     pub agent: AgentId,
 }
@@ -3342,6 +3388,44 @@ impl SegmentedPlan {
     pub fn describe_boot_fixup(&self) -> Option<String> {
         boot_fixup_words(self.boot_fixup?, &self.partitions, self.flash.sector_size)
     }
+
+    /// The caution on partitions read from a backup GPT, as
+    /// [`TableRecovery::describe`] words it, or `None`.
+    ///
+    /// Both front-ends show these words. A repair always shows them, because the
+    /// backup's partitions are what it writes. An authoring shows them only where a
+    /// segment lands on one of the device's partitions, because its plan names those
+    /// partitions nowhere else.
+    pub fn describe_recovery(&self) -> Option<String> {
+        let named = match self.action {
+            TableAction::Repair { .. } => true,
+            TableAction::Author => names_a_partition(self.segments.iter().map(|s| &s.touches)),
+        };
+        self.recovery
+            .as_ref()
+            .filter(|_| named)
+            .map(TableRecovery::describe)
+    }
+
+    /// Why the repair leaves sector 0 as it is, as sentences for a plan. It is `None`
+    /// where the disk has a protective MBR once the repair is done.
+    ///
+    /// Both front-ends show these words. The repaired GPT is sound, and firmware that
+    /// looks for the protective MBR first still finds no table.
+    pub fn describe_sector_zero(&self) -> Option<String> {
+        self.sector_zero_left.as_ref().map(|why| {
+            format!(
+                "Sector 0 has no protective MBR, and this repair leaves it as it is, because \
+                 {why}. Firmware and disk tools that look for a protective MBR first will not \
+                 find the GPT."
+            )
+        })
+    }
+}
+
+/// Whether any of `touches` names a partition the write lands on.
+fn names_a_partition<'a>(mut touches: impl Iterator<Item = &'a Touches>) -> bool {
+    touches.any(|touches| matches!(touches, Touches::Partitions(over) if !over.is_empty()))
 }
 
 /// The words a plan keeping `fixup` says it in, naming the partition of the
@@ -3503,6 +3587,8 @@ pub async fn plan_repair_param<T: Transport>(
         read_back,
         segments,
         boot_fixup: None,
+        recovery: None,
+        sector_zero_left: None,
         agent: agent.id(),
     })
 }
@@ -3785,6 +3871,8 @@ pub async fn plan_author_param<T: Transport>(
         read_back,
         segments,
         boot_fixup: None,
+        recovery: existing.recovery(),
+        sector_zero_left: None,
         agent: agent.id(),
     })
 }
@@ -3966,6 +4054,8 @@ pub async fn plan_author_gpt<T: Transport>(
         // specification has a reader recover from.
         segments: vec![backup, primary],
         boot_fixup,
+        recovery: existing.recovery(),
+        sector_zero_left: None,
         agent: agent.id(),
     })
 }
@@ -4218,6 +4308,10 @@ pub struct FirmwarePlan {
     /// The JH7110 boot ROM's eMMC fix-up the disk carries, kept in the primary GPT
     /// as every GPT write keeps it ([`SegmentedPlan::boot_fixup`]).
     pub boot_fixup: Option<splhdr::DiskFixup>,
+    /// How the table the device has now was recovered from its backup GPT, as
+    /// [`WritePlan::recovery`] carries it, or `None`. The runs' `touches` name that
+    /// table's partitions, and so does the plan for an ID block alone.
+    pub recovery: Option<TableRecovery>,
     /// The flash stage the ID block's `RKNS` header came from.
     pub id_block_header: String,
     /// The images the ID block holds, as its header lists them.
@@ -4353,6 +4447,22 @@ impl FirmwarePlan {
     /// gives, or `None` when the disk carries none.
     pub fn describe_boot_fixup(&self) -> Option<String> {
         boot_fixup_words(self.boot_fixup?, &self.partitions, self.flash.sector_size)
+    }
+
+    /// The caution on partitions read from a backup GPT, as
+    /// [`TableRecovery::describe`] words it, or `None` where the plan names none of
+    /// them. Both front-ends show these words.
+    pub fn describe_recovery(&self) -> Option<String> {
+        let named = match self.what {
+            FirmwareWrite::IdBlock => !self.partitions.is_empty(),
+            FirmwareWrite::Package { .. } => {
+                names_a_partition(self.runs.iter().map(|run| &run.touches))
+            }
+        };
+        self.recovery
+            .as_ref()
+            .filter(|_| named)
+            .map(TableRecovery::describe)
     }
 }
 
@@ -4502,6 +4612,7 @@ pub async fn plan_firmware<T: Transport>(
         skipped: package.skipped.clone(),
         boot_stage,
         boot_fixup,
+        recovery: existing.recovery(),
         id_block_header: package.id_block.header_stage.clone(),
         id_block_images: package.id_block.images.clone(),
         loader_chip: package.loader.chip,
@@ -4550,6 +4661,7 @@ pub async fn plan_write_id_block<T: Transport>(
         skipped: Vec::new(),
         boot_stage: None,
         boot_fixup: None,
+        recovery: table.recovery(),
         id_block_header: id_block.header_stage,
         id_block_images: id_block.images,
         loader_chip: loader.chip,
@@ -4889,8 +5001,8 @@ mod tests {
         CHIP_VERSION, FLASH_SECTORS, RK3588_CHIP_VERSION, a_boards_partitions, gpt_entry,
         param_block, partition_head, scripted_chip_version, scripted_chip_version_of, scripted_gpt,
         scripted_holdings, scripted_info, scripted_info_of, scripted_no_table, scripted_plan,
-        scripted_plan_with_gpt, scripted_read, scripted_storage_medium, scripted_transfer,
-        scripted_write, sector,
+        scripted_plan_with_gpt, scripted_protective_mbr, scripted_read, scripted_storage_medium,
+        scripted_transfer, scripted_write, sector,
     };
     use crate::transport::testing::{ScriptedTransport, Step};
 
@@ -5880,13 +5992,13 @@ mod tests {
     #[test]
     fn a_write_planned_for_the_soc_the_loader_answers_as_goes_through() {
         let image = vec![0x5a; 2 * 512];
-        // The plan's commands run the agent's tag counter to 13. Then `flash`
-        // re-asks the loader (command 14) before writing, so the write is command
-        // 15 and its read-back 16.
+        // The plan's commands run the agent's tag counter to 15. Then `flash`
+        // re-asks the loader (command 16) before writing, so the write is command
+        // 17 and its read-back 18.
         let mut steps = scripted_plan(1);
-        steps.extend(scripted_chip_version(15));
-        steps.extend(scripted_write(16, 0, image.clone()));
-        steps.extend(scripted_read(17, 0, image.clone()));
+        steps.extend(scripted_chip_version(16));
+        steps.extend(scripted_write(17, 0, image.clone()));
+        steps.extend(scripted_read(18, 0, image.clone()));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -6296,6 +6408,8 @@ mod tests {
                 touches: Touches::NoTable,
             }],
             boot_fixup: None,
+            recovery: None,
+            sector_zero_left: None,
             agent: AgentId::unattached(),
         };
         let mut dfu = dfu_board(4, crate::testing::DFU_FULLY_CAPABLE, Vec::new());
@@ -8104,8 +8218,8 @@ mod tests {
     /// A board with a damaged primary and an intact backup, and the reads a repair
     /// plan makes to establish that.
     ///
-    /// The reads are the geometry, the loader's two answers, the damaged primary and
-    /// the backup.
+    /// The reads are the geometry, the loader's two answers, the damaged primary, the
+    /// backup, and sector 0, which holds its protective MBR.
     /// Then come the sectors the rebuilt primary would overwrite, which hold no
     /// bootloader, and the disk's first two sectors, where a JH7110 eMMC keeps its
     /// boot ROM's fix-up. This board's carry none. It returns the steps and the
@@ -8131,11 +8245,12 @@ mod tests {
             backup_array_lba,
             backup_array_sector.clone(),
         ));
+        steps.extend(scripted_protective_mbr(8)); // sector 0 is as it should be
         // The sectors from 1, where the rebuilt primary lands, read as far as a
-        // probe reaches for a bootloader before the repair is planned (8-12).
-        let (scan, next) = crate::testing::scripted_holdings(8, 1, &vec![0u8; contents::PROBE_LEN]);
+        // probe reaches for a bootloader before the repair is planned (9-13).
+        let (scan, next) = crate::testing::scripted_holdings(9, 1, &vec![0u8; contents::PROBE_LEN]);
         steps.extend(scan);
-        steps.extend(scripted_read(next, 0, vec![0u8; 1024])); // the disk's front (13)
+        steps.extend(scripted_read(next, 0, vec![0u8; 1024])); // the disk's front (14)
 
         (steps, backup_header, backup_array_sector, backup_lba)
     }
@@ -8188,8 +8303,8 @@ mod tests {
         let (mut steps, backup_header, backup_array, backup_lba) = scripted_repairable(&entries);
 
         // The very bytes the codec will rebuild, so the scripted write and its
-        // read-back assert them. The plan's tags run to 13; `repair_table` re-asks
-        // the loader (13), then writes (14) and reads it back (15).
+        // read-back assert them. The plan's tags run to 14. `write_table` re-asks
+        // the loader (15), then writes (16) and reads it back (17).
         let rebuilt = crate::codec::gpt::rebuild_primary_from_backup(
             &backup_header,
             &backup_array,
@@ -8199,9 +8314,9 @@ mod tests {
         .expect("a well-formed backup")
         .bytes;
 
-        steps.extend(scripted_chip_version(14));
-        steps.extend(scripted_write(15, 1, rebuilt.clone()));
-        steps.extend(scripted_read(16, 1, rebuilt.clone()));
+        steps.extend(scripted_chip_version(15));
+        steps.extend(scripted_write(16, 1, rebuilt.clone()));
+        steps.extend(scripted_read(17, 1, rebuilt.clone()));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -8245,6 +8360,7 @@ mod tests {
             backup_array_lba,
             crate::testing::sector(&backup_array),
         ));
+        steps.extend(scripted_protective_mbr(9)); // and sector 0 as it should be
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -8281,9 +8397,9 @@ mod tests {
         .expect("a well-formed primary")
         .bytes;
 
-        // Plan reads: info (1,2), loader (3), healthy primary (4,5), absent backup
-        // (6). Then repair_table re-asks the loader (7) and writes (8) + reads back
-        // (9) at the backup's own sector.
+        // Plan reads: info (1, 2), loader (3), medium (4), healthy primary (5, 6),
+        // absent backup (7), sector 0 (8). Then write_table re-asks the loader (9)
+        // and writes (10) and reads back (11) at the backup's own sector.
         //
         // The board is an RK3588, whose loader serves reads at the end of the
         // disk. An RK3576's would not, and its plan is refused, as
@@ -8293,9 +8409,10 @@ mod tests {
         steps.extend(scripted_storage_medium(4)); // the medium
         steps.extend(scripted_gpt(5, &entries));
         steps.extend(scripted_read(7, backup_lba, vec![0u8; 512])); // backup absent
-        steps.extend(scripted_chip_version_of(8, &RK3588_CHIP_VERSION));
-        steps.extend(scripted_write(9, backup_array_lba, rebuilt.clone()));
-        steps.extend(scripted_read(10, backup_array_lba, rebuilt.clone()));
+        steps.extend(scripted_protective_mbr(8));
+        steps.extend(scripted_chip_version_of(9, &RK3588_CHIP_VERSION));
+        steps.extend(scripted_write(10, backup_array_lba, rebuilt.clone()));
+        steps.extend(scripted_read(11, backup_array_lba, rebuilt.clone()));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3588").expect("pinned");
@@ -8367,9 +8484,9 @@ mod tests {
         let entries = a_boards_partitions();
         let (mut steps, ..) = scripted_repairable(&entries);
         // The re-ask before the write answers as an RK3588, not the RK3576 the
-        // plan named. It is command 13, and the write never reaches command 14.
+        // plan named. It is command 15, and the write never reaches command 16.
         let rk3588 = [0x38, 0x38, 0x35, 0x33, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        steps.extend(scripted_chip_version_of(14, &rk3588));
+        steps.extend(scripted_chip_version_of(15, &rk3588));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -8558,9 +8675,9 @@ mod tests {
     #[test]
     fn a_plan_made_before_a_switch_is_refused_after_it() {
         let mut steps = scripted_plan(1); // the medium: eMMC
-        steps.extend(crate::testing::scripted_switch_storage(15, 2));
+        steps.extend(crate::testing::scripted_switch_storage(16, 2));
         steps.extend(crate::testing::scripted_storage_medium_of(
-            16,
+            17,
             &[0x04, 0, 0, 0],
         ));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
@@ -8712,8 +8829,8 @@ mod tests {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
         steps.extend(scripted_storage_medium(4));
-        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
-        let (scan, tag) = crate::testing::scripted_holdings(15, 0, &vec![0u8; contents::PROBE_LEN]);
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-15)
+        let (scan, tag) = crate::testing::scripted_holdings(16, 0, &vec![0u8; contents::PROBE_LEN]);
         steps.extend(scan);
         steps.extend(scripted_read(tag, 0, vec![0u8; 1024]));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
@@ -8827,6 +8944,7 @@ mod tests {
             skipped: Vec::new(),
             boot_stage: None,
             boot_fixup: None,
+            recovery: None,
             id_block_header: String::new(),
             id_block_images: Vec::new(),
             loader_chip: None,
@@ -8980,12 +9098,12 @@ mod tests {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
         steps.extend(scripted_storage_medium(4)); // the medium
-        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-15)
         // confirm -> write_table: reverify the loader, then write and read back the
         // one eMMC copy.
-        steps.extend(scripted_chip_version(15));
-        steps.extend(scripted_write(16, rkparam::EMMC_BASE_LBA, sector(&block)));
-        steps.extend(scripted_read(17, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_chip_version(16));
+        steps.extend(scripted_write(17, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_read(18, rkparam::EMMC_BASE_LBA, sector(&block)));
 
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -9031,9 +9149,9 @@ mod tests {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
         steps.extend(crate::testing::scripted_storage_medium_of(4, &[1, 0, 0, 0])); // raw NAND
-        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
-        steps.extend(scripted_chip_version(15)); // reverify
-        let mut tag = 16;
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-15)
+        steps.extend(scripted_chip_version(16)); // reverify
+        let mut tag = 17;
         for location in &rkparam::LOCATIONS[1..] {
             steps.extend(scripted_write(tag, location.lba, sector(&block)));
             steps.extend(scripted_read(tag + 1, location.lba, sector(&block)));
@@ -9086,10 +9204,10 @@ mod tests {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
         steps.extend(scripted_storage_medium(4)); // the medium
-        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
-        steps.extend(scripted_chip_version(15)); // reverify
-        steps.extend(scripted_write(16, rkparam::EMMC_BASE_LBA, sector(&block)));
-        steps.extend(scripted_read(17, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-15)
+        steps.extend(scripted_chip_version(16)); // reverify
+        steps.extend(scripted_write(17, rkparam::EMMC_BASE_LBA, sector(&block)));
+        steps.extend(scripted_read(18, rkparam::EMMC_BASE_LBA, sector(&block)));
 
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
         let soc = Soc::parse("rk3576").expect("pinned");
@@ -9187,7 +9305,7 @@ mod tests {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version(3));
         steps.extend(crate::testing::scripted_storage_medium_of(4, &[1, 0, 0, 0])); // raw NAND
-        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-15)
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
 
         let plan = pollster::block_on(plan_author_param(
@@ -9285,10 +9403,10 @@ mod tests {
         let mut steps = scripted_info(1);
         steps.extend(scripted_chip_version_of(3, &RK3588_CHIP_VERSION));
         steps.extend(scripted_storage_medium(4)); // the medium
-        steps.extend(scripted_no_table(5)); // the table the device has: none (5-14)
+        steps.extend(scripted_no_table(5)); // the table the device has: none (5-15)
         // The sectors the primary covers, read for a bootloader before the table is
         // planned: blank, so nothing is there.
-        let (scan, tag) = crate::testing::scripted_holdings(15, 0, &vec![0u8; contents::PROBE_LEN]);
+        let (scan, tag) = crate::testing::scripted_holdings(16, 0, &vec![0u8; contents::PROBE_LEN]);
         steps.extend(scan);
         steps.extend(scripted_read(tag, 0, vec![0u8; 1024])); // the disk's front: no fix-up
         // Reverify on the confirmed write.
@@ -9377,11 +9495,25 @@ mod tests {
         disk
     }
 
-    /// A block agent over a scratch file holding `disk`.
+    /// A block agent over a scratch file holding `disk`, in sectors of 512 bytes.
     #[cfg(target_os = "linux")]
     fn a_block_agent_holding(
         what: &str,
         disk: &[u8],
+    ) -> (
+        std::path::PathBuf,
+        FlashAgent<crate::transport::testing::ScriptedTransport>,
+    ) {
+        a_block_agent_of(what, disk, 512)
+    }
+
+    /// A block agent over a scratch file holding `disk`, in sectors of
+    /// `sector_size` bytes.
+    #[cfg(target_os = "linux")]
+    fn a_block_agent_of(
+        what: &str,
+        disk: &[u8],
+        sector_size: u32,
     ) -> (
         std::path::PathBuf,
         FlashAgent<crate::transport::testing::ScriptedTransport>,
@@ -9392,7 +9524,7 @@ mod tests {
         let agent = crate::block::agent_over_file(
             &path,
             disk.len() as u64,
-            512,
+            sector_size,
             crate::block::Access::Write,
         )
         .expect("an agent");
@@ -9733,6 +9865,305 @@ mod tests {
             &disk[1024..34 * 512],
             "its array is untouched"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A GPT disk image of `sectors` sectors of `sector_size` bytes, as a board with
+    /// boot code and the JH7110 fix-up in its first bytes holds one.
+    #[cfg(target_os = "linux")]
+    fn a_gpt_disk_with_boot_code(sectors: u64, sector_size: usize) -> Vec<u8> {
+        let layout = Layout::parse_native("boot 2048 2048\n", sectors).expect("a layout");
+        let table = author_gpt(&layout, sectors, sector_size).expect("a table");
+        let mut disk = vec![0u8; sectors as usize * sector_size];
+        disk[..table.primary.bytes.len()].copy_from_slice(&table.primary.bytes);
+        let at = table.backup.lba as usize * sector_size;
+        disk[at..at + table.backup.bytes.len()].copy_from_slice(&table.backup.bytes);
+        disk[8..440].fill(0x90); // boot code
+        disk[440..444].copy_from_slice(&[1, 2, 3, 4]); // the disk signature
+        if sector_size > 0x300 {
+            disk[0x300..sector_size].fill(0x5c); // the rest of a longer sector
+        }
+        splhdr::DiskFixup {
+            backup_offset: splhdr::DEFAULT_BOFS,
+        }
+        .apply(0, &mut disk);
+        disk
+    }
+
+    /// Plan a repair of `disk`, write it, and return the plan with what the disk
+    /// then holds. The repaired disk has nothing left to repair, unless the plan said
+    /// that sector 0 is left, and reads as its primary's table.
+    #[cfg(target_os = "linux")]
+    fn repaired(what: &str, disk: &[u8], sector_size: u32) -> (SegmentedPlan, Vec<u8>) {
+        let (path, mut agent) = a_block_agent_of(what, disk, sector_size);
+        let plan = pollster::block_on(plan_repair_table(&mut agent, None)).expect("a plan");
+        pollster::block_on(write_table(
+            &mut agent,
+            plan.clone().confirm(),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("written and read back");
+
+        let table = pollster::block_on(partitions(&mut agent))
+            .expect("the repaired table reads")
+            .expect("and is there");
+        assert_eq!(table.recovery, None, "from the primary");
+        let error = pollster::block_on(plan_repair_table(&mut agent, None))
+            .expect_err("nothing is left to repair");
+        let left = plan.sector_zero_left.is_some();
+        let expected = if left {
+            "has no protective MBR"
+        } else {
+            "nothing to repair"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        drop(agent);
+        let written = std::fs::read(&path).expect("the disk");
+        let _ = std::fs::remove_file(&path);
+        (plan, written)
+    }
+
+    /// Both copies intact and sector 0 zeroed: the repair is sector 0 alone, and the
+    /// disk is then what it was.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lost_protective_mbr_alone_is_one_segment() {
+        let whole = a_gpt_disk(FIXUP_DISK_SECTORS);
+        let mut disk = whole.clone();
+        disk[..512].fill(0);
+        let (plan, written) = repaired("sector-zero-alone", &disk, 512);
+
+        let [segment] = plan.segments.as_slice() else {
+            panic!("one run: {:?}", plan.segments);
+        };
+        assert_eq!((segment.lba, segment.bytes.len()), (0, 512));
+        assert!(
+            segment.what.contains("protective MBR in sector 0"),
+            "{}",
+            segment.what
+        );
+        assert_eq!(plan.describe_recovery(), None, "the primary is intact");
+        assert_eq!(plan.describe_sector_zero(), None);
+        assert_eq!(
+            crate::codec::mbr::parse(&written[..512], FIXUP_DISK_SECTORS).expect("no damage"),
+            crate::codec::mbr::Probe::Absent(crate::codec::mbr::Absence::Protective)
+        );
+        assert!(written == whole, "the disk is what it was");
+    }
+
+    /// The first mebibyte zeroed: the primary and sector 0 are both rebuilt, in that
+    /// order, at either sector size, and the disk is then what it was.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_disk_whose_first_mebibyte_is_gone_is_repaired_whole() {
+        for sector_size in [512usize, 4096] {
+            let layout =
+                Layout::parse_native("boot 2048 2048\n", FIXUP_DISK_SECTORS).expect("a layout");
+            let table = author_gpt(&layout, FIXUP_DISK_SECTORS, sector_size).expect("a table");
+            let mut whole = vec![0u8; FIXUP_DISK_SECTORS as usize * sector_size];
+            whole[..table.primary.bytes.len()].copy_from_slice(&table.primary.bytes);
+            let at = table.backup.lba as usize * sector_size;
+            whole[at..at + table.backup.bytes.len()].copy_from_slice(&table.backup.bytes);
+            let mut disk = whole.clone();
+            disk[..1024 * 1024].fill(0);
+
+            let (plan, written) = repaired("first-mebibyte", &disk, sector_size as u32);
+            let [primary, sector_zero] = plan.segments.as_slice() else {
+                panic!("two runs: {:?}", plan.segments);
+            };
+            assert!(primary.what.contains("the primary GPT"), "{}", primary.what);
+            assert_eq!((primary.lba, sector_zero.lba), (1, 0), "sector 0 goes last");
+            let said = plan.describe_recovery().expect("the backup was the source");
+            assert!(said.contains("older than what was on the disk"), "{said}");
+            assert!(written == whole, "the disk is what it was");
+        }
+    }
+
+    /// Restoring sector 0 beside a rebuilt primary changes the entries, the MBR
+    /// signature and the primary, and nothing else: boot code, the disk signature,
+    /// the JH7110 fix-up and the rest of a longer sector stay.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restored_sector_zero_keeps_every_other_byte() {
+        for sector_size in [512usize, 4096] {
+            let whole = a_gpt_disk_with_boot_code(FIXUP_DISK_SECTORS, sector_size);
+            let mut disk = whole.clone();
+            disk[446..512].fill(0);
+            let alone = repaired("sector-zero-kept", &disk, sector_size as u32);
+            assert_eq!(alone.0.segments.len(), 1);
+            assert!(alone.1 == whole, "sector 0 alone, at {sector_size}");
+
+            disk[sector_size + 0x28] ^= 0xff; // the primary header's CRC fails too
+            let (plan, written) = repaired("sector-zero-and-primary", &disk, sector_size as u32);
+            assert_eq!(plan.segments.len(), 2);
+            assert!(plan.boot_fixup.is_some(), "the plan says the fix-up stays");
+            assert!(written == whole, "both, at {sector_size}");
+        }
+    }
+
+    /// Whatever sector 0 holds, a damaged GPT copy is still repaired, in either
+    /// direction. A sector that already has a protective MBR, or that holds anything
+    /// else, is not written, and the plan says why wherever the disk is left without
+    /// one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repair_leaves_a_sector_zero_that_holds_something() {
+        use crate::testing::{allwinner_boot0, mbr_entry, mbr_sector};
+        let mut fat = vec![0u8; 512];
+        fat[..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
+        fat[11..13].copy_from_slice(&512u16.to_le_bytes());
+        fat[13] = 4; // sectors per cluster
+        fat[14..16].copy_from_slice(&1u16.to_le_bytes()); // reserved sectors
+        fat[16] = 2; // FATs
+        fat[17..19].copy_from_slice(&512u16.to_le_bytes()); // root entries
+        fat[19..21].copy_from_slice(&8192u16.to_le_bytes()); // sectors
+        fat[21] = 0xf8;
+        fat[22..24].copy_from_slice(&8u16.to_le_bytes()); // sectors per FAT
+        fat[510..].copy_from_slice(&[0x55, 0xaa]);
+        let mut unknown = vec![0u8; 512];
+        unknown[470] = 0x77;
+
+        let protective = mbr_entry(0x00, 0xee, 1, 8191);
+        let fat_partition = mbr_entry(0x80, 0x0c, 2048, 2048);
+        for (what, sector_zero, left) in [
+            (
+                "protective",
+                mbr_sector(std::slice::from_ref(&protective)),
+                None,
+            ),
+            ("hybrid", mbr_sector(&[protective, fat_partition]), None),
+            (
+                "mbr",
+                mbr_sector(&[fat_partition]),
+                Some("an MBR partition table"),
+            ),
+            ("fat", fat, Some("a FAT")),
+            ("boot0", allwinner_boot0(512), Some("an Allwinner boot0")),
+            ("unknown", unknown, Some("does not recognize")),
+        ] {
+            let mut disk = a_gpt_disk(FIXUP_DISK_SECTORS);
+            disk[..512].copy_from_slice(&sector_zero);
+            let whole = disk.clone();
+            for damaged in [512 + 0x28, disk.len() - 512 + 0x28] {
+                disk[damaged] ^= 0xff;
+                let (plan, written) = repaired(&format!("holds-{what}"), &disk, 512);
+                assert_eq!(plan.segments.len(), 1, "{what}: the damaged copy alone");
+                assert_ne!(plan.segments[0].lba, 0, "{what}");
+                assert!(written == whole, "{what}: sector 0 stays, the copy is back");
+                match (left, plan.describe_sector_zero()) {
+                    (None, None) => {}
+                    (Some(named), Some(said)) => assert!(said.contains(named), "{said}"),
+                    (_, said) => panic!("{what}: {said:?}"),
+                }
+                disk[damaged] ^= 0xff;
+            }
+        }
+    }
+
+    /// A disk given another format keeps the old GPT's backup at its end. The table,
+    /// or the filesystem at sector 0, is what the disk holds, so the repair refuses
+    /// and writes nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_old_backup_behind_another_format_is_not_repaired_from() {
+        use crate::testing::{mbr_entry, mbr_sector, param_block};
+        let old = a_gpt_disk(FIXUP_DISK_SECTORS);
+        let holding = |at: usize, bytes: &[u8]| {
+            let mut disk = old.clone();
+            disk[..1024 * 1024].fill(0);
+            disk[at..at + bytes.len()].copy_from_slice(bytes);
+            disk
+        };
+        let mbr = mbr_sector(&[mbr_entry(0x80, 0x0c, 2048, 2048)]);
+        let param = param_block("CMDLINE: mtdparts=rk29xxnand:0x100@0x200(boot)\n");
+        for (what, disk, named) in [
+            ("mbr", holding(0, &mbr), "MBR"),
+            ("param", holding(0, &param), "Rockchip parameter"),
+            ("ext4", holding(0x438, &[0x53, 0xef]), "ext"),
+            ("btrfs", holding(0x10040, b"_BHRfS_M"), "btrfs"),
+        ] {
+            let (path, mut agent) = a_block_agent_holding(&format!("old-backup-{what}"), &disk);
+            let table = pollster::block_on(partitions(&mut agent)).expect("nothing failed");
+            assert!(
+                table.is_none_or(|table| table.format != TableFormat::Gpt),
+                "{what}: the old backup is not the table"
+            );
+            let error = pollster::block_on(plan_repair_table(&mut agent, None))
+                .expect_err("the disk's GPT is not what it holds now");
+            let said = error.to_string();
+            assert!(said.contains("no GPT to repair"), "{said}");
+            assert!(said.contains(named), "{said}");
+            drop(agent);
+            assert!(std::fs::read(&path).expect("the disk") == disk);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// A disk that lost its GPT signature to a bootloader written over the primary is
+    /// not repaired over that bootloader.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_recovered_primary_over_a_boot0_is_refused() {
+        let mut disk = a_gpt_disk(FIXUP_DISK_SECTORS);
+        disk[..1024 * 1024].fill(0);
+        let boot0 = crate::testing::allwinner_boot0(24 * 1024);
+        disk[16 * 512..16 * 512 + boot0.len()].copy_from_slice(&boot0);
+        let (path, mut agent) = a_block_agent_holding("boot0-recovered", &disk);
+        let error = pollster::block_on(plan_repair_table(&mut agent, None))
+            .expect_err("the repair would overwrite the boot0");
+        assert!(
+            error
+                .to_string()
+                .contains("sector 16 holds an Allwinner boot0"),
+            "{error}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A whole-disk image is still written from sector 0 over a disk whose table was
+    /// read from the backup. The plan names the old partitions with the caution, and
+    /// so do the plans that author a GPT and write an ID block there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_whole_disk_image_is_written_over_a_recovered_table() {
+        let mut disk = a_gpt_disk(FIXUP_DISK_SECTORS);
+        disk[..1024 * 1024].fill(0);
+        let (path, mut agent) = a_block_agent_holding("whole-disk", &disk);
+
+        let layout =
+            Layout::parse_native("root 4096 2048\n", FIXUP_DISK_SECTORS).expect("a layout");
+        let author =
+            pollster::block_on(plan_author_gpt(&mut agent, &layout, None)).expect("a plan");
+        assert!(author.recovery.is_some());
+        assert_eq!(author.describe_recovery(), None, "it lands on no partition");
+        let loader =
+            crate::codec::rkboot::parse(&crate::firmware::tests::a_loader()).expect("a container");
+        let id_block = pollster::block_on(plan_write_id_block(&mut agent, &loader, None))
+            .expect("an ID block plans");
+        let said = id_block.describe_recovery().expect("it lists partitions");
+        assert!(said.contains("can be older"), "{said}");
+
+        let image = a_gpt_disk_with_boot_code(FIXUP_DISK_SECTORS, 512);
+        let plan = pollster::block_on(plan_write(&mut agent, 0, image.len() as u64, None))
+            .expect("a plan");
+        assert!(plan_refusal(&agent, &plan).is_none());
+        let said = plan.recovery.as_ref().expect("the backup's").describe();
+        assert!(said.contains("signature at sector 1 is gone"), "{said}");
+        let Touches::Partitions(over) = &plan.touches else {
+            panic!("the old partition is named: {:?}", plan.touches);
+        };
+        assert_eq!(over[0].name, "boot");
+        pollster::block_on(flash(
+            &mut agent,
+            plan.confirm(),
+            &mut SyncReader::new(image.as_slice()),
+            &mut |_| {},
+            &Cancel::new(),
+        ))
+        .expect("written and read back");
+        drop(agent);
+        assert!(std::fs::read(&path).expect("the disk") == image);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -10212,14 +10643,14 @@ mod tests {
         let loader =
             crate::codec::rkboot::parse(&crate::firmware::tests::a_loader()).expect("a container");
         let plan_with = |reply: [u8; 8], failed: bool| {
-            // The plan's reads take tags 1 to 13, so the capability query is 14.
+            // The plan's commands take tags 1 to 15, so the capability query is 16.
             let mut steps = scripted_plan(1);
-            steps.push(cbw(15, 8, Direction::In, Opcode::ReadCapability, 0, 0));
+            steps.push(cbw(16, 8, Direction::In, Opcode::ReadCapability, 0, 0));
             steps.push(Step::Reply(reply.to_vec()));
             steps.push(if failed {
-                csw_failed(15)
+                csw_failed(16)
             } else {
-                csw_passed(15)
+                csw_passed(16)
             });
             let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
             let plan = pollster::block_on(plan_write_id_block(&mut agent, &loader, Some(soc)))
@@ -10253,9 +10684,9 @@ mod tests {
             crate::codec::rkboot::parse(&crate::firmware::tests::a_loader()).expect("a container");
         loader.chip = Some(*b"8853");
         let mut steps = scripted_plan(1);
-        steps.push(cbw(15, 8, Direction::In, Opcode::ReadCapability, 0, 0));
+        steps.push(cbw(16, 8, Direction::In, Opcode::ReadCapability, 0, 0));
         steps.push(Step::Reply(vec![0, 0x01, 0, 0, 0, 0, 0, 0]));
-        steps.push(csw_passed(15));
+        steps.push(csw_passed(16));
         let mut agent = FlashAgent::Rockusb(RockusbAgent::new(ScriptedTransport::new(steps)));
         let plan = pollster::block_on(plan_write_id_block(&mut agent, &loader, Some(soc)))
             .expect("a plan");
