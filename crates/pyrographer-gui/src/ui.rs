@@ -7031,7 +7031,9 @@ fn clone_plan(app: &App, plan: &ClonePlan, ui: &mut egui::Ui) {
 ///
 /// Every copy being written is colored for danger. A repair leaves the intact copy
 /// it rebuilds from untouched, and says so. Where the disk carries the JH7110 boot
-/// ROM's eMMC fix-up, a row says the write keeps it.
+/// ROM's eMMC fix-up, a row says the write keeps it. A warning says where the
+/// partitions were read from a backup GPT, and where a repair leaves sector 0 without
+/// a protective MBR.
 fn table_plan(app: &App, plan: &SegmentedPlan, ui: &mut egui::Ui) {
     let sector_size = u64::from(plan.flash.sector_size);
     let (seg_label, act, leaves) = match &plan.action {
@@ -7093,6 +7095,15 @@ fn table_plan(app: &App, plan: &SegmentedPlan, ui: &mut egui::Ui) {
             ui.label("partitions");
             partition_list(&plan.partitions, ui);
             ui.end_row();
+
+            for said in [plan.describe_recovery(), plan.describe_sector_zero()]
+                .into_iter()
+                .flatten()
+            {
+                ui.label("warning");
+                ui.vertical(|ui| guard(ui, said));
+                ui.end_row();
+            }
 
             if let Some(said) = plan.describe_boot_fixup() {
                 ui.label("keeps");
@@ -7190,6 +7201,11 @@ fn firmware_plan(app: &App, plan: &FirmwarePlan, ui: &mut egui::Ui) {
                 ui.end_row();
             }
 
+            if let Some(said) = plan.describe_recovery() {
+                ui.label("warning");
+                ui.vertical(|ui| guard(ui, said));
+                ui.end_row();
+            }
             if let Some(said) = plan.describe_boot_stage() {
                 ui.label("replaces");
                 measured(ui, |ui| {
@@ -10758,6 +10774,49 @@ mod tests {
             words.contains("byte 0x200000"),
             "where the ROM loads its SPL: {words}"
         );
+    }
+
+    /// A repair that writes the backup's partitions warns that they can be old, and one
+    /// that leaves sector 0 without a protective MBR says why, in core's words. A
+    /// plan with neither draws no warning. A firmware plan warns the same way.
+    #[test]
+    fn the_plan_screens_warn_of_an_old_backup_and_of_a_sector_zero_left() {
+        let app = an_app();
+        let recovery = pyrographer_core::partition::TableRecovery {
+            primary_detail: "its signature at sector 1 is gone".to_string(),
+            recovered_from: "the backup GPT in the device's last sector".to_string(),
+        };
+
+        let words = drawn(|ui| table_plan(&app, &a_repair_plan(), ui));
+        assert!(!words.contains("warning"), "{words}");
+
+        let plan = SegmentedPlan {
+            recovery: Some(recovery.clone()),
+            sector_zero_left: Some("it holds an MBR partition table".to_string()),
+            ..a_repair_plan()
+        };
+        let words = drawn(|ui| table_plan(&app, &plan, ui));
+        for wanted in [
+            "warning",
+            "older than what was on the disk",
+            "it holds an MBR partition table",
+        ] {
+            assert!(words.contains(wanted), "missing {wanted:?} in: {words}");
+        }
+
+        let mut plan = a_firmware_plan();
+        let quiet = drawn(|ui| firmware_plan(&app, &plan, ui));
+        assert!(!quiet.contains("older than what was"), "{quiet}");
+        plan.recovery = Some(recovery);
+        plan.runs[0].touches = Touches::Partitions(vec![Overlap {
+            name: "boot".to_string(),
+            first_lba: 0x9000,
+            covered: 2048,
+            total: 0x10000,
+            holds: None,
+        }]);
+        let words = drawn(|ui| firmware_plan(&app, &plan, ui));
+        assert!(words.contains("older than what was"), "{words}");
     }
 
     /// The author form adapts to the format.

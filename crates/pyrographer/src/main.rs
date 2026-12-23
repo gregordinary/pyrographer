@@ -705,11 +705,15 @@ flash refuses a firmware package or a loader container written raw, because
 neither boots that way.
 
 repair-table rewrites whichever copy of a GPT is damaged from the intact one: a
-damaged primary from the backup in the last sector, or a stale, damaged, or
-missing backup from the primary. repair-param does the same for a Rockchip
-parameter block, which raw NAND keeps several copies of. An eMMC keeps a single
-copy, so a damaged one there has no other copy to rebuild from. Author a fresh
-table instead. Neither authors a table from nothing.
+damaged or overwritten primary from the backup in the last sector, or a stale,
+damaged, or missing backup from the primary. It also restores the protective MBR
+in sector 0 where that is gone, and keeps every other byte of the sector. A
+sector 0 that holds something else is left alone, and the plan says so.
+
+repair-param does the same for a Rockchip parameter block, which raw NAND keeps
+several copies of. An eMMC keeps a single copy, so a damaged one there has no
+other copy to rebuild from. Author a fresh table instead. Neither repair authors
+a table from nothing.
 
 An image written to a larger card leaves its backup GPT short of the card's end.
 repair-table writes one at the end, then rewrites the primary's header sector to
@@ -2686,11 +2690,20 @@ async fn execute_table_write(
 fn closing_line(plan: &SegmentedPlan) -> String {
     let format = plan.format.name();
     let copies = plan.segments.len();
+    // A GPT repair's segments are not all copies: one can be a header sector, and
+    // one the protective MBR.
+    let whats: Vec<&str> = plan.segments.iter().map(|s| s.what.as_str()).collect();
     match &plan.action {
         TableAction::Repair { .. } if copies == 1 => {
             format!(
                 "Rewrote {} and read every window of it back.",
                 plan.segments[0].what
+            )
+        }
+        TableAction::Repair { .. } if plan.format == TableFormat::Gpt => {
+            format!(
+                "Rewrote each of these, and read every window back:\n  {}",
+                whats.join("\n  ")
             )
         }
         TableAction::Repair { .. } => {
@@ -2771,6 +2784,8 @@ fn render_partition_lines(partitions: &[Partition]) -> Vec<String> {
 /// or authors, the segments it lays down and where, and the partitions the
 /// resulting table holds. A person recognizes the table by its partitions. Where
 /// the disk carries the JH7110 boot ROM's eMMC fix-up, it says the write keeps it.
+/// It warns where the device's partitions were read from a backup GPT, and where a
+/// repair leaves sector 0 without a protective MBR.
 fn render_segmented_plan(device: &Chosen, plan: &SegmentedPlan) -> String {
     let sector_size = u64::from(plan.flash.sector_size);
     let format = plan.format.name();
@@ -2824,11 +2839,18 @@ fn render_segmented_plan(device: &Chosen, plan: &SegmentedPlan) -> String {
         .describe_boot_fixup()
         .map(|said| render_column("keeps", &[said]))
         .unwrap_or_default();
+    // The backup the partitions were read from, and a sector 0 the repair does not
+    // fix, are both cautions: the write goes ahead on either.
+    let cautions: Vec<String> = [plan.describe_recovery(), plan.describe_sector_zero()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let warning = render_column("warning", &cautions);
 
     format!(
         "\n\
          This will {verb} the {format} table on {}{head_end}\n\
-         {}{}{keeps}  \
+         {}{}{warning}{keeps}  \
          {:<12} {} ({} sectors of {sector_size} bytes)\n\
          {}\
          {}\
@@ -3645,6 +3667,10 @@ fn render_firmware_plan(device: &Chosen, package: Option<&str>, plan: &FirmwareP
 
     let mut out = format!("\n{head}\n");
     out += &render_column("writing", &run_lines);
+    // The partitions named above can come from a backup GPT older than the disk.
+    if let Some(said) = plan.describe_recovery() {
+        out += &render_column("warning", &[said]);
+    }
     if let Some(said) = plan.describe_boot_stage() {
         out += &render_column("replaces", &[said]);
     }
@@ -8797,6 +8823,79 @@ mod tests {
             rendered.contains("byte 0x200000, outside every partition"),
             "where the ROM loads its SPL: {rendered}"
         );
+    }
+
+    /// A repair that rebuilds the primary and restores sector 0 lists both segments,
+    /// warns that the partitions came from the backup, and closes by naming what it
+    /// rewrote. One that leaves sector 0 says why. A plan with neither warns of
+    /// nothing.
+    #[test]
+    fn the_repair_plan_warns_of_an_old_backup_and_of_a_sector_zero_it_leaves() {
+        let segment = |what: &str, lba| Segment {
+            what: what.to_string(),
+            lba,
+            bytes: vec![0u8; 512],
+            touches: Touches::Partitions(Vec::new()),
+        };
+        let mut plan = SegmentedPlan {
+            agent: AgentId::unattached(),
+            format: TableFormat::Gpt,
+            action: TableAction::Repair {
+                source: "the backup GPT in the device's last sector".to_string(),
+                leaves: "The intact copy is not touched.",
+            },
+            partitions: Vec::new(),
+            flash: FlashInfo {
+                size_bytes: 122_142_720 * 512,
+                sector_size: 512,
+                chip_id: None,
+            },
+            medium: MediumAnswer::NotAsked,
+            chip_version: Vec::new(),
+            soc: None,
+            read_back: pyrographer_core::agent::ReadBack::PerWindow,
+            segments: vec![
+                segment("the primary GPT (sector 1 onward)", 1),
+                segment("the protective MBR in sector 0", 0),
+            ],
+            boot_fixup: None,
+            recovery: Some(pyrographer_core::partition::TableRecovery {
+                primary_detail: "its signature at sector 1 is gone".to_string(),
+                recovered_from: "the backup GPT in the device's last sector".to_string(),
+            }),
+            sector_zero_left: None,
+        };
+        let rendered = render_segmented_plan(&a_chosen_board(), &plan);
+        for wanted in [
+            "the primary GPT (sector 1 onward)",
+            "the protective MBR in sector 0",
+            "warning",
+            "signature at sector 1 is gone",
+            "older than what was on the disk",
+        ] {
+            assert!(
+                rendered.contains(wanted),
+                "missing {wanted:?} in:\n{rendered}"
+            );
+        }
+        assert_eq!(
+            closing_line(&plan),
+            "Rewrote each of these, and read every window back:\n  \
+             the primary GPT (sector 1 onward)\n  \
+             the protective MBR in sector 0"
+        );
+
+        plan.recovery = None;
+        plan.sector_zero_left = Some("it holds an MBR partition table".to_string());
+        let rendered = render_segmented_plan(&a_chosen_board(), &plan);
+        assert!(
+            rendered.contains("warning") && rendered.contains("it holds an MBR partition table"),
+            "{rendered}"
+        );
+
+        plan.sector_zero_left = None;
+        let rendered = render_segmented_plan(&a_chosen_board(), &plan);
+        assert!(!rendered.contains("warning"), "{rendered}");
     }
 
     /// The plan reads the partition table to print the `touches` line. A person
