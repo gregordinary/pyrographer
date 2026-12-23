@@ -498,17 +498,21 @@ parameter...* each rebuild a damaged copy from an intact one:
 
 - A damaged primary GPT is rebuilt from the backup in the last sector, and a stale backup from
   the primary. A primary that names the wrong sector for the backup has its header sector
-  rewritten.
+  rewritten, and a lost protective MBR in sector 0 is restored.
 - A damaged parameter copy is rebuilt from one of the several copies raw NAND keeps.
 
 Choose the button for the table's format. A table damaged enough to need repair can be too
 damaged for its format to be detected.
 
 The plan says what is left as it was: the intact copy, or its partition entries where the primary's
-header sector is rewritten. Each button plans first, like every write. If the copies
-already agree, or the board has no table of that format, there is nothing to repair. The plan
-says so, and nothing is written. An eMMC keeps a single parameter copy, so a damaged one there
-has no other copy to be rebuilt from. Author a fresh table instead.
+header sector is rewritten. A *warning* row says where the partitions were read from the backup,
+which can be older than what was on the disk. It also says where sector 0 is left
+[without a protective MBR](cli/partition-tables.md#the-protective-mbr-in-sector-0), and why.
+
+Each button plans first, like every write. If the copies already agree, or the board has no
+table of that format, there is nothing to repair. The plan says so, and nothing is written. An
+eMMC keeps a single parameter copy, so a damaged one there has no other copy to be rebuilt from.
+Author a fresh table instead.
 
 If a bootloader begins in the sectors a rebuilt primary GPT would overwrite, the repair is
 refused.

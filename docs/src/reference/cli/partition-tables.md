@@ -38,6 +38,7 @@ detects the format by probing for each in turn:
 1. `EFI PART` at sector 1
 2. A `PARM` block, at each sector where one is kept
 3. An MBR in sector 0
+4. A backup GPT in the last sector, as [Damaged tables](#damaged-tables) describes
 
 ### MBR partitions
 
@@ -82,7 +83,7 @@ Sector 0 ends in the bytes `55 AA` on more disks than carry an MBR. pyrographer 
 from three of them:
 
 - A GPT disk's protective MBR, whose entry has type `0xEE`. The GPT is read first, so only a
-  disk whose GPT signature is gone shows one, and it reads as having no table.
+  disk whose GPT signature is gone shows one. Its table is then read from the backup GPT.
 - The boot sector of a FAT, exFAT or NTFS volume that fills a card with no table.
 - A sector whose entries hold bytes no entry carries, such as boot code.
 
@@ -106,7 +107,7 @@ lists the backup's partitions:
 ```text
 Device:       2207:350b (loader)
 
-Warning: The primary GPT is damaged (the header's CRC is 0x2ab4f019, and the header says 0x00000000). These partitions come from the backup GPT in the device's last sector, which can be older than the table the primary held.
+Warning: The primary GPT is damaged (the header's CRC is 0x2ab4f019, and the header says 0x00000000). The device's partitions are read from the backup GPT in the device's last sector, which can be older than what was on the disk.
 
 Partition table: GPT (5 partitions)
 
@@ -115,18 +116,32 @@ Partition table: GPT (5 partitions)
   ...
 ```
 
-The plan of a write on such a board carries the same warning. A tool can have rewritten only the
-primary, and the backup's partitions are then the old ones.
+The plan of a write on such a board carries the same warning wherever it names one of those
+partitions. A tool can have rewritten only the primary, and the backup's partitions are then the
+old ones.
 
 pyrographer looks for the backup in the device's last sector. An image written to a larger card
 leaves its backup short of the card's end. If the last sector holds no intact backup, the
 primary's header can still say where one is. pyrographer looks there, provided the header itself
-is undamaged. A primary whose signature is gone entirely reads as no GPT, and the backup is
-not consulted.
+is undamaged.
 
-If neither copy is intact, `partitions` fails with an error rather than printing an empty list.
-The error tells you the table is damaged, for example half-written, before you write to the
-board again:
+A disk whose first sectors were overwritten can lose the primary's signature too. pyrographer
+then reads the backup only if the disk holds nothing newer. Each of these answers first:
+
+- A parameter block or an MBR partition table, intact or damaged. The backup is not read.
+- A filesystem or a container that begins at sector 0, such as ext4, btrfs, LVM or Linux software
+  RAID. The disk reads as having no table.
+
+A backup GPT outlives its table when a disk is given another format, so the old one is not used
+there. pyrographer recognizes a format by its magic number. A format it does not know cannot
+answer first, so check the warning's partitions against what you expect on the disk.
+
+With no signature at sector 1 and no intact backup in the last sector, the disk has no partition
+table.
+
+If the primary's signature is there and neither copy is intact, `partitions` fails with an error
+rather than printing an empty list. The error tells you the table is damaged, for example
+half-written, before you write to the board again:
 
 ```text
 error: the GPT partition table on this device is damaged: the primary GPT is damaged
@@ -146,10 +161,13 @@ Commands that take a raw LBA still work on such a board. With no intact copy to 
 
 `repair-table` rewrites a damaged GPT copy from the intact one, in either direction:
 
-- A damaged primary is rebuilt from the backup, the case `partitions` warns about.
+- A damaged primary is rebuilt from the backup, the case `partitions` warns about. A primary
+  whose signature is gone is rebuilt in the same way.
 - A stale, damaged or missing backup is rebuilt from the primary.
 - A primary that names the wrong sector for the backup has its header sector rewritten to name the
   last one.
+- A sector 0 that has lost its protective MBR has it restored, as
+  [The protective MBR in sector 0](#the-protective-mbr-in-sector-0) describes.
 
 Either way, the device ends with two intact copies. A repair is a write like `flash`. It
 overwrites the damaged copy, and cannot be undone. The loader must match the SoC you name with
@@ -174,6 +192,7 @@ from the backup GPT in the device's last sector.
                misc             8192 sectors
                boot             229376 sectors
                rootfs           60350431 sectors
+  warning      The primary GPT is damaged (the header's CRC is 0x2ab4f019, and the header says 0x00000000). The device's partitions are read from the backup GPT in the device's last sector, which can be older than what was on the disk.
   flash        28.91 GiB (60620800 sectors of 512 bytes)
   medium       eMMC, the medium the loader is addressing
   loader says  38 38 35 33 ff ff ff ff ff ff ff ff ff ff ff ff  "8853............"
@@ -218,6 +237,39 @@ pyrographer repair-table --soc rk3588
 ```text
 error: invalid request: both copies of this device's GPT are intact and agree, so there is
 nothing to repair
+```
+
+The refusal on a device with no GPT says what was found instead, such as an MBR, or a backup
+whose own checks fail. Where the last sector could not be read, it says that whether a backup
+exists is unknown.
+
+### The protective MBR in sector 0
+
+A GPT disk carries a protective MBR in sector 0. Firmware and disk tools that look there first
+find no table without it, even with both GPT copies intact. `repair-table` restores a lost one
+after the GPT copies, and also when it is the only thing missing. It changes bytes 446 to 511
+of the sector and no others, so boot code and the disk signature stay:
+
+```text
+  rewriting    the primary GPT (sector 1 onward)
+               LBA 1 through 33 (33 sectors of 512 bytes)
+               the protective MBR in sector 0, changing bytes 446-511 and no others
+               LBA 0 through 0 (1 sectors of 512 bytes)
+```
+
+`repair-table` restores it only where nothing is there to lose. It leaves a sector 0 that holds
+any of these:
+
+- A protective MBR, or a hybrid MBR
+- An MBR partition table, intact or damaged
+- A Rockchip parameter block, a bootloader, or another format pyrographer recognizes
+- Data it does not recognize in bytes 446 to 509, where the partition entries go
+
+A damaged GPT copy is still repaired beside such a sector. Where the disk is left without a
+protective MBR, the plan says so on a `warning` line, and gives the reason:
+
+```text
+  warning      Sector 0 has no protective MBR, and this repair leaves it as it is, because it holds an MBR partition table. Firmware and disk tools that look for a protective MBR first will not find the GPT.
 ```
 
 ### A bootloader where the primary GPT goes
@@ -358,17 +410,18 @@ own. In eMMC mode, the boot ROM reads a header from the start of the disk. A sen
 header's check, and the ROM loads its SPL from a backup address instead. `spl_tool -i` writes
 both words: the backup address at byte `0x4`, and the sentinel `0x5A5A5A5A` at byte `0x290`.
 
-`author-gpt` writes a fresh protective MBR over the first word, and `repair-table` rewrites the
-sector that holds the second. Both commands keep the fix-up a disk already carries, and so does
-`flash-firmware`. The plan says so on a `keeps` line. The line names the backup address and the
-partition it falls in:
+`author-gpt` writes a fresh protective MBR over the first word. `repair-table` rewrites the sector
+that holds the second, and restores a lost protective MBR beside the first. Both commands keep the
+fix-up a disk already carries, and so does `flash-firmware`. The plan says so on a `keeps` line.
+The line names the backup address and the partition it falls in:
 
 ```text
   keeps        This write keeps the JH7110 boot ROM's eMMC fix-up that the disk carries. The ROM loads its SPL from byte 0x200000, inside partition 'spl'.
 ```
 
-A disk without the sentinel gets no fix-up, and its plan has no `keeps` line. A repair of the
-backup GPT writes nothing near the fix-up.
+A disk without the sentinel gets no fix-up, and its plan has no `keeps` line. A repair does not
+rebuild a backup address that was erased with the rest of sector 0. The `keeps` line then says the
+ROM loads its SPL from byte `0x0`. A repair of the backup GPT writes nothing near the fix-up.
 
 ## Addressing a partition by name
 

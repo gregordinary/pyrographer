@@ -164,8 +164,8 @@ The plan for this write reports that the range lies in no partition:
   touches      sectors 60620767-60620799 lie outside every partition
 ```
 
-pyrographer reads a disk whose primary GPT signature is gone as having no GPT. It reads the
-image's MBR instead, and the last 33 sectors lie past both of that table's partitions.
+pyrographer reads an MBR partition table before it looks for a backup GPT, so the image's MBR is
+the table here. The last 33 sectors lie past both of its partitions.
 
 ## Verifying and booting
 
