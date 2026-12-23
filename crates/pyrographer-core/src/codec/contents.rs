@@ -32,6 +32,8 @@
 //! | JFFS2 | 0 | `0x1985` and a node type, either byte order | **\[DOC\]** Linux's `jffs2.h` |
 //! | Linux swap | 4086 | `SWAPSPACE2` | **\[DOC\]** Linux's `swap.h`, for 4 KiB pages |
 //! | LUKS | 0 | `LUKS BA BE`, its version at 6 | **\[DOC\]** the LUKS1 and LUKS2 on-disk formats |
+//! | LVM physical volume | 0, 512, 1024 or 1536 | `LABELONE`, then `LVM2 001` 24 bytes on | **\[COMMUNITY\]** as util-linux's `wipefs` recognizes it |
+//! | Linux RAID member | 0 or 4096 | `0xA92B4EFC` little-endian, then version 1 | **\[DOC\]** Linux's `md_p.h`, metadata 1.1 and 1.2 |
 //! | Android boot, vendor boot, vbmeta, sparse | 0 | As [`android_image`] reads them | **\[DOC\]** AOSP |
 //! | Android dynamic partitions | 4096 | `0x616C4467`, little-endian | **\[DOC\]** AOSP `liblp` |
 //! | Devicetree overlay table | 0 | `D7 B7 AB 1E` | **\[DOC\]** AOSP `dt_table.h` |
@@ -170,6 +172,13 @@ pub enum Format {
     Swap,
     /// A LUKS container, with its on-disk format version.
     Luks(u16),
+    /// An LVM physical volume. Its label is in one of its first four 512-byte
+    /// sectors, and mostly in sector 1.
+    LvmPhysicalVolume,
+    /// A member of a Linux software RAID array, whose metadata is at the start of
+    /// the member (version 1.1) or 4 KiB in (version 1.2). Versions 0.90 and 1.0
+    /// keep it at the end, past what a read of the start sees.
+    LinuxRaid,
     /// An Android boot or recovery image, with its header version.
     ///
     /// The version is `None` for a value past 4. Images that predate the field
@@ -288,6 +297,8 @@ impl Format {
             Format::Jffs2 => "a JFFS2 filesystem".to_string(),
             Format::Swap => "Linux swap space".to_string(),
             Format::Luks(version) => format!("a LUKS{version} container"),
+            Format::LvmPhysicalVolume => "an LVM physical volume".to_string(),
+            Format::LinuxRaid => "a Linux software RAID member".to_string(),
             Format::AndroidBoot(Some(version)) => {
                 format!("an Android boot image, header version {version}")
             }
@@ -917,9 +928,31 @@ fn ext(bytes: &[u8]) -> Option<Format> {
     Some(Format::Ext(generation))
 }
 
-/// The formats whose magic lies past the first sectors: swap, Android dynamic
-/// partitions, ISO 9660 and btrfs.
+/// Whether an LVM label lies in one of the first four 512-byte sectors, where LVM
+/// looks for one.
+fn is_lvm(bytes: &[u8]) -> bool {
+    (0..4).map(|sector| sector * 512).any(|at| {
+        bytes.get(at..at + 8) == Some(b"LABELONE")
+            && bytes.get(at + 24..at + 32) == Some(b"LVM2 001")
+    })
+}
+
+/// Whether version 1 Linux RAID metadata lies at the start or 4 KiB in.
+fn is_linux_raid(bytes: &[u8]) -> bool {
+    [0, 4096]
+        .into_iter()
+        .any(|at| u32_le(bytes, at) == Some(0xa92b_4efc) && u32_le(bytes, at + 4) == Some(1))
+}
+
+/// The formats whose magic lies past the first sectors: LVM, Linux RAID, swap,
+/// Android dynamic partitions, ISO 9660 and btrfs.
 fn deeper(bytes: &[u8]) -> Option<Format> {
+    if is_lvm(bytes) {
+        return Some(Format::LvmPhysicalVolume);
+    }
+    if is_linux_raid(bytes) {
+        return Some(Format::LinuxRaid);
+    }
     if matches!(bytes.get(4086..4096), Some(b"SWAPSPACE2" | b"SWAP-SPACE")) {
         return Some(Format::Swap);
     }
@@ -1195,6 +1228,23 @@ mod tests {
             named(&with(PROBE_LEN, 0x10040, b"_BHRfS_M")),
             Some(Format::Btrfs)
         );
+    }
+
+    /// Neither format begins with its magic, and each is a whole-disk container
+    /// that leaves sector 0 blank. The offsets are the ones `wipefs` reports.
+    #[test]
+    fn lvm_and_linux_raid_are_named_behind_a_blank_sector_zero() {
+        let mut lvm = with(4096, 512, b"LABELONE");
+        assert_eq!(named(&lvm), None, "a label of some other type");
+        lvm[536..544].copy_from_slice(b"LVM2 001");
+        assert_eq!(named(&lvm), Some(Format::LvmPhysicalVolume));
+
+        for at in [0, 4096] {
+            let mut raid = with(8192, at, &0xa92b_4efcu32.to_le_bytes());
+            assert_eq!(named(&raid), None, "metadata of no version 1 array");
+            raid[at + 4] = 1;
+            assert_eq!(named(&raid), Some(Format::LinuxRaid));
+        }
     }
 
     #[test]
