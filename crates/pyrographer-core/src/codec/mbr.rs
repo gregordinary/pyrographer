@@ -76,8 +76,9 @@ pub const SECTOR_LEN: usize = 512;
 /// The boot signature at bytes 510 and 511.
 pub const SIGNATURE: [u8; 2] = [0x55, 0xaa];
 
-/// Where the four entries begin.
-const ENTRIES_AT: usize = 446;
+/// Where the four entries begin. The bytes before them hold boot code and the
+/// disk signature, which are no part of the table.
+pub const ENTRIES_AT: usize = 446;
 
 /// The length of one entry.
 pub const ENTRY_LEN: usize = 16;

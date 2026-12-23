@@ -20,6 +20,7 @@
 use core::fmt;
 
 use super::crc::crc32;
+use super::mbr;
 use crate::{Error, Result};
 
 /// The eight bytes a GPT header begins with.
@@ -30,8 +31,8 @@ pub const SIGNATURE: &[u8; 8] = b"EFI PART";
 /// Sector 0 holds the protective MBR, which a GPT read does not consult. A GPT is
 /// identified by its own header and checked by its own CRCs. A board with a
 /// malformed protective MBR and an intact GPT therefore still reads. A disk with no
-/// GPT is read for an MBR table, and [`mbr`](super::mbr) refuses a protective MBR
-/// as one.
+/// GPT signature here is read for an MBR table, and [`mbr`] refuses a
+/// protective MBR as one.
 pub const HEADER_LBA: u64 = 1;
 
 /// The smallest valid declared size of a GPT header, in bytes: the size of the
@@ -1252,36 +1253,71 @@ fn header_sector(fields: &HeaderFields, sector_size: usize) -> Vec<u8> {
     sector
 }
 
-/// The protective MBR in sector 0 of an authored GPT disk.
+/// Put a protective MBR back into `sector_zero`, the device's present sector 0.
+///
+/// A disk whose first sectors were overwritten has lost it along with the primary
+/// GPT. Firmware and disk tools that look for it first then find no table, even
+/// with both GPT copies intact.
+///
+/// Only bytes 446 to 511 change: the four partition entries and the `55 AA`
+/// signature. Every byte before them is kept, which is where boot code, the disk
+/// signature and the JH7110's backup address are. On a device whose sectors are
+/// longer than 512 bytes, every byte after them is kept too. The run is that one
+/// sector.
+///
+/// It replaces the entries whatever they hold. The caller decides first that they
+/// hold nothing, as [`read_gpt_repair_source`] does.
+///
+/// A sector shorter than [`MIN_SECTOR_SIZE`] has no room for one, and is an
+/// [`Error::InvalidRequest`].
+///
+/// [`read_gpt_repair_source`]: crate::partition::read_gpt_repair_source
+pub fn restore_protective_mbr(sector_zero: &[u8], flash_sectors: u64) -> Result<RebuiltGpt> {
+    let table = mbr::ENTRIES_AT..mbr::SECTOR_LEN;
+    let mut bytes = sector_zero.to_vec();
+    let Some(entries) = bytes.get_mut(table.clone()) else {
+        return Err(Error::InvalidRequest(format!(
+            "a sector of {} bytes is too small to hold a protective MBR, whose signature sits at \
+             byte 511",
+            sector_zero.len()
+        )));
+    };
+    entries.copy_from_slice(&protective_mbr(flash_sectors, mbr::SECTOR_LEN)[table]);
+    Ok(RebuiltGpt { lba: 0, bytes })
+}
+
+/// The protective MBR in sector 0 of a GPT disk, with every other byte zero.
 ///
 /// It holds one partition record of type `0xEE` spanning the device from sector 1,
-/// and the `55 AA` boot signature. pyrographer does not read it, because a GPT is
-/// found by its own header (see [`HEADER_LBA`]). A host that reads only sector 0
-/// must still see a claimed disk, not an empty one it offers to partition.
-/// Authoring therefore writes the MBR every GPT tool writes.
+/// and the `55 AA` boot signature. pyrographer finds a GPT by its own header (see
+/// [`HEADER_LBA`]). A host that reads only sector 0 must still see a claimed disk,
+/// not an empty one it offers to partition.
+///
+/// [`author`] writes it whole. [`restore_protective_mbr`] takes its entries and its
+/// signature alone.
 fn protective_mbr(flash_sectors: u64, sector_size: usize) -> Vec<u8> {
-    let mut mbr = vec![0u8; sector_size];
+    let mut sector = vec![0u8; sector_size];
 
     // The single protective partition record, at the first of the four slots.
-    let record = 0x1be;
-    mbr[record] = 0x00; // not bootable
-    mbr[record + 1] = 0x00; // starting CHS, by convention the CHS of LBA 1
-    mbr[record + 2] = 0x02;
-    mbr[record + 3] = 0x00;
-    mbr[record + 4] = 0xee; // type: a GPT protective partition
-    mbr[record + 5] = 0xff; // ending CHS, by convention the maximum
-    mbr[record + 6] = 0xff;
-    mbr[record + 7] = 0xff;
-    mbr[record + 8..record + 12].copy_from_slice(&1u32.to_le_bytes()); // first LBA
+    let record = mbr::ENTRIES_AT;
+    sector[record] = 0x00; // not bootable
+    sector[record + 1] = 0x00; // starting CHS, by convention the CHS of LBA 1
+    sector[record + 2] = 0x02;
+    sector[record + 3] = 0x00;
+    sector[record + 4] = mbr::PROTECTIVE; // type: a GPT protective partition
+    sector[record + 5] = 0xff; // ending CHS, by convention the maximum
+    sector[record + 6] = 0xff;
+    sector[record + 7] = 0xff;
+    sector[record + 8..record + 12].copy_from_slice(&1u32.to_le_bytes()); // first LBA
     // The sectors it spans: everything after the MBR, capped at the 32-bit field.
     // A disk larger than 2^32 - 1 sectors stores the maximum, as the specification
     // says to.
     let span = flash_sectors.saturating_sub(1).min(u64::from(u32::MAX)) as u32;
-    mbr[record + 12..record + 16].copy_from_slice(&span.to_le_bytes());
+    sector[record + 12..record + 16].copy_from_slice(&span.to_le_bytes());
 
-    mbr[510] = 0x55;
-    mbr[511] = 0xaa;
-    mbr
+    sector[510] = 0x55;
+    sector[511] = 0xaa;
+    sector
 }
 
 /// Read a group of an even number of hex digits into its bytes, most-significant
@@ -1367,6 +1403,29 @@ fn short(bytes: &[u8], offset: usize, len: usize) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The restored sector carries the entry and the signature an authored disk does,
+    /// and every other byte of the sector it was given. A buffer with no room for
+    /// them is refused.
+    #[test]
+    fn a_restored_protective_mbr_changes_only_the_entries_and_the_signature() {
+        for length in [512usize, 4096] {
+            let before = vec![0xa5u8; length];
+            let restored = restore_protective_mbr(&before, 0x2000).expect("room for one");
+            assert_eq!(restored.lba, 0);
+            assert_eq!(restored.bytes.len(), length);
+            assert_eq!(restored.bytes[..446], before[..446]);
+            assert_eq!(restored.bytes[512..], before[512..]);
+            assert_eq!(
+                restored.bytes[446..512],
+                protective_mbr(0x2000, 512)[446..512]
+            );
+        }
+        assert!(matches!(
+            restore_protective_mbr(&[0; 511], 0x2000),
+            Err(Error::InvalidRequest(_))
+        ));
+    }
 
     /// The mixed-endian swizzle, checked against a GUID whose text form is
     /// published: the EFI System Partition type. Three groups are reversed and two
